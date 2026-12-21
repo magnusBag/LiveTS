@@ -6,6 +6,11 @@ rewrite. Both use release builds of the native module, on the same machine, on
 2026-12-21, with `npm run bench` / `node bench/run-all.mjs --root <old checkout>`.
 Raw JSON is in [`results/`](results/). For how to re-run, see [README.md](README.md).
 
+> **Async diffs.** [Section 6](#6-sync-vs-async-diffs-benchasync-diffmjs-v2--8403f9b)
+> and findings 12–15 measure sync against worker-thread diffs and event-loop
+> lag under load. They explain the default `asyncDiffThreshold` of 4096
+> characters.
+
 > **Re-run on the PR head (`e24e9aa`, after the dead-code pass).** The dead-code
 > pass removed the `console.log` in `scheduleRerender` (finding 7), which gave
 > about 7% more throughput. Numbers from that run (raw JSON in
@@ -119,6 +124,84 @@ Notes on the tables:
 - In 5b, "baseline" for the original is 1,200 rather than 0. It already holds
   the 200 warmup and 1,000 timed GETs from 5a, because nothing is ever reaped.
 
+## 6. Sync vs async diffs (`bench/async-diff.mjs`, v2 @ 8403f9b)
+
+Run on 2026-12-21 with `node bench/run-all.mjs --only async-diff` (raw JSON:
+[`results/v2-8403f9b/`](results/v2-8403f9b/)). Same laptop as above, Node
+v26.14.0, governor `performance`, default libuv pool (4 threads). Other
+workloads were running on the machine (load average 4–8), so treat these
+numbers as noisier than the tables above.
+
+- **6a** is in-process. _JS-thread time_ for the async call is event-loop active
+  time over batches of 64 concurrent calls, divided by the number of calls.
+  It is mostly copying the two strings into Rust. _Latency_ is one call at a
+  time, call to resolved Promise.
+- **6b** and **6c** use the network setup of section 3 (server in its own
+  process). In 6c, H clients each send `touch` events to their own large
+  component in a closed loop. Alongside them, one client sends counter
+  `increment`s and one HTTP client GETs `/` (a full server render), each one
+  request at a time. _Mode_ `threshold` is the new default (4096 chars): the
+  large components diff async and the counter stays sync. _Loop delay_ comes
+  from `perf_hooks.monitorEventLoopDelay` (1 ms resolution) in the server.
+  _ELU_ is the server's event-loop utilization.
+
+### 6a. Diff cost on the JS thread, sync vs async (µs per diff)
+
+| Case       | HTML chars | render | sync diff | async: JS-thread time | async: latency | async latency p99 |
+| ---------- | ---------- | ------ | --------- | --------------------- | -------------- | ----------------- |
+| counter    | 1,666      | 3.6    | 59.9      | 3.7                   | 81.6           | 139.3             |
+| list 10    | 398        | 3.1    | 27.5      | 3.4                   | 47.1           | 84.4              |
+| list 30    | 937        | 4.7    | 64.5      | 3.7                   | 86.3           | 138.9             |
+| list 100   | 2,827      | 10.3   | 193.4     | 4.7                   | 217.8          | 276.6             |
+| list 300   | 8,426      | 24.8   | 544.3     | 6.2                   | 619.8          | 832.2             |
+| list 1000  | 28,026     | 78     | 1,740.4   | 27.5                  | 1,908          | 2,386.4           |
+| list 3000  | 86,025     | 229.8  | 5,182.6   | 65.6                  | 5,655          | 8,070             |
+| list 10000 | 289,025    | 769.1  | 18,605.7  | 184.6                 | 18,647.7       | 19,645.2          |
+| page ~50KB | 50,155     | 68.6   | 3,377.3   | 16.3                  | 3,623          | 4,541.2           |
+
+### 6b. All sync (threshold ∞) vs all async (threshold 0), C clients on one component size
+
+| Size     | C   | updates/s sync / async | p50 ms       | p99 ms        | event-loop delay p99 ms |
+| -------- | --- | ---------------------- | ------------ | ------------- | ----------------------- |
+| counter  | 1   | 5,897 / 5,249          | 0.16 / 0.18  | 0.24 / 0.27   | 1.16 / 1.1              |
+| counter  | 4   | 12,715 / 19,419        | 0.3 / 0.19   | 0.48 / 0.34   | 82.51 / 1.13            |
+| counter  | 16  | 12,981 / 43,915        | 1.21 / 0.35  | 1.46 / 0.69   | 79.17 / 1.32            |
+| list30   | 1   | 6,012 / 4,828          | 0.16 / 0.19  | 0.25 / 0.29   | 1.15 / 1.11             |
+| list30   | 4   | 11,975 / 18,357        | 0.32 / 0.21  | 0.49 / 0.37   | 86.64 / 1.13            |
+| list30   | 16  | 11,753 / 36,117        | 1.33 / 0.43  | 1.85 / 0.77   | 92.41 / 1.34            |
+| list100  | 1   | 3,141 / 2,894          | 0.3 / 0.33   | 0.42 / 0.5    | 1.29 / 1.2              |
+| list100  | 4   | 4,479 / 10,111         | 0.87 / 0.38  | 1.12 / 0.58   | 234.09 / 1.15           |
+| list100  | 16  | 4,450 / 15,356         | 3.51 / 1.03  | 4.62 / 1.43   | 242.75 / 1.24           |
+| list300  | 1   | 1,314 / 1,211          | 0.71 / 0.78  | 1 / 1.27      | 1.77 / 1.69             |
+| list300  | 4   | 1,640 / 4,760          | 2.39 / 0.8   | 3.22 / 1.26   | 664.27 / 1.32           |
+| list300  | 16  | 1,633 / 5,998          | 9.67 / 2.63  | 11.16 / 3.44  | 623.38 / 1.27           |
+| list1000 | 1   | 483 / 449              | 2.01 / 2.15  | 2.57 / 3.06   | 2.61 / 1.71             |
+| list1000 | 4   | 519 / 1,785            | 7.63 / 2.15  | 8.65 / 3.28   | 1930.43 / 1.85          |
+| list1000 | 16  | 519 / 1,810            | 30.54 / 8.85 | 33.54 / 10.78 | 1934.62 / 1.89          |
+
+### 6c. Large components under load + small probes (threshold = 4,096 chars, 5 s)
+
+| Heavy    | H   | Mode      | heavy upd/s | heavy p99 ms | counter probe p50 / p99 ms | GET / p50 / p99 ms | loop delay p50 / p99 / max ms | ELU  |
+| -------- | --- | --------- | ----------- | ------------ | -------------------------- | ------------------ | ----------------------------- | ---- |
+| list1000 | 4   | sync      | 489         | 10.74        | 7.93 / 10.93               | 1640.81 / 1660.7   | 1630.54 / 1661.99 / 1661.99   | 1    |
+| list1000 | 4   | all async | 1,587       | 4.03         | 0.58 / 1.79                | 0.19 / 0.63        | 1 / 1.47 / 23.02              | 0.8  |
+| list1000 | 4   | threshold | 1,401       | 4.42         | 0.24 / 0.66                | 0.25 / 0.9         | 1 / 1.64 / 10.38              | 1    |
+| list1000 | 16  | sync      | 510         | 33.84        | 31.14 / 34.11              | none completed     | 1833.96 / 1859.13 / 1859.13   | 1    |
+| list1000 | 16  | all async | 1,972       | 10.76        | 6.48 / 8.85                | 0.2 / 0.78         | 1 / 1.56 / 11.03              | 0.83 |
+| list1000 | 16  | threshold | 1,848       | 11.11        | 0.26 / 0.79                | 0.33 / 1.11        | 1 / 1.71 / 5.76               | 1    |
+| list5000 | 4   | sync      | 105         | 41.16        | 38.1 / 40.42               | none completed     | 7671.38 / 7671.38 / 7671.38   | 1    |
+| list5000 | 4   | all async | 320         | 17.63        | 2.54 / 9.99                | 0.19 / 1.19        | 1 / 1.94 / 15.61              | 0.73 |
+| list5000 | 4   | threshold | 317         | 18.74        | 0.24 / 1.12                | 0.23 / 1.39        | 1.01 / 2.11 / 14.6            | 0.99 |
+| list5000 | 16  | sync      | 105         | 157.52       | 152.39 / 155.94            | none completed     | 8908.7 / 8908.7 / 8908.7      | 1    |
+| list5000 | 16  | all async | 359         | 55.47        | 35.4 / 46.39               | 0.2 / 1.77         | 1.01 / 2.48 / 25.4            | 0.78 |
+| list5000 | 16  | threshold | 352         | 57.82        | 0.25 / 1.42                | 0.24 / 1.93        | 1.01 / 2.62 / 19.14           | 0.99 |
+| page     | 4   | sync      | 280         | 15.83        | 14.22 / 15.75              | none completed     | 2854.22 / 2854.22 / 2854.22   | 1    |
+| page     | 4   | all async | 895         | 6.76         | 0.94 / 3.66                | 0.17 / 0.48        | 1 / 1.43 / 11.75              | 0.73 |
+| page     | 4   | threshold | 839         | 7.25         | 0.22 / 0.48                | 0.22 / 0.75        | 1 / 1.92 / 7.18               | 1    |
+| page     | 16  | sync      | 269         | 86.49        | 56.71 / 92.19              | none completed     | 3342.86 / 3605 / 3605         | 1    |
+| page     | 16  | all async | 973         | 26.62        | 12.84 / 22.77              | 0.19 / 0.62        | 1 / 1.67 / 6.8                | 0.73 |
+| page     | 16  | threshold | 955         | 21.2         | 0.22 / 0.55                | 0.22 / 0.82        | 0.99 / 1.64 / 13.31           | 0.99 |
+
 ## Findings
 
 ### Correctness (original version)
@@ -175,9 +258,8 @@ Notes on the tables:
    (`packages/rust-core/src/differ.rs:94-95`), so cost grows linearly with page
    size (~34 ns per input byte, old plus new): 25 µs for a 10-row list, 1.6 ms
    for 1000 rows, 3.45 ms for the 50 KB page. The old HTML was already parsed on the previous
-   event, so caching the parsed tree would roughly halve this. Moving the diff
-   off the main thread (a napi `AsyncTask`) would let it run in parallel
-   across components.
+   event, so caching the parsed tree would roughly halve this. Large diffs now
+   run off the main thread; see findings 12–15.
 9. **Unkeyed lists diff by position.** The benchmark lists have no `ts-key`,
    so removing the first of 1000 rows sends one `x` (remove) and 999 `t`
    (text) patches, 23.8 KB. The differ does match children by `ts-key`/`id`:
@@ -196,6 +278,96 @@ Notes on the tables:
     117 MB, because glibc malloc and V8 keep pages they have freed. The
     original keeps all 11,200 components forever: heap 41 MB, still growing
     (~3 KB per component, about 30 MB per 10k page views).
+
+12. **A synchronous diff of a large component stalls the whole server for
+    seconds under load, not milliseconds.** With four clients updating
+    1000-row lists (1.7 ms per diff), every diff synchronous, the server's
+    event-loop delay was 1.63 s at p50 (6c). Not one `GET /` finished at
+    H = 16, or with the 5000-row list or the 50 KB page. The counter probe
+    still got answers (p50 8–152 ms), because its events come in through the
+    same path as the heavy ones. The stall is roughly 1000 events' worth of
+    work: 1.63 s with 1.74 ms diffs, 2.85 s with the 3.4 ms page. That fits
+    Node's threadsafe-function dispatch, which runs up to 1000 queued calls
+    (our broker events) per loop iteration (`kMaxIterationCount` in
+    `node_api.cc`). With sync diffs each patch goes out during the batch, and
+    the closed-loop clients send their next event before the queue runs dry,
+    so timers and HTTP sockets wait for the whole batch. With async diffs the
+    patch leaves only when the pool finishes, after the batch. With large
+    diffs on the libuv pool, loop delay p99 was 1.6–2.6 ms and GET `/` p99
+    under 2 ms. Heavy throughput rose 2.9–3.6× (e.g. 489 → 1,401 updates/s for
+    list1000, H = 4) because the four pool threads diff in parallel.
+
+13. **Under concurrency, async wins at every size. At idle, sync wins at every
+    size. The threshold is set by head-of-line blocking, not by a
+    crossover.** With 4–16 clients on the same component size (6b), all-async
+    gives 1.5–3.7× the updates/s, even for the counter (12,981 → 43,915 at
+    C = 16), and loop delay p99 falls from 80–1,930 ms to ~1–2 ms. With one
+    client, sync gives 7–25% more updates/s (counter p50 0.16 vs 0.18 ms;
+    list1000 2.01 vs 2.15 ms). The hop costs ~20–25 µs on small diffs (6a);
+    on large ones the diff itself runs a little slower on the worker thread. What decides the threshold is 6c. When
+    every diff goes to the pool (threshold 0), a counter update waits in the
+    pool's queue behind large diffs: probe p99 was 1.8–46 ms. With the
+    threshold, the counter diffs synchronously on the now mostly free JS
+    thread: probe p99 0.48–1.42 ms. The probe also completed 2.7–4.1k events/s
+    instead of 28–1,431. That extra probe work is why ELU is ~1.0 in those rows
+    and heavy throughput was 1–12% lower than all-async.
+
+    **Chosen default: 4096 characters** (the larger of old and new HTML).
+    Below it a sync diff blocks for about 0.3 ms at most (2.8 KB list:
+    0.19 ms).
+    Typical small components (the 1.7 KB counter) stay out of the shared pool
+    and get the lowest idle latency. Every measured component above it (8.4 KB
+    list and up) gained 2.9–3.7× throughput under load (6b). Change it with the
+    `asyncDiffThreshold` server option. Use `0` for a server with only small
+    components under heavy load (13k → 44k counter updates/s here), and a
+    larger value or `Infinity` to keep the old behaviour. Async diffs share
+    the pool with `fs`, `dns.lookup` and zlib. Raise `UV_THREADPOOL_SIZE` if
+    the app also uses those heavily.
+
+14. **Ordering.** A component's events, server renders and join syncs already
+    ran one at a time on its queue (`enqueueComponentTask`). The diff is now
+    awaited inside that queue task, after the new HTML is in the cache and
+    before the frame is sent. A component's diffs therefore never overlap,
+    and its frames go out in render order, while different components diff in
+    parallel. `async-diff.test.ts` makes diffs finish in reverse order and
+    checks frame order, ack refs, at most one diff in flight per component,
+    and the cache. A rejected async diff falls back to a full replace, like a
+    failed sync diff.
+
+15. **Rendering is not the larger cost, so a worker-thread render is not
+    worth it yet.** In 6a, `render()` takes 2–6% of the sync diff time for
+    the counter and everything larger (11% for the 10-row list) (list1000:
+    78 µs vs 1,740 µs; 50 KB page: 69 µs vs 3,377 µs; counter: 3.6 µs vs
+    60 µs). With the diff off the thread, JS-thread time per large update
+    drops to render + async call (list1000: 78 + 28 µs, against ~1,820 µs
+    before), so render becomes the largest remaining share at ~6% of the old
+    cost. The bench components build HTML by string concatenation. Heavy
+    `html`` ` templates or slow handler logic would cost more, but that is the
+    user's code and runs in their handler anyway. Moving `render()` to a
+    worker thread would mean moving the component itself:
+    - The LiveView instance (state, managed timers, pub/sub subscriptions,
+      hook pushes, navigation, upload handlers) would have to live in the
+      worker, because state cannot be shared and would otherwise be copied on
+      every render.
+    - Component classes would have to be importable by module path in the
+      worker (not closures registered in the main thread). Props and state
+      would have to be structured-cloneable.
+    - The broker's events would have to be routed from the main thread to the
+      owning worker, and frames sent back (one more copy per update). The HTML
+      cache and per-component queue would have to move with the component, and
+      the native module would have to load per worker.
+    - Drain, recovery and `stateStore` persistence would have to coordinate
+      across workers.
+
+    That is close to running several server processes, which the
+    deploy/scaling setup already supports (sticky routing by component, shared
+    `secret`, `stateStore`). Running more processes is the simpler way to get
+    more JS-thread capacity.
+
+    Related follow-up: finding 12's 1000-call batches also apply to
+    small synchronous work. With 4–16 counter clients and sync diffs, loop
+    delay p99 was ~80 ms (6b). Handing broker events to JS in smaller batches,
+    or yielding between them, would bound that independently of diffs.
 
 ## Caveats
 
