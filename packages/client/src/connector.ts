@@ -37,7 +37,22 @@ class LiveTSConnector {
   private onOpen(): void {
     console.log('🔗 LiveTS connected');
     this.reconnectAttempts = 0;
+    this.sendJoins();
     this.startPing();
+  }
+
+  /**
+   * Joins every server-rendered component on this connection.
+   * Frame: ["j", componentId, joinToken] (token from data-livets-token).
+   */
+  private sendJoins(): void {
+    document.querySelectorAll<HTMLElement>('[data-livets-id][data-livets-token]').forEach(el => {
+      const id = el.dataset.livetsId;
+      const token = el.dataset.livetsToken;
+      if (id && token && this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(['j', id, token]));
+      }
+    });
   }
 
   private onMessage(event: MessageEvent): void {

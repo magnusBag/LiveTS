@@ -351,10 +351,15 @@ impl LiveTSWebSocketBroker {
     pub fn stop(&mut self) -> napi::Result<()> {
         self.shutdown.insert("stop", true);
         if let Some(handle) = self.listener_task.take() {
+            // The listener is usually parked in accept(); abort instead of
+            // waiting for a connection that may never come.
+            handle.abort();
             self.rt.block_on(async move {
                 let _ = handle.await;
             });
         }
+        // Drop the JS callback so it no longer keeps the Node event loop alive
+        self.event_handler.remove("handler");
         Ok(())
     }
 
