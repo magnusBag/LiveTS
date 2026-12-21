@@ -1,0 +1,197 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "LiveTS attributes",
+  "scopeName": "inline.livets-attributes",
+  "comment": "Inside html`...` templates: ${...} anywhere in the HTML (also in attribute values), and ts-* attributes with their event, modifiers and handler.",
+  "injectionSelector": "L:meta.embedded.livets-html -meta.template.expression.ts, L:meta.embedded.livets-html meta.template.expression.ts meta.embedded.livets-html",
+  "patterns": [
+    {
+      "include": "#ts-on"
+    },
+    {
+      "include": "#ts-attribute"
+    },
+    {
+      "include": "source.ts#template-substitution-element"
+    }
+  ],
+  "repository": {
+    "ts-on": {
+      "comment": "ts-on:click.prevent=\"handler\"",
+      "begin": "(?<=[\\s\"'])(ts-on)(:)([A-Za-z]*)((?:\\.[A-Za-z0-9]*)*)(?=[\\s=>/]|$)",
+      "beginCaptures": {
+        "1": {
+          "name": "entity.other.attribute-name.livets"
+        },
+        "2": {
+          "name": "punctuation.separator.livets"
+        },
+        "3": {
+          "name": "support.type.event.livets"
+        },
+        "4": {
+          "patterns": [
+            {
+              "match": "(\\.)([A-Za-z0-9]*)",
+              "captures": {
+                "1": {
+                  "name": "punctuation.accessor.livets"
+                },
+                "2": {
+                  "name": "storage.modifier.livets"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "end": "(?=\\s*+[^=\\s])",
+      "name": "meta.attribute.ts-on.livets",
+      "patterns": [
+        {
+          "include": "#handler-value"
+        }
+      ]
+    },
+    "handler-value": {
+      "begin": "=",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.separator.key-value.html"
+        }
+      },
+      "end": "(?<=[^\\s=])(?!\\s*=)|(?=/?>)",
+      "patterns": [
+        {
+          "include": "source.ts#template-substitution-element"
+        },
+        {
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.html"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.html"
+            }
+          },
+          "name": "string.quoted.double.html",
+          "patterns": [
+            {
+              "include": "source.ts#template-substitution-element"
+            },
+            {
+              "match": "[^\"$]+",
+              "name": "entity.name.function.handler.livets"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.html"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.html"
+            }
+          },
+          "name": "string.quoted.single.html",
+          "patterns": [
+            {
+              "include": "source.ts#template-substitution-element"
+            },
+            {
+              "match": "[^'$]+",
+              "name": "entity.name.function.handler.livets"
+            }
+          ]
+        },
+        {
+          "match": "[^\\s\"'=<>`$]+",
+          "name": "string.unquoted.html entity.name.function.handler.livets"
+        }
+      ]
+    },
+    "ts-attribute": {
+      "comment": "ts-key, ts-nav, ts-debounce, ... (and unknown ts-* names, which the plugin reports)",
+      "begin": "(?<=[\\s\"'])(ts-[A-Za-z][\\w-]*)(?=[\\s=>/]|$)",
+      "beginCaptures": {
+        "1": {
+          "name": "entity.other.attribute-name.livets"
+        }
+      },
+      "end": "(?=\\s*+[^=\\s])",
+      "name": "meta.attribute.livets",
+      "patterns": [
+        {
+          "include": "#plain-value"
+        }
+      ]
+    },
+    "plain-value": {
+      "begin": "=",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.separator.key-value.html"
+        }
+      },
+      "end": "(?<=[^\\s=])(?!\\s*=)|(?=/?>)",
+      "patterns": [
+        {
+          "include": "source.ts#template-substitution-element"
+        },
+        {
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.html"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.html"
+            }
+          },
+          "name": "string.quoted.double.html",
+          "patterns": [
+            {
+              "include": "source.ts#template-substitution-element"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.html"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.html"
+            }
+          },
+          "name": "string.quoted.single.html",
+          "patterns": [
+            {
+              "include": "source.ts#template-substitution-element"
+            }
+          ]
+        },
+        {
+          "match": "[^\\s\"'=<>`$]+",
+          "name": "string.unquoted.html"
+        }
+      ]
+    }
+  }
+}

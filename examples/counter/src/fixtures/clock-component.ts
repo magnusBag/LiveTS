@@ -21,7 +21,7 @@ interface ClockState {
 
 const TICK_MS = 200;
 
-export class ClockFixture extends LiveView {
+export class ClockFixture extends LiveView<ClockState> {
   protected state: ClockState = { ticks: 0, time: '', running: true };
   private interval?: ReturnType<typeof setTimeout>;
 
@@ -40,7 +40,7 @@ export class ClockFixture extends LiveView {
       <h1>Clock fixture</h1>
       <p>Ticks: <span id="clock-ticks">${ticks}</span></p>
       <p>Server time: <time id="clock-time">${time}</time></p>
-      <button id="clock-toggle" ts-on:click="toggle">${running ? 'Pause' : 'Resume'}</button>
+      <button id="clock-toggle" ts-on:click=${this.handler('toggle')}>${running ? 'Pause' : 'Resume'}</button>
     </div>`;
   }
 

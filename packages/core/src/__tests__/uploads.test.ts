@@ -205,10 +205,11 @@ test('upload: wrong / missing / cookie-only token gets 403', async () => {
   const body = () => form(['a.png', 'A']);
   assert.equal((await upload(app, id, body())).status, 403, 'no token');
   assert.equal((await upload(app, id, body(), { 'X-LiveTS-Token': 'nope' })).status, 403);
-  assert.equal(
-    (await upload(app, id, body(), { 'X-LiveTS-Token': token.slice(0, -1) + 'A' })).status,
-    403
-  );
+  // Change a character that carries a full 6 bits (the last one of a base64
+  // signature may only carry padding bits), and never to the same character.
+  const i = token.length - 2;
+  const wrong = token.slice(0, i) + (token[i] === 'A' ? 'B' : 'A') + token.slice(i + 1);
+  assert.equal((await upload(app, id, body(), { 'X-LiveTS-Token': wrong })).status, 403);
   // CSRF: a cookie (sent automatically by browsers) is never accepted as auth,
   // nor is a token in the form body.
   assert.equal(

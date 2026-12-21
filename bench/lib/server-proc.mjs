@@ -5,6 +5,7 @@
 //   parent → {cmd:'gc'}     child → {type:'gc'}            (needs --expose-gc)
 //   parent → {cmd:'stop'}   child exits
 // Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?, devtools?}.
+// BENCH_RECORD=<dir> turns on session recording (traces written to <dir>).
 
 import { loadLiveTS } from './common.mjs';
 import { makeComponents } from './components.mjs';
@@ -24,6 +25,10 @@ if (L.version === 'v2') {
   if (cfg.joinTimeoutMs) opts.joinTimeoutMs = cfg.joinTimeoutMs;
   // Older checkouts ignore this option
   opts.devtools = cfg.devtools ?? false;
+  // Session recording (docs/design/session-replay.md) is on by default outside
+  // production; benchmarks run without it unless BENCH_RECORD=<dir> is set,
+  // which records every component's trace to <dir> to measure the overhead.
+  opts.record = process.env.BENCH_RECORD ? { dir: process.env.BENCH_RECORD } : false;
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });

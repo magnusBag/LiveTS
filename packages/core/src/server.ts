@@ -7,8 +7,12 @@ import { readFileSync } from 'fs';
 import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { LiveView, type LiveViewHost } from './live-view';
+import { LiveView, LiveComponent, type LiveViewHost } from './live-view';
+
+// Any component, whatever its State/Props type parameters
+type AnyLiveView = LiveView<any, any>;
 import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
+import { Presence } from './presence';
 import { renderLayout } from './renderer';
 import {
   createJoinToken,
@@ -40,9 +44,52 @@ import {
   withPatchRef,
   isEventRef,
   RELOAD_FRAME,
-  type ClientFrame
+  encodeDevErrorFrame,
+  type ClientFrame,
+  type DevErrorKind
 } from './protocol';
+import { getCookie, setCookie } from 'hono/cookie';
+import {
+  StoreHub,
+  DEFAULT_STORE_IDLE_MS,
+  deriveScopeKey,
+  isSessionId,
+  newSessionId,
+  type StoreDefinition,
+  type StoreHandle,
+  type StoreScopeKeys
+} from './store';
+import { ComponentTaskQueue } from './component-queue';
+import { EffectRuntime } from './effects';
+import { RustBroker, createRustEngine, buildPatchFrame } from './native';
+import {
+  acquireDevLock,
+  devLockEnabledByDefault,
+  DevServerRunningError,
+  findProjectRoot,
+  type DevLockHandle
+} from './dev-lock';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
+import {
+  TraceRecorder,
+  isProduction,
+  resolveRecordOptions,
+  type ComponentTrace,
+  type MountRecord
+} from './trace';
+import { installNondeterminismGuard, runInComponentScope } from './event-context';
+import {
+  createErrorReporter,
+  didYouMean,
+  isReported,
+  LiveTSError,
+  DEFAULT_ERROR_LOG,
+  type ErrorCode,
+  type ErrorRecord,
+  type ErrorReport,
+  type ErrorReporter
+} from './errors';
+import { checkTemplate } from './template-check';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
@@ -51,42 +98,28 @@ const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
+const SESSION_COOKIE = 'livets_sid';
 
-type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
+type ComponentClass = (new (props?: ComponentProps) => AnyLiveView) & { persist?: boolean };
 
-// Import the Rust core engine types
-import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust-core';
-
-// Import the Rust core engine
-let LiveTSEngine: typeof LiveTsEngine | null;
-let LiveTSWebSocketBroker: typeof LiveTsWebSocketBroker | null;
-try {
-  // Optional native module: loaded with require so a missing binary is not fatal
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const rustCore = require('@magnusbag/livets-rust-core');
-  LiveTSEngine = rustCore.LiveTsEngine; // Note: lowercase 's' in generated binding
-  LiveTSWebSocketBroker = rustCore.LiveTsWebSocketBroker;
-} catch (error) {
-  console.warn('Rust core not available, using fallback JavaScript implementation');
-  LiveTSEngine = null;
-  LiveTSWebSocketBroker = null;
-}
+type RustEngineInstance = NonNullable<ReturnType<typeof createRustEngine>>;
+type RustBrokerInstance = InstanceType<NonNullable<typeof RustBroker>>;
 
 export class LiveTSServer {
   private components: Map<string, ComponentClass> = new Map();
-  private activeComponents: Map<string, LiveView> = new Map();
+  private activeComponents: Map<string, AnyLiveView> = new Map();
   // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
   private componentHtmlCache: Map<string, string> = new Map();
-  private rustEngine?: LiveTsEngine;
+  private rustEngine?: RustEngineInstance;
   // Rust WS broker
-  private rustBroker?: LiveTsWebSocketBroker;
+  private rustBroker?: RustBrokerInstance;
   private connectionComponents: Map<string, Set<string>> = new Map();
   // componentId -> connectionId that joined it (with a valid join token)
   private componentConnection: Map<string, string> = new Map();
   // componentId -> timer that reaps it if it isn't (re)joined in time
   private reapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   // componentId -> tail of the per-component event queue (serializes events)
-  private eventQueues: Map<string, Promise<void>> = new Map();
+  private eventQueues = new ComponentTaskQueue();
   // componentId -> hook pushes made while one of its events is running (sent after its patch)
   private hookPushBuffers: Map<string, string[]> = new Map();
   // componentId -> temp dirs of uploads not yet handed to (or finished by) the component
@@ -102,6 +135,10 @@ export class LiveTSServer {
   private allowedOrigins?: string[];
   // ----- Server-initiated updates -----
   private readonly pubsub: PubSubAdapter;
+  private readonly presence: Presence;
+  private readonly presenceHandoffMs?: number;
+  private readonly stores: StoreHub;
+  private readonly resolveUser?: ServerOptions['resolveUser'];
   // componentIds whose server-initiated render is scheduled but not started yet
   private pendingRenders: Set<string> = new Set();
   // componentIds currently running a client event (its own render covers setState)
@@ -121,9 +158,19 @@ export class LiveTSServer {
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
   // ----- Dev tools (undefined in production: nothing is recorded) -----
-  private readonly dev?: DevIntrospector;
+  private readonly introspector?: DevIntrospector;
   private readonly devApi?: DevtoolsApi;
   private readonly devPanel: boolean = false;
+  // ----- Session recording (see docs/design/session-replay.md) -----
+  private readonly recorder?: TraceRecorder;
+  private devLock?: DevLockHandle;
+  private releaseDevLockOnExit?: () => void;
+  /** Development mode: errors are sent to the browser overlay (see ServerOptions.dev). */
+  readonly dev: boolean;
+  /** Coded error log: console, plus the JSONL file in dev (see ServerOptions.errorLog). */
+  readonly reporter: ErrorReporter;
+  /** Dev: template findings already reported, per component class (once each). */
+  private reportedTemplateFindings: WeakMap<object, Set<string>> = new WeakMap();
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -132,13 +179,40 @@ export class LiveTSServer {
     this.wsPort = options.wsPort ?? this.port + 1;
     this.wsPublicUrl = options.wsPublicUrl;
     this.allowedOrigins = options.allowedOrigins;
-    this.secret = LiveTSServer.resolveSecret(options.secret);
+    this.dev = options.dev ?? process.env.NODE_ENV !== 'production';
+    const errorLog = options.errorLog ?? DEFAULT_ERROR_LOG;
+    this.reporter = createErrorReporter({
+      jsonlPath: this.dev && errorLog !== false ? errorLog : undefined
+    });
+    this.secret = this.resolveSecret(options.secret);
     this.stateStore = options.stateStore;
     this.stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
     this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
-    this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.pubsub =
+      options.pubsub ??
+      new InMemoryPubSub({
+        onHandlerError: (topic, error) =>
+          this.reporter.report({
+            code: 'LTS0010',
+            message: `Error in pub/sub handler for topic '${topic}': ${errorMessage(error)}`,
+            error
+          })
+      });
+    const record = resolveRecordOptions(options.record);
+    if (record) this.recorder = new TraceRecorder(record);
+    // Warn about Date.now()/new Date()/Math.random() in component code
+    if (!isProduction()) installNondeterminismGuard();
+    this.presence = new Presence(this.pubsub, options.presence);
+    this.presenceHandoffMs = options.presence?.handoffMs;
+    this.resolveUser = options.resolveUser;
+    this.stores = new StoreHub({
+      pubsub: this.pubsub,
+      stateStore: this.stateStore,
+      stateTtlMs: this.stateTtlMs,
+      idleMs: options.storeIdleMs ?? DEFAULT_STORE_IDLE_MS
+    });
     const devtools = LiveTSServer.resolveDevtools(options.devtools);
     if (devtools) {
       const dev = new DevIntrospector({
@@ -146,7 +220,7 @@ export class LiveTSServer {
         errorLimit: devtools.errorLimit,
         maxComponents: devtools.maxComponents
       });
-      this.dev = dev;
+      this.introspector = dev;
       this.devPanel = devtools.panel !== false;
       this.devApi = new DevtoolsApi(dev, {
         activeComponents: () => this.activeComponents,
@@ -159,22 +233,32 @@ export class LiveTSServer {
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
       pubsub: this.pubsub,
-      reportError: this.dev
-        ? (componentId, what, error) => this.dev?.recordError(componentId, what, error)
+      stores: this.stores,
+      presence: this.presence,
+      effects:
+        options.effects instanceof EffectRuntime
+          ? options.effects
+          : new EffectRuntime(options.effects ?? {}),
+      reporter: this.reporter,
+      inspectRender: this.dev ? (component, html) => this.inspectRender(component, html) : undefined,
+      reportError: this.introspector
+        ? (componentId, what, error) => this.introspector?.recordError(componentId, what, error)
         : undefined
     };
 
+    // Before binding any port: a second dev server says where the first one is
+    this.takeDevLock(options.devLock);
+
     // Initialize Rust engine/broker if available
-    if (LiveTSEngine) {
-      this.rustEngine = new LiveTSEngine();
-    } else {
+    this.rustEngine = createRustEngine();
+    if (!this.rustEngine) {
       console.log('📝 Using JavaScript fallback for DOM manipulation');
     }
 
     // Initialize Rust broker if available
-    if (LiveTSWebSocketBroker) {
+    if (RustBroker) {
       try {
-        this.rustBroker = new LiveTSWebSocketBroker();
+        this.rustBroker = new RustBroker();
         this.rustBroker.setEventHandler((...args: any[]) => {
           // Handle broker events from Rust
           const evtJson = args[1];
@@ -182,7 +266,11 @@ export class LiveTSServer {
         });
         this.setupWebSocketServer();
       } catch (error) {
-        console.error('Failed to initialize Rust broker:', error);
+        this.reporter.report({
+          code: 'LTS0302',
+          message: `The Rust WebSocket broker failed to start on ${this.host}:${this.wsPort}: ${errorMessage(error)}`,
+          error
+        });
         this.rustBroker = undefined;
       }
     } else {
@@ -204,52 +292,126 @@ export class LiveTSServer {
     }
   }
 
+  /** Path of the dev lock file this server holds, if any. */
+  get devLockPath(): string | undefined {
+    return this.devLock?.path;
+  }
+
+  private takeDevLock(option: ServerOptions['devLock']): void {
+    const enabled = option === undefined ? devLockEnabledByDefault() : option !== false;
+    if (!enabled) return;
+    const root =
+      typeof option === 'object' && option.root ? option.root : findProjectRoot(process.cwd());
+    const wildcard = ['0.0.0.0', '::', '[::]', ''].includes(this.host);
+    let urlHost = wildcard ? 'localhost' : this.host;
+    if (urlHost.includes(':') && !urlHost.startsWith('[')) urlHost = `[${urlHost}]`;
+    try {
+      const result = acquireDevLock({
+        root,
+        port: this.port,
+        wsPort: this.wsPort,
+        url: `http://${urlHost}:${this.port}`
+      });
+      if (result.status === 'other-port') {
+        console.log(
+          `ℹ️  LiveTS: another dev server runs in this project at ${result.running.url} ` +
+            `(pid ${result.running.pid}); this one is not recorded in .livets/dev.json`
+        );
+        return;
+      }
+      this.devLock = result.handle;
+      this.releaseDevLockOnExit = () => this.devLock?.release();
+      process.once('exit', this.releaseDevLockOnExit);
+    } catch (e) {
+      if (e instanceof DevServerRunningError) {
+        console.error(e.message);
+        process.exit(1);
+      }
+      // A read-only checkout must not stop the app from starting
+      console.warn(`⚠️  LiveTS: could not write the dev lock: ${(e as Error).message}`);
+    }
+  }
+
+  private releaseDevLock(): void {
+    this.devLock?.release();
+    if (this.releaseDevLockOnExit) process.removeListener('exit', this.releaseDevLockOnExit);
+    this.releaseDevLockOnExit = undefined;
+  }
+
   /**
    * Registers a LiveView component with a simple path-based route
    */
-  registerComponent<T extends LiveView>(
+  registerComponent<T extends AnyLiveView>(
     path: string,
-    ComponentClass: new (props?: ComponentProps) => T,
+    // Props are built from the query string, so the constructor's props type is not checked here
+    ComponentClass: new (props: never) => T,
     options?: RenderOptions
   ): void {
-    this.registerSimpleComponent(path, ComponentClass, options);
+    this.registerSimpleComponent(path, ComponentClass as unknown as ComponentClass, options);
   }
 
-  private registerSimpleComponent<T extends LiveView>(
+  private registerSimpleComponent<T extends AnyLiveView>(
     path: string,
     ComponentClass: new (props?: ComponentProps) => T,
     options?: RenderOptions
   ): void {
+    if (ComponentClass.prototype instanceof LiveComponent) {
+      throw new Error(
+        `${ComponentClass.name} is a LiveComponent: render it from a LiveView with this.child(...), not as a route`
+      );
+    }
     this.components.set(path, ComponentClass);
-    this.dev?.routeRegistered(path, ComponentClass.name, options?.title);
+    this.introspector?.routeRegistered(path, ComponentClass.name, options?.title);
 
     this.app.get(path, async c => {
       let componentId = '';
       try {
         const props = this.extractPropsFromContext(c);
+        const { keys, newSessionId } = await this.resolveStoreScope(c);
         const component = new ComponentClass(props);
         componentId = component.getComponentId();
         // The token carries a signed mount descriptor so any node can recover it
-        component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
+        component._setJoinToken(
+          createJoinToken(this.secret, componentId, {
+            route: path,
+            props,
+            ...keys,
+            reporter: this.reporter
+          })
+        );
+        component._setStoreScope(keys);
         this.attachHookPushSink(component);
         component._attachHost(this.liveViewHost);
+        const trace = this.startTrace(component, path);
+        const seq = trace?.begin({ t: 'mount', props });
 
-        // Mount the component
-        await component._mount();
-
-        // Render the component
         let html: string;
-        const t0 = this.dev ? performance.now() : 0;
+        const t0 = this.introspector ? performance.now() : 0;
         try {
-          html = component._render();
+          // Mount the component
+          await component._mount();
+          if (newSessionId && component._usesSessionStore()) {
+            this.setSessionCookie(c, newSessionId);
+          }
+
+          // Render the component
+          try {
+            html = component._render();
+          } catch (e) {
+            await component._unmount().catch(() => {});
+            throw e;
+          }
         } catch (e) {
-          await component._unmount().catch(() => {});
+          this.traceFailed(trace, seq, e);
+          if (trace) void this.recorder!.finish(componentId);
           throw e;
         }
+        trace?.end();
+        trace?.check(seq!, html);
 
         // Store active component; reap it if no client joins it in time
         this.activeComponents.set(componentId, component);
-        this.dev?.componentMounted(
+        this.introspector?.componentMounted(
           componentId,
           ComponentClass.name,
           path,
@@ -273,8 +435,21 @@ export class LiveTSServer {
 
         return c.html(fullHtml);
       } catch (error) {
-        console.error(`Error rendering component for ${path}:`, error);
-        this.dev?.recordError(componentId, `GET ${path} (mount/render)`, error);
+        const name = ComponentClass.name || 'component';
+        // mount() failures were already reported (LTS0005) by the component
+        if (!isReported(error)) {
+          this.reporter.report({
+            code: 'LTS0004',
+            message: `Error rendering ${name} for ${path}: ${errorMessage(error)}`,
+            component: name,
+            route: path,
+            error
+          });
+        }
+        this.introspector?.recordError(componentId, `GET ${path} (mount/render)`, error);
+        if (this.dev) {
+          return c.html(renderDevErrorPage(ComponentClass.name, path, error), 500 as any);
+        }
         return c.text('Internal Server Error', 500 as any);
       }
     });
@@ -286,9 +461,13 @@ export class LiveTSServer {
    * reconnect to another node / the restarted process without a page reload.
    */
   async close(options: CloseOptions = {}): Promise<void> {
+    this.releaseDevLock();
     if (options.drain) {
       await this.drain(options.drain === true ? {} : options.drain);
     }
+    // After a drain peers hold this node's presence for the handoff; without
+    // one they drop it now. Either way, unmounting below announces nothing.
+    this.presence.close();
     for (const timer of this.reapTimers.values()) {
       clearTimeout(timer);
     }
@@ -298,7 +477,7 @@ export class LiveTSServer {
       try {
         await this.rustBroker.stop();
       } catch (e) {
-        console.error('Failed to stop Rust broker:', e);
+        this.reportBrokerStopFailure(e);
       }
     }
 
@@ -306,6 +485,8 @@ export class LiveTSServer {
     for (const componentId of [...this.activeComponents.keys()]) {
       await this.destroyComponent(componentId);
     }
+    await this.stores.close();
+    await this.recorder?.flushAll();
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
     this.componentConnection.clear();
@@ -343,15 +524,21 @@ export class LiveTSServer {
       return this.recoverOrReload(connectionId, componentId, token);
     }
     if (!verifyJoinToken(this.secret, componentId, token)) {
-      console.warn(`Rejected join for component ${componentId.slice(0, 64)}: invalid token`);
+      this.reporter.report({
+        code: 'LTS0201',
+        message: `Rejected join for component ${componentId.slice(0, 64)}: invalid token.`,
+        ...this.componentFields(componentId)
+      });
       return false;
     }
     const boundTo = this.componentConnection.get(componentId);
     if (boundTo !== undefined && boundTo !== connectionId) {
       // Already driven by another live connection
-      console.warn(
-        `Rejected join for component ${componentId}: already joined by another connection`
-      );
+      this.reporter.report({
+        code: 'LTS0202',
+        message: `Rejected join for component ${componentId}: already joined by another connection.`,
+        ...this.componentFields(componentId)
+      });
       return false;
     }
     const alreadyBound = boundTo === connectionId;
@@ -366,9 +553,11 @@ export class LiveTSServer {
     set.add(componentId);
 
     if (!alreadyBound) {
+      // Presence tracked in mount() takes effect now (and shows in the sync)
+      this.activeComponents.get(componentId)?._markJoined();
       // Bring the client up to date with state changed while it was not joined
       const reconnect = this.everJoined.has(componentId);
-      this.dev?.record({
+      this.introspector?.record({
         componentId,
         kind: 'join',
         source: reconnect ? 'reconnect' : 'first join',
@@ -394,7 +583,7 @@ export class LiveTSServer {
     ) {
       return false;
     }
-    this.dev?.record({ componentId, kind: 'leave', source: 'navigated away' });
+    this.introspector?.record({ componentId, kind: 'leave', source: 'navigated away' });
     await this.destroyComponent(componentId);
     return true;
   }
@@ -446,11 +635,14 @@ export class LiveTSServer {
       typeof eventName !== 'string' ||
       this.componentConnection.get(componentId) !== connectionId
     ) {
-      console.warn(
-        `Rejected event for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}`
-      );
-      if (this.dev && typeof componentId === 'string') {
-        this.dev.record({
+      this.reporter.report({
+        code: 'LTS0207',
+        message: `Rejected event '${String(eventName).slice(0, 64)}' for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}.`,
+        ...(typeof componentId === 'string' ? this.componentFields(componentId) : {}),
+        event: typeof eventName === 'string' ? eventName.slice(0, 128) : undefined
+      });
+      if (this.introspector && typeof componentId === 'string') {
+        this.introspector.record({
           componentId,
           kind: 'error',
           name: String(eventName).slice(0, 128),
@@ -492,19 +684,15 @@ export class LiveTSServer {
     label: string,
     task: () => Promise<void>
   ): Promise<void> {
-    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
-    const run = previous.then(task);
-    const tail = run.catch(e => {
-      console.error(`Error processing ${label} for component ${componentId}:`, e);
-      this.dev?.recordError(componentId, label, e);
+    return this.eventQueues.enqueue(componentId, label, task, e => {
+      this.reporter.report({
+        code: 'LTS0021',
+        message: `Error processing ${label} for component ${componentId}: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      });
+      this.introspector?.recordError(componentId, label, e);
     });
-    this.eventQueues.set(componentId, tail);
-    void tail.then(() => {
-      if (this.eventQueues.get(componentId) === tail) {
-        this.eventQueues.delete(componentId);
-      }
-    });
-    return tail;
   }
 
   // ===== Client hooks (JS interop) =====
@@ -535,7 +723,7 @@ export class LiveTSServer {
   }
 
   /** Wires `LiveView.pushEvent()` of a component to this server. */
-  private attachHookPushSink(component: LiveView): void {
+  private attachHookPushSink(component: AnyLiveView): void {
     const componentId = component.getComponentId();
     component._setHookPushSink((name, payload) => this.pushHookEvent(componentId, name, payload));
   }
@@ -550,10 +738,14 @@ export class LiveTSServer {
    */
   private pushHookEvent(componentId: string, name: string, payload: unknown): void {
     if (typeof name !== 'string' || name === '') {
-      throw new Error('pushEvent: event name must be a non-empty string');
+      throw new LiveTSError({
+        code: 'LTS0017',
+        message: `pushEvent() needs a non-empty event name, got ${JSON.stringify(name)}.`,
+        ...this.componentFields(componentId)
+      });
     }
     const frame = encodeHookFrame(componentId, name, payload);
-    this.dev?.record({
+    this.introspector?.record({
       componentId,
       kind: 'push',
       name,
@@ -613,7 +805,24 @@ export class LiveTSServer {
     return this.pubsub.subscribe(topic, handler);
   }
 
+  /**
+   * This node's presence tracker: `list(topic)`, `watch(topic, fn)`, and
+   * `track` / `untrack` for presence that no component owns.
+   */
+  getPresence(): Presence {
+    return this.presence;
+  }
+
   /** The PubSubAdapter this server uses (the in-memory default unless `pubsub` was given). */
+  /**
+   * A global store's handle for code outside components, e.g. an HTTP route
+   * that flips a feature flag: `(await server.store(flags)).actions.enable('beta')`.
+   * Session and user stores are only reachable from their components.
+   */
+  store<D extends StoreDefinition<any, any>>(store: D): Promise<StoreHandle<D>> {
+    return this.stores.global(store);
+  }
+
   getPubSub(): PubSubAdapter {
     return this.pubsub;
   }
@@ -655,20 +864,23 @@ export class LiveTSServer {
       registeredRoutes: this.components.size,
       wsConnections: this.rustBroker?.connectionCount ?? 0,
       draining: this.draining,
+      stores: this.stores.size,
       ...this.getResourceStats()
     };
   }
 
   /** Managed timers and pub/sub subscriptions held by live components. */
-  private getResourceStats(): { timers: number; subscriptions: number } {
+  private getResourceStats(): { timers: number; subscriptions: number; presences: number } {
     let timers = 0;
     let subscriptions = 0;
+    let presences = 0;
     for (const component of this.activeComponents.values()) {
       const counts = component._resourceCounts();
       timers += counts.timers;
       subscriptions += counts.subscriptions;
+      presences += counts.presences;
     }
-    return { timers, subscriptions };
+    return { timers, subscriptions, presences };
   }
 
   // ===== Scaling / deploy: recovery, persistence, drain =====
@@ -692,12 +904,19 @@ export class LiveTSServer {
   drain(options: DrainOptions = {}): Promise<void> {
     if (this.drainPromise) return this.drainPromise;
     this.draining = true;
+    // The next process (e.g. a watch-mode restart) may take the lock now
+    this.releaseDevLock();
     this.drainReconnectWindowMs = options.reconnectWindowMs ?? DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
 
+    // Peers keep this node's presence while its clients reconnect elsewhere
+    this.presence.shutdown(
+      this.presenceHandoffMs ?? this.drainReconnectWindowMs + this.reconnectGraceMs
+    );
+
     this.drainPromise = (async () => {
       const inFlight = [
-        ...this.eventQueues.values(),
+        ...this.eventQueues.pending(),
         ...this.recovering.values(),
         ...this.persistQueues.values()
       ];
@@ -722,7 +941,7 @@ export class LiveTSServer {
           // Flushes queued frames, then closes with 1012 (service restart)
           await this.rustBroker.stop(true);
         } catch (e) {
-          console.error('Failed to stop Rust broker:', e);
+          this.reportBrokerStopFailure(e);
         }
       }
     })();
@@ -730,22 +949,43 @@ export class LiveTSServer {
   }
 
   /** Secret from options, else LIVETS_SECRET, else random (with a production warning). */
-  private static resolveSecret(secret: string | Buffer | undefined): string | Buffer {
+  private resolveSecret(secret: string | Buffer | undefined): string | Buffer {
     const value = secret ?? process.env.LIVETS_SECRET;
     if (value === undefined || value.length === 0) {
       if (process.env.NODE_ENV === 'production') {
-        console.warn(
-          '⚠️  LiveTS: no `secret` (or LIVETS_SECRET) set in production. A random per-process ' +
-            'secret is used, so after a restart, or with several nodes, clients cannot be ' +
-            'recovered and fall back to a full page reload. Set the same secret on every node.'
-        );
+        this.reporter.report({
+          code: 'LTS0304',
+          message:
+            'No `secret` (or LIVETS_SECRET) is set in production. A random per-process secret is ' +
+            'used, so after a restart, or with several nodes, clients cannot be recovered and ' +
+            'fall back to a full page reload.'
+        });
       }
       return generateServerSecret();
     }
     if (value.length < 32) {
-      console.warn('⚠️  LiveTS: `secret` is shorter than 32 bytes; use a long random value.');
+      this.reporter.report({
+        code: 'LTS0305',
+        message: `The LiveTS \`secret\` is ${value.length} bytes long; use at least 32.`
+      });
     }
     return value;
+  }
+
+  private reportBrokerStopFailure(error: unknown): void {
+    this.reporter.report({
+      code: 'LTS0303',
+      message: `Stopping the Rust WebSocket broker failed: ${errorMessage(error)}`,
+      error
+    });
+  }
+
+  /** Component class and id fields for a report, when the component is known. */
+  private componentFields(componentId: string): Pick<ErrorReport, 'component' | 'componentId'> {
+    const component = this.activeComponents.get(componentId);
+    return component
+      ? { component: componentName(component), componentId }
+      : { componentId: componentId.slice(0, 64) };
   }
 
   private setupHealthCheck(path: string): void {
@@ -765,6 +1005,7 @@ export class LiveTSServer {
   ): Promise<boolean> {
     const descriptor = decodeJoinToken(this.secret, token);
     if (!descriptor || descriptor.componentId !== componentId || !this.canRecover(descriptor)) {
+      this.reporter.report(this.unknownComponentReport(componentId, descriptor));
       this.send(connectionId, RELOAD_FRAME);
       return false;
     }
@@ -775,7 +1016,17 @@ export class LiveTSServer {
     try {
       ok = await recovery;
     } catch (e) {
-      console.error(`Failed to recover component ${componentId}:`, e);
+      if (!isReported(e)) {
+        const route = this.recoveringRoute(token);
+        this.reporter.report({
+          code: 'LTS0206',
+          message: `Re-mounting component ${componentId.slice(0, 64)} from its join token failed: ${errorMessage(e)}`,
+          componentId: componentId.slice(0, 64),
+          component: route !== undefined ? this.components.get(route)?.name : undefined,
+          route,
+          error: e
+        });
+      }
     } finally {
       if (this.recovering.get(componentId) === recovery) {
         this.recovering.delete(componentId);
@@ -789,6 +1040,47 @@ export class LiveTSServer {
       );
     }
     return ok;
+  }
+
+  /** Report for a join of a component this server cannot re-mount. */
+  private unknownComponentReport(
+    componentId: string,
+    descriptor: MountDescriptor | null
+  ): ErrorReport {
+    const id = componentId.slice(0, 64);
+    const prefix = `Unknown component ${id} on join; telling the client to reload.`;
+    if (!descriptor || descriptor.componentId !== componentId) {
+      return {
+        code: 'LTS0203',
+        componentId: id,
+        message: `${prefix} Its join token is invalid or was signed with another secret.`
+      };
+    }
+    if (descriptor.route === undefined || !this.components.has(descriptor.route)) {
+      return {
+        code: 'LTS0204',
+        componentId: id,
+        route: descriptor.route,
+        message: `${prefix} No component is registered for route ${JSON.stringify(descriptor.route)} on this server.`,
+        options: [...this.components.keys()],
+        optionsLabel: 'Registered routes',
+        didYouMean:
+          descriptor.route !== undefined
+            ? didYouMean(descriptor.route, this.components.keys())
+            : undefined
+      };
+    }
+    return {
+      code: 'LTS0205',
+      componentId: id,
+      route: descriptor.route,
+      message: `${prefix} Its join token is older than recoveryMaxAgeMs (${this.recoveryMaxAgeMs} ms).`
+    };
+  }
+
+  /** The route in a (verified) join token, for error reports. */
+  private recoveringRoute(token: string): string | undefined {
+    return decodeJoinToken(this.secret, token)?.route;
   }
 
   private canRecover(descriptor: MountDescriptor): boolean {
@@ -815,22 +1107,42 @@ export class LiveTSServer {
     const componentId = descriptor.componentId;
     const props = { ...(descriptor.props ?? {}) };
 
+    const keys: StoreScopeKeys = {};
+    if (descriptor.session !== undefined) keys.session = descriptor.session;
+    if (descriptor.user !== undefined) keys.user = descriptor.user;
+
     const component = new ComponentClass(props);
     component._adoptComponentId(componentId);
     // Fresh issue time, so a long-lived tab keeps a recoverable token
-    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
+    component._setJoinToken(
+      createJoinToken(this.secret, componentId, { route, props, ...keys, reporter: this.reporter })
+    );
+    component._setStoreScope(keys);
     this.attachHookPushSink(component);
     component._attachHost(this.liveViewHost);
-    await component._mount();
+    const trace = this.startTrace(component, route);
+    const mountRecord: Omit<MountRecord, 'seq' | 'ts'> = { t: 'mount', props };
+    const seq = trace?.begin(mountRecord);
 
     let html: string;
     try {
-      await this.restoreState(component, ComponentClass);
-      html = component._render();
+      await component._mount();
+      try {
+        const restored = await this.restoreState(component, ComponentClass);
+        // Replay applies the same persisted state before the first render
+        if (restored !== undefined) mountRecord.restore = restored;
+        html = component._render();
+      } catch (e) {
+        await component._unmount().catch(() => {});
+        throw e;
+      }
     } catch (e) {
-      await component._unmount().catch(() => {});
+      this.traceFailed(trace, seq, e);
+      if (trace) void this.recorder!.finish(componentId);
       throw e;
     }
+    trace?.end();
+    trace?.check(seq!, html);
 
     // Defensive: a drain started (or the id appeared) while we were mounting
     if (this.activeComponents.has(componentId) || this.draining) {
@@ -839,7 +1151,7 @@ export class LiveTSServer {
     }
 
     this.activeComponents.set(componentId, component);
-    this.dev?.componentMounted(componentId, ComponentClass.name, route, props, 0, 'recovery');
+    this.introspector?.componentMounted(componentId, ComponentClass.name, route, props, 0, 'recovery');
     this.setCachedHtml(componentId, html);
     this.componentConnection.set(componentId, connectionId);
     let set = this.connectionComponents.get(connectionId);
@@ -850,6 +1162,7 @@ export class LiveTSServer {
     set.add(componentId);
     // A later join of this id (after a disconnect) is a reconnect: root replace
     this.everJoined.add(componentId);
+    component._markJoined();
 
     // Full replace of the root: the client's DOM may hold any older render
     this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
@@ -857,28 +1170,42 @@ export class LiveTSServer {
     return true;
   }
 
-  private async restoreState(component: LiveView, ComponentClass: ComponentClass): Promise<void> {
+  /** Applies persisted state, if any; returns the JSON it applied. */
+  private async restoreState(
+    component: AnyLiveView,
+    ComponentClass: ComponentClass
+  ): Promise<string | undefined> {
     if (!this.stateStore || ComponentClass.persist !== true) return;
     const key = STATE_KEY_PREFIX + component.getComponentId();
     let saved: string | undefined;
     try {
       saved = await this.stateStore.get(key);
     } catch (e) {
-      console.error(`StateStore.get failed for ${key}:`, e);
-      this.dev?.recordError(component.getComponentId(), 'StateStore.get', e);
+      component._report({
+        code: 'LTS0401',
+        message: `StateStore.get('${key}') failed for ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
+      this.introspector?.recordError(component.getComponentId(), 'StateStore.get', e);
       return;
     }
     if (saved === undefined) return;
     try {
       component._restoreState(saved);
+      return saved;
     } catch (e) {
-      console.warn(`Discarding unreadable persisted state for ${key}:`, e);
+      component._report({
+        code: 'LTS0402',
+        message: `Discarding unreadable persisted state '${key}' of ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
       await this.stateStore.delete(key).catch(() => {});
+      return undefined;
     }
   }
 
   /** Saves an opt-in component's state; writes per component stay in order. */
-  private persistState(component: LiveView): Promise<void> {
+  private persistState(component: AnyLiveView): Promise<void> {
     const store = this.stateStore;
     const ComponentClass = component.constructor as ComponentClass;
     if (!store || ComponentClass.persist !== true) return Promise.resolve();
@@ -888,8 +1215,12 @@ export class LiveTSServer {
     try {
       json = component._snapshotState();
     } catch (e) {
-      console.error(`Cannot serialize state of component ${componentId}:`, e);
-      this.dev?.recordError(componentId, 'serializeState (persist)', e);
+      component._report({
+        code: 'LTS0403',
+        message: `Cannot serialize the state of ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
+      this.introspector?.recordError(componentId, 'serializeState (persist)', e);
       return Promise.resolve();
     }
     const key = STATE_KEY_PREFIX + componentId;
@@ -897,8 +1228,12 @@ export class LiveTSServer {
     const tail = previous
       .then(() => store.set(key, json, this.stateTtlMs))
       .catch(e => {
-        console.error(`StateStore.set failed for ${key}:`, e);
-        this.dev?.recordError(componentId, 'StateStore.set', e);
+        component._report({
+          code: 'LTS0404',
+          message: `StateStore.set('${key}') failed for ${componentName(component)}: ${errorMessage(e)}`,
+          error: e
+        });
+        this.introspector?.recordError(componentId, 'StateStore.set', e);
       });
     this.persistQueues.set(componentId, tail);
     void tail.then(() => {
@@ -1020,12 +1355,29 @@ export class LiveTSServer {
       )
     );
 
+    // Session traces (dev): GET /livets/trace/:componentId with the join token
+    if (this.recorder?.options.http) {
+      this.app.get(LiveTSServer.TRACE_PATH + '/:componentId', async c => {
+        const componentId = c.req.param('componentId') ?? '';
+        const token = c.req.header('x-livets-token') ?? c.req.query('token');
+        if (!this.isValidComponentToken(componentId, token)) {
+          return c.json({ error: 'Forbidden' }, 403);
+        }
+        const text = await this.exportTrace(componentId);
+        if (text === undefined) return c.json({ error: 'No trace for this component' }, 404);
+        c.header('Cache-Control', 'no-store');
+        c.header('Content-Disposition', `attachment; filename="${componentId}.jsonl"`);
+        return c.body(text, 200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+      });
+    }
+
     // LiveTS connector script - serve the built client
     this.app.get('/livets/connector.js', c => {
       c.header('Content-Type', 'application/javascript');
       try {
         return c.text(this.generateConnectorScript());
       } catch (error) {
+        // Shown in the browser console of the page that loads the script
         const message = error instanceof Error ? error.message : String(error);
         return c.text(`console.error(${JSON.stringify(message)});`, 500 as any);
       }
@@ -1069,21 +1421,12 @@ export class LiveTSServer {
   private async handleBrokerEvent(evtJson: string): Promise<void> {
     try {
       // Handle empty or null JSON strings
-      if (!evtJson || evtJson.trim() === '' || evtJson === 'null') {
-        console.warn('⚠️  Received empty or null event JSON:', evtJson);
-        return;
-      }
-
-      const evt = JSON.parse(evtJson);
-
-      // Additional null check after parsing
-      if (!evt || typeof evt !== 'object') {
-        console.warn('⚠️  Parsed event is null or not an object:', evt);
-        return;
-      }
-
-      if (!evt.type) {
-        console.warn('⚠️  Event missing type property:', evt);
+      const evt = evtJson && evtJson.trim() !== '' ? JSON.parse(evtJson) : null;
+      if (!evt || typeof evt !== 'object' || !evt.type) {
+        this.reporter.report({
+          code: 'LTS0209',
+          message: `Ignoring a broker event without a type: ${String(evtJson).slice(0, 200)}`
+        });
         return;
       }
 
@@ -1100,7 +1443,11 @@ export class LiveTSServer {
           break;
       }
     } catch (e) {
-      console.error('Error in broker event handler:', e);
+      this.reporter.report({
+        code: 'LTS0210',
+        message: `Error in the WebSocket event handler: ${errorMessage(e)}`,
+        error: e
+      });
     }
   }
 
@@ -1112,7 +1459,10 @@ export class LiveTSServer {
     try {
       frame = this.parseFrame(raw);
     } catch (e) {
-      console.warn('Dropping malformed client frame:', e instanceof Error ? e.message : e);
+      this.reporter.report({
+        code: 'LTS0208',
+        message: `Dropping a malformed client frame from connection ${connectionId}: ${errorMessage(e)} (frame: ${String(raw).slice(0, 200)})`
+      });
       return;
     }
 
@@ -1134,7 +1484,9 @@ export class LiveTSServer {
               value: frame.value,
               checked: frame.checked,
               dataset: {}
-            }
+            },
+            // Keyboard events: key and modifier state, as on a DOM KeyboardEvent
+            ...frame.meta
           },
           frame.ref
         );
@@ -1175,21 +1527,36 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     if (!component) return false;
 
-    const dev = this.dev;
+    if (isUnhandledEvent(component, eventName)) {
+      this.reportNotAllowedEvent(connectionId, component, eventName);
+      return false;
+    }
+
+    const dev = this.introspector;
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+
+    // Only events that reach a handler are inputs worth replaying
+    const trace = this.recorder?.get(componentId);
+    const seq =
+      trace && component.canHandleEvent(eventName)
+        ? trace.begin({ t: 'event', name: eventName, payload })
+        : undefined;
 
     let newHtml: string;
     const t0 = dev ? performance.now() : 0;
     let t1 = 0;
     // setState inside the handler is covered by this render; no extra push
     this.componentsInEvent.add(componentId);
+    let phase: DevErrorKind = 'handler';
     try {
       await Promise.resolve(component.handleEvent(eventName, payload));
       if (dev) t1 = performance.now();
+      phase = 'render';
       newHtml = component._render();
     } catch (e) {
-      console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
+      this.traceFailed(seq === undefined ? undefined : trace, seq, e);
       component._takeNavigation(); // a failed handler does not navigate
+      this.reportComponentError(connectionId, component, phase, e, eventName);
       dev?.recordError(
         componentId,
         t1 ? `render() after '${eventName}'` : `event '${eventName}'`,
@@ -1203,6 +1570,10 @@ export class LiveTSServer {
       return false;
     } finally {
       this.componentsInEvent.delete(componentId);
+    }
+    if (seq !== undefined) {
+      trace!.end();
+      trace!.check(seq, newHtml);
     }
 
     this.setCachedHtml(componentId, newHtml);
@@ -1253,6 +1624,7 @@ export class LiveTSServer {
   // ----- File uploads (see uploads.ts) -----
 
   static readonly UPLOAD_PATH = '/livets/upload';
+  static readonly TRACE_PATH = '/livets/trace';
   /** Per component; bounds temp disk use to this many × the upload's max body. */
   private static readonly MAX_CONCURRENT_UPLOADS = 4;
 
@@ -1302,7 +1674,12 @@ export class LiveTSServer {
       if (e instanceof UploadError) {
         return uploadResponse(e.status, { error: e.message });
       }
-      console.error(`Upload '${name}' for component ${componentId} failed:`, e);
+      component._report({
+        code: 'LTS0405',
+        message: `Receiving upload '${name}' for ${componentName(component)} failed: ${errorMessage(e)}`,
+        event: name,
+        error: e
+      });
       return uploadResponse(500, { error: 'Upload failed' });
     }
 
@@ -1325,21 +1702,34 @@ export class LiveTSServer {
         // handler, hook pushes after the patch, persisted state, navigation.
         await this.withHookPushBuffer(componentId, async () => {
           const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+          const trace = this.recorder?.get(componentId);
+          const seq = trace?.begin({
+            t: 'upload',
+            name,
+            files: files.map(f => ({ name: f.name, size: f.size, type: f.type }))
+          });
           let newHtml: string;
-          const dev = this.dev;
+          const dev = this.introspector;
           const t0 = dev ? performance.now() : 0;
           let t1 = 0;
           this.componentsInEvent.add(componentId);
           try {
-            await Promise.resolve(component.handleUpload!(name, files));
+            await Promise.resolve(
+              runInComponentScope(component, 'upload', name, () =>
+                component._handleUpload(name, files)
+              )
+            );
             if (dev) t1 = performance.now();
             newHtml = component._render();
           } catch (e) {
+            this.traceFailed(trace, seq, e);
             component._takeNavigation(); // a failed handler does not navigate
             throw e;
           } finally {
             this.componentsInEvent.delete(componentId);
           }
+          trace?.end();
+          trace?.check(seq!, newHtml);
           this.setCachedHtml(componentId, newHtml);
           const t2 = dev ? performance.now() : 0;
           const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
@@ -1361,8 +1751,18 @@ export class LiveTSServer {
         });
       },
       e => {
-        console.error(`Error handling upload '${name}' for component ${componentId}:`, e);
-        this.dev?.recordError(componentId, `upload '${name}'`, e);
+        const connectionId = this.componentConnection.get(componentId);
+        if (connectionId !== undefined && this.activeComponents.get(componentId) === component) {
+          this.reportComponentError(connectionId, component, 'upload', e, name);
+        } else {
+          component._report({
+            code: 'LTS0006',
+            message: `Error in ${componentName(component)} upload handler for '${name}': ${errorMessage(e)}`,
+            event: name,
+            error: e
+          });
+        }
+        this.introspector?.recordError(componentId, `upload '${name}'`, e);
         status = 500;
         body = { error: 'Upload handler failed' };
       }
@@ -1390,7 +1790,12 @@ export class LiveTSServer {
     dirs?.delete(dir);
     if (dirs?.size === 0) this.uploadDirs.delete(componentId);
     await rm(dir, { recursive: true, force: true }).catch(e =>
-      console.error(`Failed to remove upload temp dir ${dir}:`, e)
+      this.reporter.report({
+        code: 'LTS0406',
+        message: `Failed to remove the upload temp dir ${dir}: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      })
     );
   }
 
@@ -1401,6 +1806,41 @@ export class LiveTSServer {
     for (const dir of dirs) {
       void rm(dir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  // ----- Store scopes -----
+
+  /**
+   * Session and user scope keys for a page request. The session id comes
+   * from the `livets_sid` cookie, or is minted (and set as a cookie only if
+   * the component uses a session store). Keys are HMACs of the ids.
+   */
+  private async resolveStoreScope(
+    c: Context
+  ): Promise<{ keys: StoreScopeKeys; newSessionId?: string }> {
+    const cookie = getCookie(c, SESSION_COOKIE);
+    const sessionId = isSessionId(cookie) ? cookie : newSessionId();
+    const keys: StoreScopeKeys = { session: deriveScopeKey(this.secret, 'session', sessionId) };
+    if (this.resolveUser) {
+      const user = await this.resolveUser(c);
+      if (user !== undefined && user !== null && String(user) !== '') {
+        keys.user = deriveScopeKey(this.secret, 'user', String(user));
+      }
+    }
+    return { keys, newSessionId: sessionId === cookie ? undefined : sessionId };
+  }
+
+  private setSessionCookie(c: Context, sessionId: string): void {
+    const forwarded = c.req.header('x-forwarded-proto');
+    const https =
+      (forwarded ?? '').split(',')[0]!.trim() === 'https' ||
+      new URL(c.req.url).protocol === 'https:';
+    setCookie(c, SESSION_COOKIE, sessionId, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: https
+    });
   }
 
   // ----- Navigation -----
@@ -1425,10 +1865,10 @@ export class LiveTSServer {
   }
 
   /** Sends a navigation the component requested (navigate/redirect), after its patches. */
-  private flushNavigation(connectionId: string | undefined, component: LiveView): void {
+  private flushNavigation(connectionId: string | undefined, component: AnyLiveView): void {
     const nav = component._takeNavigation();
     if (!nav) return;
-    this.dev?.record({
+    this.introspector?.record({
       componentId: component.getComponentId(),
       kind: 'navigate',
       name: nav.to,
@@ -1466,7 +1906,13 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     // Disconnected or destroyed meanwhile: skip; a rejoin re-syncs the client
     if (connectionId === undefined || !component || !component.isMounted()) return;
-    this.renderAndPush(connectionId, componentId, component, 'server (setState outside an event)');
+    try {
+      this.renderAndPush(connectionId, componentId, component, 'server (setState outside an event)');
+    } catch (e) {
+      component._takeNavigation();
+      this.reportComponentError(connectionId, component, 'render', e);
+      return;
+    }
     // navigate()/redirect() from a timer or pub/sub handler
     this.flushNavigation(connectionId, component);
   }
@@ -1485,33 +1931,130 @@ export class LiveTSServer {
     if (this.componentConnection.get(componentId) !== connectionId) return;
     const component = this.activeComponents.get(componentId);
     if (!component || !component.isMounted()) return;
-    if (!reconnect) {
-      this.renderAndPush(connectionId, componentId, component, 'join sync');
-      return;
+    try {
+      if (!reconnect) {
+        this.renderAndPush(connectionId, componentId, component, 'join sync');
+        return;
+      }
+      const t0 = this.introspector ? performance.now() : 0;
+      const html = component._render();
+      this.setCachedHtml(componentId, html);
+      const frame = encodePatchFrame(componentId, [['e', '', html]]);
+      this.introspector?.record(
+        {
+          componentId,
+          kind: 'render',
+          source: 'reconnect (root replace)',
+          renderMs: performance.now() - t0
+        },
+        { frame }
+      );
+      this.send(connectionId, frame);
+    } catch (e) {
+      this.reportComponentError(connectionId, component, 'render', e);
     }
-    const t0 = this.dev ? performance.now() : 0;
-    const html = component._render();
-    this.setCachedHtml(componentId, html);
-    const frame = encodePatchFrame(componentId, [['e', '', html]]);
-    this.dev?.record(
-      {
-        componentId,
-        kind: 'render',
-        source: 'reconnect (root replace)',
-        renderMs: performance.now() - t0
-      },
-      { frame }
+  }
+
+  // ----- Error reporting (server log; browser overlay in dev) -----
+
+  /**
+   * Logs a handler/render/upload error (coded, with the component class), and
+   * in dev mode also sends it to the browser. In production the client gets
+   * nothing beyond the usual ack: no message, no stack.
+   */
+  private reportComponentError(
+    connectionId: string,
+    component: LiveView,
+    kind: DevErrorKind,
+    error: unknown,
+    event?: string
+  ): void {
+    const name = componentName(component);
+    const record = this.reportFor(component, {
+      code: COMPONENT_ERROR_CODES[kind],
+      message: `Error in ${name} ${describeFailure(kind, event)}: ${errorMessage(error)}`,
+      event,
+      error
+    });
+    this.sendDevError(connectionId, kind, record);
+  }
+
+  /** A `ts-on:` event that names no allowlisted handler (a common mistake). */
+  private reportNotAllowedEvent(connectionId: string, component: LiveView, event: string): void {
+    const record = this.reportFor(component, component._unknownEventReport(event));
+    this.sendDevError(connectionId, 'event-not-allowed', record);
+  }
+
+  /** Reports with the component's class and id. */
+  private reportFor(component: LiveView, report: ErrorReport): ErrorRecord {
+    return this.reporter.report({
+      component: componentName(component),
+      componentId: component.getComponentId(),
+      ...report
+    });
+  }
+
+  /** Dev only: sends a coded error to the browser overlay. */
+  private sendDevError(connectionId: string, kind: DevErrorKind, record: ErrorRecord): void {
+    if (!this.dev) return;
+    this.send(
+      connectionId,
+      encodeDevErrorFrame({
+        kind,
+        componentId: record.componentId ?? '',
+        component: record.component ?? 'LiveView',
+        event: record.event,
+        message: record.message,
+        stack: record.stack,
+        code: record.code,
+        title: record.title,
+        fix: record.fix,
+        docs: record.docs,
+        file: record.file,
+        options: record.options,
+        optionsLabel: record.optionsLabel,
+        didYouMean: record.didYouMean
+      })
     );
-    this.send(connectionId, frame);
+  }
+
+  /**
+   * Dev only, after every render: warns about attributes LiveTS ignores
+   * (other frameworks' look-alikes, unknown ts-on: types and modifiers,
+   * ts-on: handlers that are not allowlisted), once per class and attribute.
+   */
+  private inspectRender(component: LiveView, html: string): void {
+    const overridden = component.handleEvent !== LiveView.prototype.handleEvent;
+    let findings;
+    try {
+      findings = checkTemplate(html, {
+        component: componentName(component),
+        handlers: overridden ? undefined : component._allowedEventNames()
+      });
+    } catch {
+      return; // a checker bug must never break rendering
+    }
+    if (findings.length === 0) return;
+    const ComponentClass = component.constructor;
+    let seen = this.reportedTemplateFindings.get(ComponentClass);
+    if (!seen) {
+      seen = new Set();
+      this.reportedTemplateFindings.set(ComponentClass, seen);
+    }
+    for (const finding of findings) {
+      if (seen.has(finding.key)) continue;
+      seen.add(finding.key);
+      this.reportFor(component, finding.report);
+    }
   }
 
   private renderAndPush(
     connectionId: string,
     componentId: string,
-    component: LiveView,
+    component: AnyLiveView,
     source: string
   ): void {
-    const dev = this.dev;
+    const dev = this.introspector;
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
     const t0 = dev ? performance.now() : 0;
     const newHtml = component._render();
@@ -1562,7 +2105,7 @@ export class LiveTSServer {
   private async destroyComponent(componentId: string): Promise<void> {
     this.clearReap(componentId);
     const component = this.activeComponents.get(componentId);
-    if (component) this.dev?.componentUnmounted(componentId);
+    if (component) this.introspector?.componentUnmounted(componentId);
     this.activeComponents.delete(componentId);
     this.eventQueues.delete(componentId);
     this.hookPushBuffers.delete(componentId);
@@ -1583,16 +2126,81 @@ export class LiveTSServer {
     }
 
     if (component) {
+      const trace = this.recorder?.get(componentId);
+      const seq = component.isMounted() ? trace?.begin({ t: 'unmount' }) : undefined;
       try {
         await component._unmount();
       } catch (e) {
-        console.error(`Error unmounting component ${componentId}:`, e);
-        this.dev?.recordError(componentId, 'unmount()', e);
+        // unmount() failures were already reported (LTS0007) by the component
+        if (!isReported(e)) {
+          component._report({
+            code: 'LTS0007',
+            message: `Error unmounting ${componentName(component)}: ${errorMessage(e)}`,
+            error: e
+          });
+        }
+        this.introspector?.recordError(componentId, 'unmount()', e);
+        this.traceFailed(trace, seq, e);
       } finally {
         // Belt and braces: _unmount already does this, even when it throws
         component._disposeResources();
+        if (seq !== undefined) trace!.end();
+        await this.recorder?.finish(componentId);
       }
     }
+  }
+
+  // ===== Session recording =====
+
+  /** Starts recording a component that is about to mount (unless sampled out). */
+  private startTrace(component: AnyLiveView, route: string): ComponentTrace | undefined {
+    const trace = this.recorder?.start(component, {
+      component: component.constructor.name || 'LiveView',
+      route
+    });
+    component._setInputTap(trace);
+    return trace;
+  }
+
+  /** Records a failed step and tells the developer where the reproduction is. */
+  private traceFailed(
+    trace: ComponentTrace | undefined,
+    seq: number | undefined,
+    error: unknown
+  ): void {
+    if (!trace || seq === undefined) return;
+    trace.end();
+    trace.error(seq, error);
+    console.error(
+      `LiveTS: session trace of this component: ${trace.path} ` +
+        `(replay it with replay() from @magnusbag/livets-testing)`
+    );
+  }
+
+  /** Path of a component's session trace file, if it was recorded. */
+  getTracePath(componentId: string): string | undefined {
+    return this.recorder?.pathOf(componentId);
+  }
+
+  /**
+   * The JSONL session trace of a component (flushed first), or undefined if
+   * it was not recorded. Feed it to `replay()` from @magnusbag/livets-testing.
+   */
+  exportTrace(componentId: string): Promise<string | undefined> {
+    return this.recorder ? this.recorder.export(componentId) : Promise.resolve(undefined);
+  }
+
+  /** Adds a note to a component's trace (e.g. "user reported the bug here"). */
+  markTrace(componentId: string, note: string): boolean {
+    const trace = this.recorder?.get(componentId);
+    if (!trace) return false;
+    trace.mark(String(note).slice(0, 1000));
+    return true;
+  }
+
+  /** Writes every buffered trace record to disk. */
+  async flushTraces(): Promise<void> {
+    await this.recorder?.flushAll();
   }
 
   /**
@@ -1606,7 +2214,7 @@ export class LiveTSServer {
     for (const componentId of set) {
       if (this.componentConnection.get(componentId) !== connectionId) continue;
       this.componentConnection.delete(componentId);
-      this.dev?.record({ componentId, kind: 'leave', source: 'disconnect' });
+      this.introspector?.record({ componentId, kind: 'leave', source: 'disconnect' });
       if (this.reconnectGraceMs > 0) {
         this.scheduleReap(componentId, this.reconnectGraceMs);
       } else {
@@ -1617,23 +2225,25 @@ export class LiveTSServer {
 
   /** Builds a v2 patch frame, or null if nothing changed. */
   private buildPatchMessage(componentId: string, oldHtml: string, newHtml: string): string | null {
-    if (this.rustEngine) {
-      try {
-        return this.rustEngine.renderComponentMessage(componentId, oldHtml, newHtml);
-      } catch (e) {
-        console.warn('Rust diff failed, falling back to full replace:', e);
-      }
-    }
-    if (oldHtml === newHtml) return null;
-    // Full replace of the component root ("" target); newHtml includes the root element.
-    return encodePatchFrame(componentId, [['e', '', newHtml]]);
+    return buildPatchFrame(this.rustEngine, componentId, oldHtml, newHtml, e =>
+      this.reporter.report({
+        code: 'LTS0307',
+        message: `The Rust differ failed for component ${componentId}; sending a full replace instead: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      })
+    );
   }
 
   private send(connectionId: string, message: string): void {
     try {
       this.rustBroker?.sendToConnection(connectionId, message);
     } catch (e) {
-      console.error('Failed sending message via broker:', e);
+      this.reporter.report({
+        code: 'LTS0211',
+        message: `Sending a frame to connection ${connectionId} failed: ${errorMessage(e)}`,
+        error: e
+      });
     }
   }
 
@@ -1642,11 +2252,12 @@ export class LiveTSServer {
       const clientPath = require.resolve('@magnusbag/livets-client/dist/connector.js');
       return readFileSync(clientPath, 'utf-8');
     } catch (error) {
-      const message =
-        'LiveTS: could not load @magnusbag/livets-client/dist/connector.js. ' +
-        'Install @magnusbag/livets-client and build it (npm run build:client).';
-      console.error(message, error);
-      throw new Error(message);
+      const record = this.reporter.report({
+        code: 'LTS0306',
+        message: 'LiveTS could not load @magnusbag/livets-client/dist/connector.js.',
+        error
+      });
+      throw new Error(`[${record.code}] ${record.message} Fix: ${record.fix} Docs: ${record.docs}`);
     }
   }
 
@@ -1690,4 +2301,55 @@ function uploadResponse(status: number, body: Record<string, unknown>): Response
     status,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
   });
+}
+
+/** True if the default allowlist (not an overridden handleEvent) rejects `event`. */
+function isUnhandledEvent(component: LiveView, event: string): boolean {
+  return (
+    component.handleEvent === LiveView.prototype.handleEvent && !component.canHandleEvent(event)
+  );
+}
+
+const COMPONENT_ERROR_CODES: Record<DevErrorKind, ErrorCode> = {
+  handler: 'LTS0002',
+  render: 'LTS0003',
+  upload: 'LTS0006',
+  'event-not-allowed': 'LTS0001'
+};
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** "handler for event 'x'" etc., for server log lines. */
+function describeFailure(kind: DevErrorKind, event?: string): string {
+  if (kind === 'handler') return `handler for event '${event}'`;
+  if (kind === 'upload') return `upload handler for '${event}'`;
+  return event !== undefined ? `render after event '${event}'` : 'render()';
+}
+
+function componentName(component: LiveView): string {
+  return component.constructor?.name || 'LiveView';
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Development-only 500 page for a component that failed its initial render. */
+function renderDevErrorPage(component: string, path: string, error: unknown): string {
+  const err = error instanceof Error ? error : undefined;
+  const detail = err ? (err.stack ?? err.message) : String(error);
+  return (
+    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>LiveTS error</title></head>' +
+    '<body style="font:14px/1.5 system-ui,sans-serif;margin:2rem;color:#1a1a1a">' +
+    `<h1 style="font-size:1.25rem;color:#b00020">${escapeHtml(component || 'Component')} failed to render ${escapeHtml(path)}</h1>` +
+    `<pre style="white-space:pre-wrap;background:#f6f6f6;padding:1rem;border-radius:6px">${escapeHtml(detail)}</pre>` +
+    '<p style="color:#666">Shown because the LiveTS server runs with <code>dev: true</code>.</p>' +
+    '</body></html>'
+  );
 }

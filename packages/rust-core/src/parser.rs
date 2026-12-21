@@ -1,7 +1,8 @@
 //! Client→server WebSocket frame parsing (wire protocol v2)
 //!
 //! Every frame is a JSON array decoded with `serde_json`:
-//! - `["e", componentId, eventName, value, checked, tagName, ref?]`
+//! - `["e", componentId, eventName, value, checked, tagName, ref?, meta?]`
+//!   (`meta` = `{key, ctrlKey?, shiftKey?, altKey?, metaKey?}`, only after a ref)
 //! - `["j", componentId, joinToken]`
 //! - `["h", componentId, eventName, payload]` (client hook event)
 //! - `["p"]`
@@ -39,7 +40,7 @@ impl EventParser {
 
         match (kind, parts.len()) {
             ("p", 1) => Ok(ClientFrame::Ping),
-            ("e", 6 | 7) => Ok(ClientFrame::Event {
+            ("e", 6..=8) => Ok(ClientFrame::Event {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 event_name: non_empty_str(&parts[2], "eventName")?,
                 value: str_field(&parts[3], "value")?,
@@ -50,6 +51,10 @@ impl EventParser {
                 event_ref: match parts.get(6) {
                     None => None,
                     Some(v) => Some(ref_field(v)?),
+                },
+                meta: match parts.get(7) {
+                    None => None,
+                    Some(v) => Some(meta_field(v)?),
                 },
             }),
             ("j", 3) => Ok(ClientFrame::Join {
@@ -91,6 +96,35 @@ fn ref_field(value: &Value) -> Result<u64> {
         })
 }
 
+fn bool_or_false(obj: &serde_json::Map<String, Value>, name: &str) -> Result<bool> {
+    match obj.get(name) {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| {
+            LiveTSError::InvalidInput(format!("Field 'meta.{}' must be a boolean", name))
+        }),
+    }
+}
+
+/// Event details object (8th element). Unknown fields are ignored.
+fn meta_field(value: &Value) -> Result<EventMeta> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| LiveTSError::InvalidInput("Field 'meta' must be an object".to_string()))?;
+    Ok(EventMeta {
+        key: obj
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                LiveTSError::InvalidInput("Field 'meta.key' must be a string".to_string())
+            })?,
+        ctrl_key: bool_or_false(obj, "ctrlKey")?,
+        shift_key: bool_or_false(obj, "shiftKey")?,
+        alt_key: bool_or_false(obj, "altKey")?,
+        meta_key: bool_or_false(obj, "metaKey")?,
+    })
+}
+
 fn non_empty_str(value: &Value, name: &str) -> Result<String> {
     let s = str_field(value, name)?;
     if s.is_empty() {
@@ -129,6 +163,7 @@ mod tests {
                 checked: false,
                 tag_name: "button".to_string(),
                 event_ref: None,
+                meta: None,
             }
         );
     }
@@ -150,6 +185,47 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_event_frame_with_meta() {
+        let parser = EventParser::new();
+        let message = format!(
+            r#"["e","{}","search","ab",false,"input",3,{{"key":"Enter","ctrlKey":true,"future":1}}]"#,
+            ID
+        );
+        let frame = parser.parse_frame(&message).unwrap();
+        match &frame {
+            ClientFrame::Event {
+                event_ref, meta, ..
+            } => {
+                assert_eq!(*event_ref, Some(3));
+                assert_eq!(
+                    meta.as_ref().unwrap(),
+                    &EventMeta {
+                        key: "Enter".to_string(),
+                        ctrl_key: true,
+                        ..Default::default()
+                    }
+                );
+            }
+            other => panic!("unexpected frame: {:?}", other),
+        }
+        let json = serde_json::to_value(frame).unwrap();
+        assert_eq!(
+            json["meta"],
+            serde_json::json!({
+                "key": "Enter",
+                "ctrlKey": true,
+                "shiftKey": false,
+                "altKey": false,
+                "metaKey": false
+            })
+        );
+        // Without meta the key is omitted (clicks, old clients).
+        let old = format!(r#"["e","{}","save","",false,"button",1]"#, ID);
+        let json = serde_json::to_value(parser.parse_frame(&old).unwrap()).unwrap();
+        assert!(json.get("meta").is_none());
+    }
+
+    #[test]
     fn test_parse_event_with_special_characters() {
         let parser = EventParser::new();
         let value = "a|b|c \"quoted\" back\\slash\nnew line æøå 🦀 \u{2028}";
@@ -163,7 +239,9 @@ mod tests {
                 checked,
                 tag_name,
                 event_ref,
+                meta,
             } => {
+                assert_eq!(meta, None);
                 assert_eq!(event_ref, None);
                 assert_eq!(component_id, ID);
                 assert_eq!(event_name, "input");
@@ -279,6 +357,13 @@ mod tests {
             r#"["e","id","click","",false,"button",null]"#,
             r#"["e","id","click","",false,"button",9007199254740992]"#,
             r#"["e","id","click","",false,"button",1,2]"#,
+            r#"["e","id","click","",false,"button",1,{"key":"a"},3]"#,
+            r#"["e","id","click","",false,"button",null,{"key":"a"}]"#,
+            r#"["e","id","click","",false,"button",1,null]"#,
+            r#"["e","id","click","",false,"button",1,"a"]"#,
+            r#"["e","id","click","",false,"button",1,{}]"#,
+            r#"["e","id","click","",false,"button",1,{"key":1}]"#,
+            r#"["e","id","click","",false,"button",1,{"key":"a","ctrlKey":1}]"#,
         ];
         for frame in invalid {
             assert!(

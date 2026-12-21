@@ -2,7 +2,7 @@
  * Component rendering utilities for LiveTS
  */
 
-import { LiveView } from './live-view';
+import type { LiveView } from './live-view';
 import { escapeHtml } from './utils';
 import type { ComponentProps, RenderOptions } from './types';
 
@@ -10,10 +10,10 @@ export class ComponentRenderer {
   /**
    * Renders a component to an HTML string
    */
-  static async renderToString<T extends LiveView>(
-    ComponentClass: new (props?: ComponentProps) => T,
-    props?: ComponentProps
-  ): Promise<string> {
+  static async renderToString<
+    P extends object = ComponentProps,
+    T extends LiveView<any, P> = LiveView<any, P>
+  >(ComponentClass: new (props?: P) => T, props?: P): Promise<string> {
     const component = new ComponentClass(props);
 
     try {
@@ -27,11 +27,10 @@ export class ComponentRenderer {
   /**
    * Renders a component with layout wrapper
    */
-  static async renderWithLayout<T extends LiveView>(
-    ComponentClass: new (props?: ComponentProps) => T,
-    props?: ComponentProps,
-    options?: RenderOptions
-  ): Promise<string> {
+  static async renderWithLayout<
+    P extends object = ComponentProps,
+    T extends LiveView<any, P> = LiveView<any, P>
+  >(ComponentClass: new (props?: P) => T, props?: P, options?: RenderOptions): Promise<string> {
     const componentHtml = await this.renderToString(ComponentClass, props);
     return renderLayout(componentHtml, options);
   }

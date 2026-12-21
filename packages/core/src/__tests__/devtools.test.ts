@@ -257,7 +257,7 @@ describe('dev tools off', () => {
     try {
       const { app, server } = makeServer();
       assert.equal(server.getDevtools(), undefined);
-      assert.equal((server as any).dev, undefined);
+      assert.equal((server as any).introspector, undefined);
       assert.equal((await app.request('/_livets/mcp', { method: 'POST' })).status, 404);
       assert.equal((await app.request('/_livets/devtools.js')).status, 404);
       const { html } = await renderPage(app);
