@@ -32,32 +32,20 @@ export declare class LiveTsEngine {
   constructor()
   /** Renders a component and returns the diff patches */
   renderComponent(componentId: string, oldHtml: string, newHtml: string): string
-  /** Renders a component and returns compact string patches for ultra-efficient WebSocket transmission */
-  renderComponentCompact(componentId: string, oldHtml: string, newHtml: string): string
   /**
-   * Renders a component and returns complete ultra-compact WebSocket message
-   * This eliminates ALL JSON operations in TypeScript layer
+   * Diffs old/new HTML and returns a complete wire-protocol v2 patch frame
+   * (`["p", componentId, [[op, target, ...args], ...]]`), or `null` when
+   * nothing changed.
    */
-  renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string
+  renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string | null
   /**
-   * Parse WebSocket event message directly in Rust (Phase 1 optimization)
-   * This eliminates Node.js parsing overhead and reduces FFI crossings
+   * Parses a raw client→server frame (wire protocol v2) and returns it
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName}`,
+   * `{"kind":"j",componentId,token}` or `{"kind":"p"}`.
    */
-  parseEventMessage(rawMessage: string): string
-  /** Fast check if message is a ping (avoids parsing overhead) */
+  parseClientFrame(rawMessage: string): string
+  /** Fast check if message is a ping frame (`["p"]`) */
   isPingMessage(rawMessage: string): boolean
-  /** Set the TypeScript event processor callback */
-  setEventProcessor(callback: (...args: any[]) => any): NapiResult
-  /**
-   * Parse event and prepare for processing (Phase 2 step 1)
-   * Returns parsed event data with cached HTML for TypeScript processing
-   */
-  parseEventAndGetCache(rawMessage: string): string
-  /**
-   * Process response and generate message (Phase 2 step 2)
-   * Takes new HTML from TypeScript and generates optimized diff response
-   */
-  processResponseAndGenerateMessage(componentId: string, oldHtml: string, newHtml: string): string
   /** Cache component HTML (useful for initial renders) */
   cacheComponentHtml(componentId: string, html: string): void
   /** Get cached component HTML */

@@ -1,33 +1,87 @@
 /**
- * LiveTS Client Connector - Ultra-minimal browser runtime for LiveTS applications
- * Optimized for compact WebSocket messages only
+ * LiveTS Client Connector - minimal browser runtime for LiveTS applications
+ *
+ * Speaks wire protocol v2: every WebSocket frame is a JSON array.
+ *   client → server: ["e", componentId, eventName, value, checked, tagName]
+ *                    ["j", componentId, joinToken]
+ *                    ["p"]
+ *   server → client: ["p", componentId, [[op, target, ...args], ...]]
+ *                    ["r"]  (reload the page)
+ *
+ * Patch targets are data-ts-sel values; "" targets the component root
+ * [data-livets-id=componentId].
  */
+
+type PatchHandler = (element: Element, args: unknown[]) => void;
+
+const str = (value: unknown): string => (value == null ? '' : String(value));
+
+/** Patch op → handler. Add new ops here. */
+const PATCH_OPS: Record<string, PatchHandler> = {
+  // set text
+  t: (el, [text]) => {
+    el.textContent = str(text);
+  },
+  // set attribute
+  a: (el, [attr, value]) => {
+    el.setAttribute(str(attr), str(value));
+  },
+  // remove attribute
+  r: (el, [attr]) => {
+    el.removeAttribute(str(attr));
+  },
+  // set innerHTML
+  h: (el, [html]) => {
+    el.innerHTML = str(html);
+  },
+  // replace element
+  e: (el, [html]) => {
+    el.outerHTML = str(html);
+  },
+  // insert adjacent HTML (position: beforebegin | afterbegin | beforeend | afterend)
+  i: (el, [position, html]) => {
+    el.insertAdjacentHTML(str(position) as InsertPosition, str(html));
+  },
+  // remove element
+  d: el => {
+    el.remove();
+  }
+};
+
+/** Events handled via event delegation. */
+const DELEGATED_EVENTS = ['click', 'input', 'change', 'submit'];
+
+/** Matches ts-on:<type> with optional modifiers, e.g. ts-on:click.prevent.stop */
+const EVENT_ATTR = /^ts-on:([a-z]+)((?:\.[a-z]+)*)$/;
+
+interface Binding {
+  attrName: string;
+  handler: string;
+  modifiers: Set<string>;
+}
+
+const MAX_RECONNECT_DELAY = 30000;
+const BASE_RECONNECT_DELAY = 500;
 
 class LiveTSConnector {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 5;
-  private reconnectDelay = 1000;
   private pingInterval: number | null = null;
 
   constructor() {
-    this.init();
-  }
-
-  private init(): void {
     this.connect();
     this.setupEventDelegation();
   }
 
-  private connect(): void {
-    const wsUrl = this.getWebSocketUrl();
+  // ----- Connection -----
 
+  private connect(): void {
     try {
-      this.ws = new WebSocket(wsUrl);
+      this.ws = new WebSocket(this.getWebSocketUrl());
       this.ws.onopen = () => this.onOpen();
       this.ws.onmessage = event => this.onMessage(event);
       this.ws.onclose = () => this.onClose();
-      this.ws.onerror = error => this.onError(error);
+      this.ws.onerror = error => console.error('WebSocket error:', error);
     } catch (error) {
       console.error('Failed to create WebSocket connection:', error);
       this.scheduleReconnect();
@@ -37,19 +91,8 @@ class LiveTSConnector {
   private onOpen(): void {
     console.log('🔗 LiveTS connected');
     this.reconnectAttempts = 0;
+    this.joinAll();
     this.startPing();
-  }
-
-  private onMessage(event: MessageEvent): void {
-    try {
-      const msg = JSON.parse(event.data);
-      if (msg.t === 'p') {
-        // Ultra-compact format: {t: 'p', c: 'shortId', d: ['op|sel|data', ...]}
-        this.applyCompactPatches(msg.d || []);
-      }
-    } catch (error) {
-      console.error('Failed to parse message:', error);
-    }
   }
 
   private onClose(): void {
@@ -58,24 +101,31 @@ class LiveTSConnector {
     this.scheduleReconnect();
   }
 
-  private onError(error: Event): void {
-    console.error('WebSocket error:', error);
+  /** Exponential backoff with full jitter, unlimited attempts, capped. */
+  private scheduleReconnect(): void {
+    const cap = Math.min(MAX_RECONNECT_DELAY, BASE_RECONNECT_DELAY * 2 ** this.reconnectAttempts);
+    this.reconnectAttempts++;
+    const delay = cap / 2 + Math.random() * (cap / 2);
+    setTimeout(() => this.connect(), delay);
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectAttempts < this.maxReconnectAttempts) {
-      this.reconnectAttempts++;
-      setTimeout(() => this.connect(), this.reconnectDelay * this.reconnectAttempts);
+  /** (Re-)join every component on the page; done on every (re)connect. */
+  private joinAll(): void {
+    document.querySelectorAll<HTMLElement>('[data-livets-id]').forEach(el => {
+      const id = el.dataset.livetsId;
+      if (id) this.send(['j', id, el.getAttribute('data-livets-token') ?? '']);
+    });
+  }
+
+  private send(frame: unknown[]): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(frame));
     }
   }
 
   private startPing(): void {
-    this.pingInterval = window.setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        // Ultra-compact ping: just "p" (3 bytes vs 19 bytes - 84% reduction)
-        this.ws.send('"p"');
-      }
-    }, 30000);
+    this.stopPing();
+    this.pingInterval = window.setInterval(() => this.send(['p']), 30000);
   }
 
   private stopPing(): void {
@@ -85,88 +135,110 @@ class LiveTSConnector {
     }
   }
 
-  private setupEventDelegation(): void {
-    // Single event listener for all ts-on: events
-    document.addEventListener('click', e => this.handleEvent(e, 'click'));
-    document.addEventListener('input', e => this.handleEvent(e, 'input'));
-    document.addEventListener('change', e => this.handleEvent(e, 'change'));
-    document.addEventListener('submit', e => this.handleEvent(e, 'submit'));
-  }
+  // ----- Incoming -----
 
-  private handleEvent(event: Event, type: string): void {
-    const target = event.target as Element;
-    const element = target.closest(`[ts-on\\:${type}]`);
-    if (!element) return;
+  private onMessage(event: MessageEvent): void {
+    let frame: unknown;
+    try {
+      frame = JSON.parse(event.data);
+    } catch (error) {
+      console.error('Failed to parse message:', error);
+      return;
+    }
+    if (!Array.isArray(frame)) return;
 
-    const handler = element.getAttribute(`ts-on:${type}`);
-    const componentElement = element.closest('[data-livets-id]') as HTMLElement;
-    if (!handler || !componentElement) return;
-
-    const componentId = componentElement.dataset.livetsId;
-    if (!componentId) return;
-
-    event.preventDefault();
-    this.sendEvent(componentId, handler, this.extractEventData(event, element));
-  }
-
-  private extractEventData(event: Event, element: Element): any {
-    const target = element as HTMLInputElement;
-    return {
-      type: event.type,
-      target: {
-        tagName: element.tagName.toLowerCase(),
-        value: target.value || undefined,
-        checked: target.checked || undefined,
-        dataset: target.dataset || {}
-      }
-    };
-  }
-
-  private sendEvent(componentId: string, eventName: string, payload: any): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      // Ultra-compact event format: "e|shortId|eventName|value|checked|tagName"
-      // Example: "e|abc123|increment||false|button" (~30 bytes vs ~200 bytes - 85% reduction)
-      const shortId = componentId.substring(0, 8);
-      const value = payload?.target?.value || '';
-      const checked = payload?.target?.checked ? '1' : '0';
-      const tagName = payload?.target?.tagName || '';
-
-      const compactEvent = `"e|${shortId}|${eventName}|${value}|${checked}|${tagName}"`;
-      this.ws.send(compactEvent);
+    switch (frame[0]) {
+      case 'p':
+        this.applyPatches(str(frame[1]), Array.isArray(frame[2]) ? frame[2] : []);
+        break;
+      case 'r':
+        window.location.reload();
+        break;
+      default:
+        console.warn('LiveTS: unknown server frame', frame[0]);
     }
   }
 
-  private applyCompactPatches(compactPatches: string[]): void {
-    compactPatches.forEach(compact => {
-      try {
-        const parts = compact.split('|');
-        const op = parts[0];
-        const selector = `[data-ts-sel="${parts[1]}"]`;
-        const element = document.querySelector(selector);
-
-        if (!element) return;
-
-        switch (op) {
-          case 't': // UpdateText
-            element.textContent = parts[2] || '';
-            break;
-          case 'a': // SetAttribute
-            element.setAttribute(parts[2], parts[3] || '');
-            break;
-          case 'r': // RemoveAttribute
-            element.removeAttribute(parts[2]);
-            break;
-          case 'h': // ReplaceInnerHtml
-            element.innerHTML = parts[2] || '';
-            break;
-          case 'e': // ReplaceElement
-            element.outerHTML = parts[2] || '';
-            break;
-        }
-      } catch (error) {
-        console.error('Failed to apply patch:', compact, error);
+  private applyPatches(componentId: string, patches: unknown[]): void {
+    for (const patch of patches) {
+      if (!Array.isArray(patch)) continue;
+      const [op, target, ...args] = patch;
+      const handler = PATCH_OPS[str(op)];
+      if (!handler) {
+        console.warn('LiveTS: unknown patch op', op);
+        continue;
       }
-    });
+      const element = this.findTarget(componentId, str(target));
+      if (!element) {
+        console.warn('LiveTS: patch target not found', target);
+        continue;
+      }
+      try {
+        handler(element, args);
+      } catch (error) {
+        console.error('Failed to apply patch:', patch, error);
+      }
+    }
+  }
+
+  private findTarget(componentId: string, target: string): Element | null {
+    const selector =
+      target === ''
+        ? `[data-livets-id="${CSS.escape(componentId)}"]`
+        : `[data-ts-sel="${CSS.escape(target)}"]`;
+    return document.querySelector(selector);
+  }
+
+  // ----- Outgoing events -----
+
+  private setupEventDelegation(): void {
+    for (const type of DELEGATED_EVENTS) {
+      document.addEventListener(type, e => this.handleEvent(e));
+    }
+  }
+
+  /** Finds the closest element (from the event target up) bound to this event type. */
+  private findBinding(start: Element | null, type: string): [Element, Binding] | null {
+    for (let el = start; el; el = el.parentElement) {
+      for (const attr of Array.from(el.attributes)) {
+        const match = EVENT_ATTR.exec(attr.name);
+        if (match && match[1] === type) {
+          return [
+            el,
+            {
+              attrName: attr.name,
+              handler: attr.value,
+              modifiers: new Set(match[2]!.split('.').filter(Boolean))
+            }
+          ];
+        }
+      }
+    }
+    return null;
+  }
+
+  private handleEvent(event: Event): void {
+    const found = this.findBinding(event.target as Element | null, event.type);
+    if (!found) return;
+    const [element, binding] = found;
+
+    const componentElement = element.closest<HTMLElement>('[data-livets-id]');
+    const componentId = componentElement?.dataset.livetsId;
+    if (!binding.handler || !componentId) return;
+
+    if (event.type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
+    if (binding.modifiers.has('stop')) event.stopPropagation();
+    if (binding.modifiers.has('once')) element.removeAttribute(binding.attrName);
+
+    const input = element as HTMLInputElement;
+    this.send([
+      'e',
+      componentId,
+      binding.handler,
+      typeof input.value === 'string' ? input.value : '',
+      input.checked === true,
+      element.tagName.toLowerCase()
+    ]);
   }
 
   private getWebSocketUrl(): string {

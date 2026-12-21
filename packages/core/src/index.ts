@@ -11,3 +11,4 @@ export { ComponentRenderer } from './renderer';
 export * from './types';
 export * from './decorators';
 export * from './utils';
+export * from './protocol';

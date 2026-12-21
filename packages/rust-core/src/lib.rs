@@ -41,7 +41,6 @@ pub struct LiveTSEngine {
     html_differ: HtmlDiffer,
     event_parser: EventParser,
     component_cache: ComponentCache,
-    event_processor_callback: Option<ThreadsafeFunction<String>>,
 }
 
 #[napi]
@@ -53,7 +52,6 @@ impl LiveTSEngine {
             html_differ: HtmlDiffer::new(),
             event_parser: EventParser::new(),
             component_cache: ComponentCache::new(1000),
-            event_processor_callback: None,
         }
     }
 
@@ -76,142 +74,37 @@ impl LiveTSEngine {
         Ok(serialized)
     }
 
-    /// Renders a component and returns compact string patches for ultra-efficient WebSocket transmission
-    #[napi]
-    pub fn render_component_compact(
-        &self,
-        _component_id: String,
-        old_html: String,
-        new_html: String,
-    ) -> napi::Result<String> {
-        let patches = self
-            .html_differ
-            .diff(&old_html, &new_html)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-
-        // Convert patches to compact string format
-        let compact_patches = self
-            .html_differ
-            .patches_to_compact(patches);
-
-        let serialized = serde_json::to_string(&compact_patches)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-
-        Ok(serialized)
-    }
-
-    /// Renders a component and returns complete ultra-compact WebSocket message
-    /// This eliminates ALL JSON operations in TypeScript layer
+    /// Diffs old/new HTML and returns a complete wire-protocol v2 patch frame
+    /// (`["p", componentId, [[op, target, ...args], ...]]`), or `null` when
+    /// nothing changed.
     #[napi]
     pub fn render_component_message(
         &self,
         component_id: String,
         old_html: String,
         new_html: String,
-    ) -> napi::Result<String> {
-        let patches = self
-            .html_differ
-            .diff(&old_html, &new_html)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-
-        // Convert patches to compact string format
-        let compact_patches = self
-            .html_differ
-            .patches_to_compact(patches);
-
-        // Build complete WebSocket message using direct string formatting
-        let short_id = &component_id[..8.min(component_id.len())];
-        let patches_str = compact_patches
-            .iter()
-            .map(|p| format!("\"{}\"", p))
-            .collect::<Vec<_>>()
-            .join(",");
-        
-        let message = format!(r#"{{"t":"p","c":"{}","d":[{}]}}"#, short_id, patches_str);
-        
-        Ok(message)
+    ) -> napi::Result<Option<String>> {
+        build_component_message(&self.html_differ, &component_id, &old_html, &new_html)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
-    /// Parse WebSocket event message directly in Rust (Phase 1 optimization)
-    /// This eliminates Node.js parsing overhead and reduces FFI crossings
+    /// Parses a raw client→server frame (wire protocol v2) and returns it
+    /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName}`,
+    /// `{"kind":"j",componentId,token}` or `{"kind":"p"}`.
     #[napi]
-    pub fn parse_event_message(&self, raw_message: String) -> napi::Result<String> {
-        match self.event_parser.parse_message(&raw_message) {
-            Ok(parsed_event) => {
-                // Validate the parsed event
-                if let Err(e) = self.event_parser.validate_event(&parsed_event) {
-                    return Err(napi::Error::from_reason(format!("Event validation failed: {}", e)));
-                }
-
-                // Serialize the parsed event for Node.js callback
-                match serde_json::to_string(&parsed_event) {
-                    Ok(json) => Ok(json),
-                    Err(e) => Err(napi::Error::from_reason(format!("Serialization failed: {}", e))),
-                }
-            }
-            Err(e) => Err(napi::Error::from_reason(format!("Event parsing failed: {}", e))),
-        }
+    pub fn parse_client_frame(&self, raw_message: String) -> napi::Result<String> {
+        let frame = self
+            .event_parser
+            .parse_frame(&raw_message)
+            .map_err(|e| napi::Error::from_reason(format!("Frame parsing failed: {}", e)))?;
+        serde_json::to_string(&frame)
+            .map_err(|e| napi::Error::from_reason(format!("Serialization failed: {}", e)))
     }
 
-    /// Fast check if message is a ping (avoids parsing overhead)
+    /// Fast check if message is a ping frame (`["p"]`)
     #[napi]
     pub fn is_ping_message(&self, raw_message: String) -> bool {
-        raw_message == "\"p\""
-    }
-
-    /// Set the TypeScript event processor callback
-    #[napi]
-    pub fn set_event_processor(&mut self, _env: Env, callback: JsFunction) -> NapiResult<()> {
-        let tsfn: ThreadsafeFunction<String> = callback.create_threadsafe_function(0, |ctx: napi::threadsafe_function::ThreadSafeCallContext<String>| {
-            match ctx.env.create_string(&ctx.value) {
-                Ok(js_string) => Ok(vec![js_string]),
-                Err(e) => Err(e),
-            }
-        })?;
-        
-        self.event_processor_callback = Some(tsfn);
-        Ok(())
-    }
-
-    /// Parse event and prepare for processing (Phase 2 step 1)
-    /// Returns parsed event data with cached HTML for TypeScript processing
-    #[napi]
-    pub fn parse_event_and_get_cache(&self, raw_message: String) -> napi::Result<String> {
-        // 1. Parse event in Rust (no FFI)
-        let parsed_event = match self.event_parser.parse_message(&raw_message) {
-            Ok(event) => event,
-            Err(e) => return Err(napi::Error::from_reason(format!("Parse failed: {}", e))),
-        };
-
-        // 2. Get cached HTML (no FFI)
-        let old_html = self.component_cache
-            .get_html(&parsed_event.component_id)
-            .unwrap_or_else(|| String::new());
-
-        // 3. Return structured data for TypeScript processing
-        let request_with_cache = serde_json::json!({
-            "component_id": parsed_event.component_id,
-            "event_name": parsed_event.event_name,
-            "event_data": parsed_event.event_data,
-            "old_html": old_html
-        });
-
-        Ok(request_with_cache.to_string())
-    }
-
-    /// Process response and generate message (Phase 2 step 2)
-    /// Takes new HTML from TypeScript and generates optimized diff response
-    #[napi]
-    pub fn process_response_and_generate_message(&self, component_id: String, old_html: String, new_html: String) -> napi::Result<String> {
-        // 1. Update cache with new HTML (no FFI)
-        self.component_cache.set_html(&component_id, new_html.clone());
-
-        // 2. Generate diff and compact message (no FFI)
-        let message = self
-            .render_component_message(component_id, old_html, new_html)
-            .map_err(|e| napi::Error::from_reason(format!("Diff generation failed: {}", e)))?;
-
-        Ok(message)
+        self.event_parser.is_ping(&raw_message)
     }
 
     /// Cache component HTML (useful for initial renders)
@@ -239,6 +132,20 @@ impl LiveTSEngine {
         serde_json::to_string(&stats)
             .map_err(|e| napi::Error::from_reason(format!("Stats serialization failed: {}", e)))
     }
+}
+
+/// Diffs two HTML snapshots and encodes the result as a v2 patch frame.
+fn build_component_message(
+    differ: &HtmlDiffer,
+    component_id: &str,
+    old_html: &str,
+    new_html: &str,
+) -> Result<Option<String>> {
+    let patches = differ.diff(old_html, new_html)?;
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(patch_frame(component_id, &patches)))
 }
 
 impl Default for LiveTSEngine {

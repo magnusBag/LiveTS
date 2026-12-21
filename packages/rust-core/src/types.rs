@@ -22,37 +22,30 @@ pub struct ClientEvent {
     pub target: Option<EventTarget>,
 }
 
-/// Optimized compact event format for high-performance parsing
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompactEvent {
-    pub component_id: String,
-    pub event_name: String,
-    pub value: String,
-    pub checked: bool,
-    pub tag_name: String,
-}
-
-/// Parsed event ready for processing
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParsedEvent {
-    pub component_id: String,
-    pub event_name: String,
-    pub event_data: EventData,
-}
-
-/// Event data extracted from client
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventData {
-    pub event_type: String,
-    pub target: EventTarget,
-}
-
-/// Event parsing result
-#[derive(Debug, Clone)]
-pub enum EventParseResult {
-    Compact(CompactEvent),
-    Json(ClientEvent),
-    Invalid(String),
+/// A decoded client→server WebSocket frame (wire protocol v2).
+///
+/// On the wire every frame is a JSON array:
+/// - `["e", componentId, eventName, value, checked, tagName]`
+/// - `["j", componentId, joinToken]`
+/// - `["p"]`
+///
+/// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
+/// TypeScript (serialized as `{"kind": "e" | "j" | "p", ...}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum ClientFrame {
+    #[serde(rename = "e", rename_all = "camelCase")]
+    Event {
+        component_id: String,
+        event_name: String,
+        value: String,
+        checked: bool,
+        tag_name: String,
+    },
+    #[serde(rename = "j", rename_all = "camelCase")]
+    Join { component_id: String, token: String },
+    #[serde(rename = "p")]
+    Ping,
 }
 
 /// Component HTML cache entry
@@ -63,24 +56,8 @@ pub struct CachedComponent {
     pub last_updated: u64,
 }
 
-/// Event processing request for TypeScript callback
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventProcessingRequest {
-    pub component_id: String,
-    pub event_name: String,
-    pub event_data: EventData,
-}
-
-/// Event processing response from TypeScript
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventProcessingResponse {
-    pub success: bool,
-    pub new_html: String,
-    pub error: Option<String>,
-}
-
 /// Information about the DOM element that triggered the event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventTarget {
     pub tag_name: String,
     pub attributes: HashMap<String, String>,
@@ -134,6 +111,68 @@ pub enum InsertPosition {
     AfterBegin,
     BeforeEnd,
     AfterEnd,
+}
+
+impl InsertPosition {
+    /// The `insertAdjacentHTML` position name used on the wire.
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            InsertPosition::BeforeBegin => "beforebegin",
+            InsertPosition::AfterBegin => "afterbegin",
+            InsertPosition::BeforeEnd => "beforeend",
+            InsertPosition::AfterEnd => "afterend",
+        }
+    }
+}
+
+/// Converts a selector produced by the differ to a wire-protocol target.
+///
+/// `[data-ts-sel="x"]` becomes `x`; anything else is passed through as-is.
+/// The empty string targets the component root (`[data-livets-id=componentId]`).
+pub fn selector_to_target(selector: &str) -> &str {
+    selector
+        .strip_prefix("[data-ts-sel=\"")
+        .and_then(|s| s.strip_suffix("\"]"))
+        .unwrap_or(selector)
+}
+
+impl DomPatch {
+    /// Encodes the patch as a wire-protocol v2 array: `[op, target, ...args]`.
+    ///
+    /// Ops: `t` text, `a` set attribute, `r` remove attribute, `h` innerHTML,
+    /// `e` replace element, `i` insertAdjacentHTML (args: position, html),
+    /// `d` remove element.
+    pub fn to_wire(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            DomPatch::ReplaceText { selector, content: text }
+            | DomPatch::UpdateText { selector, text } => {
+                json!(["t", selector_to_target(selector), text])
+            }
+            DomPatch::SetAttribute { selector, attr, value } => {
+                json!(["a", selector_to_target(selector), attr, value])
+            }
+            DomPatch::RemoveAttribute { selector, attr } => {
+                json!(["r", selector_to_target(selector), attr])
+            }
+            DomPatch::ReplaceInnerHtml { selector, html } => {
+                json!(["h", selector_to_target(selector), html])
+            }
+            DomPatch::ReplaceElement { selector, html } => {
+                json!(["e", selector_to_target(selector), html])
+            }
+            DomPatch::InsertElement { parent, position, html } => {
+                json!(["i", selector_to_target(parent), position.as_wire(), html])
+            }
+            DomPatch::RemoveElement { selector } => json!(["d", selector_to_target(selector)]),
+        }
+    }
+}
+
+/// Builds a server→client patch frame: `["p", componentId, [patch, ...]]`.
+pub fn patch_frame(component_id: &str, patches: &[DomPatch]) -> String {
+    let wire: Vec<serde_json::Value> = patches.iter().map(DomPatch::to_wire).collect();
+    serde_json::json!(["p", component_id, wire]).to_string()
 }
 
 /// WebSocket message types
