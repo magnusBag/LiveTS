@@ -13,10 +13,12 @@ pub type ComponentId = String;
 /// On the wire every frame is a JSON array:
 /// - `["e", componentId, eventName, value, checked, tagName]`
 /// - `["j", componentId, joinToken]`
+/// - `["h", componentId, eventName, payload]` (client hook event; `payload`
+///   is any JSON value)
 /// - `["p"]`
 ///
 /// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
-/// TypeScript (serialized as `{"kind": "e" | "j" | "p", ...}`).
+/// TypeScript (serialized as `{"kind": "e" | "j" | "h" | "p", ...}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ClientFrame {
@@ -30,6 +32,12 @@ pub enum ClientFrame {
     },
     #[serde(rename = "j", rename_all = "camelCase")]
     Join { component_id: String, token: String },
+    #[serde(rename = "h", rename_all = "camelCase")]
+    Hook {
+        component_id: String,
+        event_name: String,
+        payload: serde_json::Value,
+    },
     #[serde(rename = "p")]
     Ping,
 }

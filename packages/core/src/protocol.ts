@@ -6,10 +6,12 @@
  * Client → server:
  *   ["e", componentId, eventName, value, checked, tagName]   event
  *   ["j", componentId, joinToken]                            join
+ *   ["h", componentId, eventName, payload]                   hook event (payload: any JSON)
  *   ["p"]                                                    ping
  *
  * Server → client:
  *   ["p", componentId, [patch, ...]]   patches; patch = [op, target, ...args]
+ *   ["h", componentId, eventName, payload]   push to the component's client hooks
  *   ["r"]                              reload the page (unknown component)
  *
  * Patch target is a path of element-child indices from the component root
@@ -30,6 +32,7 @@ export type ClientFrame =
       tagName: string;
     }
   | { kind: 'j'; componentId: string; token: string }
+  | { kind: 'h'; componentId: string; eventName: string; payload: unknown }
   | { kind: 'p' };
 
 export type WirePatch = [op: string, target: string, ...args: string[]];
@@ -79,12 +82,28 @@ export function parseClientFrame(raw: string): ClientFrame {
       token: stringField(parts[2], 'token')
     };
   }
+  if (kind === 'h' && parts.length === 4) {
+    return {
+      kind: 'h',
+      componentId: nonEmptyString(parts[1], 'componentId'),
+      eventName: nonEmptyString(parts[2], 'eventName'),
+      payload: parts[3]
+    };
+  }
   throw new Error(`Unknown frame kind '${kind}' with ${parts.length} elements`);
 }
 
 /** Encodes a server→client patch frame. */
 export function encodePatchFrame(componentId: string, patches: WirePatch[]): string {
   return JSON.stringify(['p', componentId, patches]);
+}
+
+/**
+ * Encodes a server→client hook push: `["h", componentId, eventName, payload]`.
+ * `undefined` payloads are sent as `null`.
+ */
+export function encodeHookFrame(componentId: string, eventName: string, payload: unknown): string {
+  return JSON.stringify(['h', componentId, eventName, payload === undefined ? null : payload]);
 }
 
 /** Server→client frame telling the browser to reload the page. */
