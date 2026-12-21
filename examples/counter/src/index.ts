@@ -1,6 +1,9 @@
 import { Hono } from 'hono';
-import { LiveTSServer } from '@magnusbag/livets-core';
+import { LiveTSServer, MemoryDb } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
+import { TodoComponent, todoApi } from './todo-component';
+import { UndeclaredEffectFixture } from './fixtures/effects-component';
+import { TodoMachineComponent } from './todo-machine-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
@@ -10,6 +13,9 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { FaultyFixture } from './fixtures/faulty-component';
+import { KeysFixture } from './fixtures/keys-component';
+import { MultiRootFixture } from './fixtures/multi-root-component';
 import { ShopFixture, CartFixture, SharedCounterFixture } from './fixtures/store-components';
 import { serve } from '@hono/node-server';
 
@@ -20,7 +26,18 @@ const PORT = Number(process.env.PORT ?? 3000);
 // In production set LIVETS_SECRET (same value on every node / across restarts)
 // so clients are recovered after a deploy instead of reloaded. `healthPath`
 // answers 503 while draining, so a load balancer stops routing here.
-const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz' });
+// `effects.db` is the adapter behind `this.fx.db(...)` in components that
+// declare effects (TodoComponent). Set NODE_ENV=production to block undeclared
+// effects with a short logged error instead of a development error.
+const todoDb = new MemoryDb();
+todoDb.seed('todos', [{ title: 'Read the Effects section of the README', done: false }]);
+todoApi.base = `http://localhost:${PORT}`;
+const server = new LiveTSServer({
+  app,
+  port: PORT,
+  healthPath: '/healthz',
+  effects: { db: todoDb }
+});
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -32,9 +49,32 @@ server.registerComponent('/', CounterComponent, {
   styles: ['https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css']
 });
 
+// Declared effects: a todo list backed by the db adapter, with an
+// "external" suggestion API (served here so the example runs offline)
+server.registerComponent('/todos', TodoComponent, { title: 'Todos' });
+const suggestions = ['Water the plants', 'Call grandma', 'Write a test'];
+let nextSuggestion = 0;
+app.get('/api/todo-suggestion', c =>
+  c.json({ title: suggestions[nextSuggestion++ % suggestions.length] })
+);
+// The fixture's undeclared "analytics" call targets this; it must stay at 0
+let trackHits = 0;
+app.post('/api/track', c => {
+  trackHits++;
+  return c.json({ ok: true });
+});
+app.get('/api/track/count', c => c.json({ hits: trackHits }));
+server.registerComponent('/fixtures/effects', UndeclaredEffectFixture, {
+  title: 'Effects fixture'
+});
+
+// A todo list written as a checkable state machine (schemas + invariants)
+server.registerComponent('/todo-machine', TodoMachineComponent, { title: 'Todos (state machine)' });
+
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+server.registerComponent('/fixtures/multi-root', MultiRootFixture, { title: 'Multi-root fixture' });
 server.registerComponent('/fixtures/hooks', HooksFixture, {
   title: 'Hooks fixture',
   scripts: ['/fixtures/hooks.js']
@@ -75,6 +115,11 @@ server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart 
 // Loading states and uploads (see e2e/loading-uploads.spec.ts)
 server.registerComponent('/fixtures/slow', SlowFixture, { title: 'Slow fixture' });
 server.registerComponent('/fixtures/upload', UploadFixture, { title: 'Upload fixture' });
+server.registerComponent('/fixtures/keys', KeysFixture, { title: 'Keys fixture' });
+
+// Development error overlay (see e2e/dev-errors.spec.ts). `dev` defaults to
+// NODE_ENV !== 'production', so the overlay is on when running the example.
+server.registerComponent('/fixtures/faulty', FaultyFixture, { title: 'Faulty fixture' });
 app.get('/fixtures/upload/preview/:key', c => {
   const preview = getPreview(c.req.param('key'));
   if (!preview) return c.notFound();

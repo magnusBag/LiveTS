@@ -22,6 +22,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import type { ComponentProps } from './types';
+import { defaultErrorReporter, type ErrorReporter } from './errors';
 
 const TOKEN_CONTEXT = 'livets-join-v2:';
 const TOKEN_VERSION = 2;
@@ -72,7 +73,7 @@ function mac(secret: string | Buffer, payloadB64: string): string {
 export function createJoinToken(
   secret: string | Buffer,
   componentId: string,
-  mount?: MountInfo,
+  mount?: MountInfo & { reporter?: ErrorReporter },
   now: number = Date.now()
 ): string {
   const base = { v: TOKEN_VERSION, i: componentId, t: Math.floor(now / 1000) };
@@ -93,10 +94,14 @@ export function createJoinToken(
     if (withMount !== undefined && Buffer.byteLength(withMount) <= MAX_DESCRIPTOR_BYTES) {
       json = withMount;
     } else {
-      console.warn(
-        `LiveTS: mount descriptor for route ${mount.route} is not serializable or larger than ` +
-          `${MAX_DESCRIPTOR_BYTES} bytes; component ${componentId} cannot be recovered after a restart`
-      );
+      (mount.reporter ?? defaultErrorReporter).report({
+        code: 'LTS0212',
+        message:
+          `The mount descriptor for route ${mount.route} is not JSON-serializable or larger than ` +
+          `${MAX_DESCRIPTOR_BYTES} bytes; component ${componentId} cannot be recovered after a restart.`,
+        route: mount.route,
+        componentId
+      });
     }
   }
   const payloadB64 = Buffer.from(json, 'utf8').toString('base64url');

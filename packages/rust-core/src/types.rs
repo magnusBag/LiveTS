@@ -11,7 +11,8 @@ pub type ComponentId = String;
 /// A decoded client→server WebSocket frame (wire protocol v2).
 ///
 /// On the wire every frame is a JSON array:
-/// - `["e", componentId, eventName, value, checked, tagName, ref?]`
+/// - `["e", componentId, eventName, value, checked, tagName, ref?, meta?]`
+///   (`meta`, an object, is only valid after a `ref`; see [`EventMeta`])
 /// - `["j", componentId, joinToken]`
 /// - `["h", componentId, eventName, payload]` (client hook event; `payload`
 ///   is any JSON value)
@@ -20,6 +21,21 @@ pub type ComponentId = String;
 ///
 /// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
 /// TypeScript (serialized as `{"kind": "e" | "j" | "h" | "p" | "l", ...}`).
+/// Event details carried in the optional 8th element of an `e` frame.
+///
+/// On the wire it is a JSON object: `{"key": string, "ctrlKey"?: bool,
+/// "shiftKey"?: bool, "altKey"?: bool, "metaKey"?: bool}`. Missing modifiers
+/// are `false`; unknown fields are ignored so newer clients can add more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EventMeta {
+    pub key: String,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ClientFrame {
@@ -34,6 +50,9 @@ pub enum ClientFrame {
         /// with `["a", componentId, ref]` or as the 4th element of the patch frame.
         #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
         event_ref: Option<u64>,
+        /// Optional event details (8th element), sent for keyboard events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<EventMeta>,
     },
     #[serde(rename = "j", rename_all = "camelCase")]
     Join { component_id: String, token: String },
