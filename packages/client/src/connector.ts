@@ -6,7 +6,8 @@
  *                    ["j", componentId, joinToken]
  *                    ["p"]
  *   server → client: ["p", componentId, [[op, target, ...args], ...]]
- *                    ["r"]  (reload the page)
+ *                    ["r"]  (reload the page; at most 3 times in 30 s)
+ *                    ["d", reconnectWindowMs]  (server draining: reconnect, no reload)
  *
  * Patch targets are element-child index paths from the component root
  * ([data-livets-id=componentId]); "" is the root itself. See below.
@@ -166,10 +167,71 @@ interface Binding {
 const MAX_RECONNECT_DELAY = 30000;
 const BASE_RECONNECT_DELAY = 500;
 
+// ===== Scaling / deploy: drain handling and reload-loop protection =====
+
+/** WebSocket close codes meaning "server going away / restarting": reconnect soon. */
+const RESTART_CLOSE_CODES = new Set([1001, 1012]);
+const MIN_RESTART_DELAY = 100;
+const DEFAULT_DRAIN_WINDOW = 1000;
+
+/** At most MAX_RELOADS server-requested reloads per RELOAD_WINDOW_MS (per tab). */
+const RELOAD_STORAGE_KEY = 'livets:reloads';
+const MAX_RELOADS = 3;
+const RELOAD_WINDOW_MS = 30000;
+const CONNECTION_LOST_ID = 'livets-connection-lost';
+
+/**
+ * Records a server-requested reload. Returns false when the tab already
+ * reloaded MAX_RELOADS times within RELOAD_WINDOW_MS, or when sessionStorage is
+ * unavailable (no way to tell a loop from a single reload, so be safe).
+ */
+export function allowReload(now = Date.now()): boolean {
+  try {
+    const raw = window.sessionStorage.getItem(RELOAD_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    const recent = (Array.isArray(parsed) ? parsed : []).filter(
+      (t): t is number => typeof t === 'number' && now - t >= 0 && now - t < RELOAD_WINDOW_MS
+    );
+    if (recent.length >= MAX_RELOADS) return false;
+    recent.push(now);
+    window.sessionStorage.setItem(RELOAD_STORAGE_KEY, JSON.stringify(recent));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Shows a small "connection lost, click to reload" banner instead of looping. */
+function showConnectionLost(): void {
+  if (document.getElementById(CONNECTION_LOST_ID)) return;
+  const banner = document.createElement('button');
+  banner.id = CONNECTION_LOST_ID;
+  banner.type = 'button';
+  banner.setAttribute('role', 'alert');
+  banner.textContent = 'Connection lost. Click to reload.';
+  banner.style.cssText =
+    'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;' +
+    'padding:8px 16px;border:0;border-radius:6px;background:#222;color:#fff;' +
+    'font:14px/1.4 system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)';
+  banner.addEventListener('click', () => {
+    try {
+      window.sessionStorage.removeItem(RELOAD_STORAGE_KEY);
+    } catch {
+      // ignore: the user asked for this reload
+    }
+    window.location.reload();
+  });
+  document.body.appendChild(banner);
+}
+
 class LiveTSConnector {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
   private pingInterval: number | null = null;
+  /** Set by a ["d"] frame: reconnect within this window instead of backing off. */
+  private drainWindow: number | null = null;
+  /** A reload is in progress, or the tab gave up (connection-lost banner shown). */
+  private halted = false;
 
   constructor() {
     this.connect();
@@ -183,7 +245,7 @@ class LiveTSConnector {
       this.ws = new WebSocket(this.getWebSocketUrl());
       this.ws.onopen = () => this.onOpen();
       this.ws.onmessage = event => this.onMessage(event);
-      this.ws.onclose = () => this.onClose();
+      this.ws.onclose = event => this.onClose(event);
       this.ws.onerror = error => console.error('WebSocket error:', error);
     } catch (error) {
       console.error('Failed to create WebSocket connection:', error);
@@ -198,9 +260,15 @@ class LiveTSConnector {
     this.startPing();
   }
 
-  private onClose(): void {
+  private onClose(event?: CloseEvent): void {
     console.log('🔌 LiveTS disconnected');
     this.stopPing();
+    if (this.halted) return;
+    // A server restart/drain is not fatal: reconnect soon, spread over a window,
+    // and recover components by re-joining (no page reload).
+    if (this.drainWindow === null && event && RESTART_CLOSE_CODES.has(event.code)) {
+      this.drainWindow = DEFAULT_DRAIN_WINDOW;
+    }
     this.scheduleReconnect();
   }
 
@@ -208,7 +276,13 @@ class LiveTSConnector {
   private scheduleReconnect(): void {
     const cap = Math.min(MAX_RECONNECT_DELAY, BASE_RECONNECT_DELAY * 2 ** this.reconnectAttempts);
     this.reconnectAttempts++;
-    const delay = cap / 2 + Math.random() * (cap / 2);
+    let delay = cap / 2 + Math.random() * (cap / 2);
+    if (this.drainWindow !== null) {
+      // First attempt after a drain: anywhere in the window (thundering-herd
+      // protection); repeated failures fall back to normal backoff.
+      delay = Math.max(MIN_RESTART_DELAY, Math.random() * this.drainWindow);
+      this.drainWindow = null;
+    }
     setTimeout(() => this.connect(), delay);
   }
 
@@ -255,11 +329,35 @@ class LiveTSConnector {
         applyPatches(str(frame[1]), Array.isArray(frame[2]) ? frame[2] : []);
         break;
       case 'r':
-        window.location.reload();
+        this.onReloadRequested();
+        break;
+      case 'd':
+        this.onDrain(frame[1]);
         break;
       default:
         console.warn('LiveTS: unknown server frame', frame[0]);
     }
+  }
+
+  /** Server could not recover a component: reload, unless we are looping. */
+  private onReloadRequested(): void {
+    if (this.halted) return; // one reload per page, however many components ask
+    this.halted = true;
+    if (allowReload()) {
+      window.location.reload();
+      return;
+    }
+    console.warn('LiveTS: too many reloads, giving up until the user reloads');
+    this.ws?.close();
+    showConnectionLost();
+  }
+
+  /** Server is draining: close now and reconnect within its window. */
+  private onDrain(windowMs: unknown): void {
+    const ms = typeof windowMs === 'number' && windowMs >= 0 ? windowMs : DEFAULT_DRAIN_WINDOW;
+    this.drainWindow = Math.min(ms, MAX_RECONNECT_DELAY);
+    this.reconnectAttempts = 0;
+    this.ws?.close();
   }
 
   // ----- Outgoing events -----

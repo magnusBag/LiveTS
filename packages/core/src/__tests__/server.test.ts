@@ -138,7 +138,10 @@ test('components are unmounted when their connection closes', async () => {
   await sleep(0);
   assert.equal(server.getStats().activeComponents, 0);
   assert.equal(component.unmounted, true);
-  assert.equal(await server.handleJoin('c2', id, token), false);
+  // A later join re-mounts a fresh instance from the token's signed descriptor
+  assert.equal(await server.handleJoin('c2', id, token), true);
+  assert.notEqual(lastInstance, component);
+  assert.equal(lastInstance!.getComponentId(), id);
 });
 
 test('a reconnecting client can re-join within reconnectGraceMs', async () => {

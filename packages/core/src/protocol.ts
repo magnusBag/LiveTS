@@ -10,7 +10,10 @@
  *
  * Server → client:
  *   ["p", componentId, [patch, ...]]   patches; patch = [op, target, ...args]
- *   ["r"]                              reload the page (unknown component)
+ *   ["r"]                              reload the page (unknown component that
+ *                                      could not be recovered)
+ *   ["d", reconnectWindowMs]           server is draining (deploy/restart):
+ *                                      reconnect within the window, no reload
  *
  * Patch target is a path of element-child indices from the component root
  * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
@@ -89,3 +92,12 @@ export function encodePatchFrame(componentId: string, patches: WirePatch[]): str
 
 /** Server→client frame telling the browser to reload the page. */
 export const RELOAD_FRAME = JSON.stringify(['r']);
+
+/**
+ * Server→client drain frame: the server is shutting down or restarting. The
+ * client reconnects after a random delay within `reconnectWindowMs` and
+ * re-joins; components are then recovered from their signed tokens.
+ */
+export function encodeDrainFrame(reconnectWindowMs: number): string {
+  return JSON.stringify(['d', Math.max(0, Math.floor(reconnectWindowMs))]);
+}

@@ -6,12 +6,39 @@ import { Hono } from 'hono';
 import { readFileSync } from 'fs';
 import { LiveView } from './live-view';
 import { renderLayout } from './renderer';
-import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
-import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
-import { parseClientFrame, encodePatchFrame, RELOAD_FRAME, type ClientFrame } from './protocol';
+import {
+  createJoinToken,
+  decodeJoinToken,
+  generateServerSecret,
+  verifyJoinToken,
+  type MountDescriptor
+} from './join-token';
+import type { StateStore } from './state-store';
+import type {
+  ServerOptions,
+  ComponentProps,
+  RenderOptions,
+  EventPayload,
+  DrainOptions,
+  CloseOptions
+} from './types';
+import {
+  parseClientFrame,
+  encodePatchFrame,
+  encodeDrainFrame,
+  RELOAD_FRAME,
+  type ClientFrame
+} from './protocol';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
+const DEFAULT_STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
+const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
+const STATE_KEY_PREFIX = 'livets:state:';
+
+type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
 
 // Import the Rust core engine types
 import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust-core';
@@ -32,7 +59,7 @@ try {
 }
 
 export class LiveTSServer {
-  private components: Map<string, new (props?: ComponentProps) => LiveView> = new Map();
+  private components: Map<string, ComponentClass> = new Map();
   private activeComponents: Map<string, LiveView> = new Map();
   // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
   private componentHtmlCache: Map<string, string> = new Map();
@@ -55,6 +82,17 @@ export class LiveTSServer {
   private wsPort: number;
   private wsPublicUrl?: string;
   private allowedOrigins?: string[];
+  // ----- Scaling / deploy -----
+  private readonly stateStore?: StateStore;
+  private readonly stateTtlMs: number;
+  private readonly recoveryMaxAgeMs: number;
+  // componentId -> in-flight recovery (re-mount from a signed mount descriptor)
+  private recovering: Map<string, Promise<boolean>> = new Map();
+  // componentId -> tail of its state-store writes (keeps them ordered)
+  private persistQueues: Map<string, Promise<void>> = new Map();
+  private draining = false;
+  private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
+  private drainPromise?: Promise<void>;
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -63,7 +101,10 @@ export class LiveTSServer {
     this.wsPort = options.wsPort ?? this.port + 1;
     this.wsPublicUrl = options.wsPublicUrl;
     this.allowedOrigins = options.allowedOrigins;
-    this.secret = options.secret ?? generateServerSecret();
+    this.secret = LiveTSServer.resolveSecret(options.secret);
+    this.stateStore = options.stateStore;
+    this.stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
+    this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
 
@@ -93,6 +134,9 @@ export class LiveTSServer {
     }
 
     this.setupMiddleware();
+    if (options.healthPath) {
+      this.setupHealthCheck(options.healthPath);
+    }
   }
 
   /**
@@ -118,7 +162,8 @@ export class LiveTSServer {
         const props = this.extractPropsFromContext(c);
         const component = new ComponentClass(props);
         const componentId = component.getComponentId();
-        component._setJoinToken(createJoinToken(this.secret, componentId));
+        // The token carries a signed mount descriptor so any node can recover it
+        component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
 
         // Mount the component
         await component._mount();
@@ -138,6 +183,7 @@ export class LiveTSServer {
 
         // Cache the initial HTML for diffing
         this.setCachedHtml(componentId, html);
+        void this.persistState(component);
 
         const fullHtml = this.wrapInLayout(html, options);
 
@@ -149,7 +195,15 @@ export class LiveTSServer {
     });
   }
 
-  async close(): Promise<void> {
+  /**
+   * Stops the server: unmounts every component and stops the WebSocket broker.
+   * With `{ drain: true }` it first drains (see drain()), so connected clients
+   * reconnect to another node / the restarted process without a page reload.
+   */
+  async close(options: CloseOptions = {}): Promise<void> {
+    if (options.drain) {
+      await this.drain(options.drain === true ? {} : options.drain);
+    }
     for (const timer of this.reapTimers.values()) {
       clearTimeout(timer);
     }
@@ -178,15 +232,25 @@ export class LiveTSServer {
    * Binds a rendered component to a WebSocket connection.
    * Called for join frames: ["j", componentId, joinToken].
    * Returns true if the token is valid for the component and it was bound.
-   * An unknown component (e.g. after a server restart) makes the client reload.
+   * An unknown component (e.g. after a server restart, or a join that landed on
+   * another node) is re-mounted from the token's signed mount descriptor; only
+   * if that is impossible does the client get a reload frame.
    */
   async handleJoin(connectionId: string, componentId: string, token: string): Promise<boolean> {
     if (typeof connectionId !== 'string' || typeof componentId !== 'string') {
       return false;
     }
-    if (!this.activeComponents.has(componentId)) {
-      this.send(connectionId, RELOAD_FRAME);
+    if (this.draining) {
+      // Shutting down: send the client elsewhere (it reconnects, no reload)
+      this.send(connectionId, encodeDrainFrame(this.drainReconnectWindowMs));
       return false;
+    }
+    const pending = this.recovering.get(componentId);
+    if (pending) {
+      await pending.catch(() => false);
+    }
+    if (!this.activeComponents.has(componentId)) {
+      return this.recoverOrReload(connectionId, componentId, token);
     }
     if (!verifyJoinToken(this.secret, componentId, token)) {
       console.warn(`Rejected join for component ${componentId.slice(0, 64)}: invalid token`);
@@ -224,6 +288,14 @@ export class LiveTSServer {
     eventName: string,
     payload: EventPayload
   ): Promise<void> {
+    const pending = typeof componentId === 'string' ? this.recovering.get(componentId) : undefined;
+    if (pending) {
+      // An event raced the join that is re-mounting this component
+      return pending.then(
+        () => this.handleClientEvent(connectionId, componentId, eventName, payload),
+        () => undefined
+      );
+    }
     if (typeof componentId === 'string' && !this.activeComponents.has(componentId)) {
       this.send(connectionId, RELOAD_FRAME);
       return Promise.resolve();
@@ -262,8 +334,237 @@ export class LiveTSServer {
     return {
       activeComponents: this.activeComponents.size,
       registeredRoutes: this.components.size,
-      wsConnections: this.rustBroker?.connectionCount ?? 0
+      wsConnections: this.rustBroker?.connectionCount ?? 0,
+      draining: this.draining
     };
+  }
+
+  // ===== Scaling / deploy: recovery, persistence, drain =====
+
+  /** True once drain() (or close({ drain })) has started. */
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Gracefully drains this node, e.g. on SIGTERM before a deploy:
+   *  1. stop accepting joins (joining clients get a ["d"] frame and go elsewhere),
+   *     and fail the health check (if `healthPath` is set);
+   *  2. wait (bounded by `timeoutMs`) for queued events and state writes;
+   *  3. send ["d", reconnectWindowMs] to every joined connection, then stop the
+   *     WebSocket broker, closing sockets with 1012 (service restart).
+   * Clients reconnect with jitter and re-join; the next node re-mounts their
+   * components from the signed join tokens (restoring persisted state).
+   * Components stay mounted until close(). Idempotent.
+   */
+  drain(options: DrainOptions = {}): Promise<void> {
+    if (this.drainPromise) return this.drainPromise;
+    this.draining = true;
+    this.drainReconnectWindowMs = options.reconnectWindowMs ?? DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+
+    this.drainPromise = (async () => {
+      const inFlight = [
+        ...this.eventQueues.values(),
+        ...this.recovering.values(),
+        ...this.persistQueues.values()
+      ];
+      if (inFlight.length > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled(inFlight),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          })
+        ]);
+        clearTimeout(timer);
+      }
+
+      const frame = encodeDrainFrame(this.drainReconnectWindowMs);
+      for (const connectionId of this.connectionComponents.keys()) {
+        this.send(connectionId, frame);
+      }
+      if (this.rustBroker) {
+        try {
+          // Flushes queued frames, then closes with 1012 (service restart)
+          await this.rustBroker.stop(true);
+        } catch (e) {
+          console.error('Failed to stop Rust broker:', e);
+        }
+      }
+    })();
+    return this.drainPromise;
+  }
+
+  /** Secret from options, else LIVETS_SECRET, else random (with a production warning). */
+  private static resolveSecret(secret: string | Buffer | undefined): string | Buffer {
+    const value = secret ?? process.env.LIVETS_SECRET;
+    if (value === undefined || value.length === 0) {
+      if (process.env.NODE_ENV === 'production') {
+        console.warn(
+          '⚠️  LiveTS: no `secret` (or LIVETS_SECRET) set in production. A random per-process ' +
+            'secret is used, so after a restart, or with several nodes, clients cannot be ' +
+            'recovered and fall back to a full page reload. Set the same secret on every node.'
+        );
+      }
+      return generateServerSecret();
+    }
+    if (value.length < 32) {
+      console.warn('⚠️  LiveTS: `secret` is shorter than 32 bytes; use a long random value.');
+    }
+    return value;
+  }
+
+  private setupHealthCheck(path: string): void {
+    this.app.get(path, c => {
+      if (this.draining) {
+        return c.json({ status: 'draining' }, 503);
+      }
+      return c.json({ status: 'ok' });
+    });
+  }
+
+  /** Re-mounts an unknown component from its token, or tells the client to reload. */
+  private async recoverOrReload(
+    connectionId: string,
+    componentId: string,
+    token: string
+  ): Promise<boolean> {
+    const descriptor = decodeJoinToken(this.secret, token);
+    if (!descriptor || descriptor.componentId !== componentId || !this.canRecover(descriptor)) {
+      this.send(connectionId, RELOAD_FRAME);
+      return false;
+    }
+
+    const recovery = this.recoverComponent(connectionId, descriptor);
+    this.recovering.set(componentId, recovery);
+    let ok = false;
+    try {
+      ok = await recovery;
+    } catch (e) {
+      console.error(`Failed to recover component ${componentId}:`, e);
+    } finally {
+      if (this.recovering.get(componentId) === recovery) {
+        this.recovering.delete(componentId);
+      }
+    }
+    if (!ok) {
+      // Draining started meanwhile: send the client elsewhere instead of reloading
+      this.send(
+        connectionId,
+        this.draining ? encodeDrainFrame(this.drainReconnectWindowMs) : RELOAD_FRAME
+      );
+    }
+    return ok;
+  }
+
+  private canRecover(descriptor: MountDescriptor): boolean {
+    if (descriptor.route === undefined || !this.components.has(descriptor.route)) {
+      return false;
+    }
+    if (this.recoveryMaxAgeMs > 0 && Date.now() - descriptor.issuedAt > this.recoveryMaxAgeMs) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Mounts a fresh instance with the descriptor's id and props, restores any
+   * persisted state, binds it to the connection and sends a root replace so
+   * the client's DOM matches the re-mounted HTML.
+   */
+  private async recoverComponent(
+    connectionId: string,
+    descriptor: MountDescriptor
+  ): Promise<boolean> {
+    const route = descriptor.route!;
+    const ComponentClass = this.components.get(route)!;
+    const componentId = descriptor.componentId;
+    const props = { ...(descriptor.props ?? {}) };
+
+    const component = new ComponentClass(props);
+    component._adoptComponentId(componentId);
+    // Fresh issue time, so a long-lived tab keeps a recoverable token
+    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
+    await component._mount();
+
+    let html: string;
+    try {
+      await this.restoreState(component, ComponentClass);
+      html = component._render();
+    } catch (e) {
+      await component._unmount().catch(() => {});
+      throw e;
+    }
+
+    // Defensive: a drain started (or the id appeared) while we were mounting
+    if (this.activeComponents.has(componentId) || this.draining) {
+      await component._unmount().catch(() => {});
+      return false;
+    }
+
+    this.activeComponents.set(componentId, component);
+    this.setCachedHtml(componentId, html);
+    this.componentConnection.set(componentId, connectionId);
+    let set = this.connectionComponents.get(connectionId);
+    if (!set) {
+      set = new Set();
+      this.connectionComponents.set(connectionId, set);
+    }
+    set.add(componentId);
+
+    // Full replace of the root: the client's DOM may hold any older render
+    this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+    await this.persistState(component);
+    return true;
+  }
+
+  private async restoreState(component: LiveView, ComponentClass: ComponentClass): Promise<void> {
+    if (!this.stateStore || ComponentClass.persist !== true) return;
+    const key = STATE_KEY_PREFIX + component.getComponentId();
+    let saved: string | undefined;
+    try {
+      saved = await this.stateStore.get(key);
+    } catch (e) {
+      console.error(`StateStore.get failed for ${key}:`, e);
+      return;
+    }
+    if (saved === undefined) return;
+    try {
+      component._restoreState(saved);
+    } catch (e) {
+      console.warn(`Discarding unreadable persisted state for ${key}:`, e);
+      await this.stateStore.delete(key).catch(() => {});
+    }
+  }
+
+  /** Saves an opt-in component's state; writes per component stay in order. */
+  private persistState(component: LiveView): Promise<void> {
+    const store = this.stateStore;
+    const ComponentClass = component.constructor as ComponentClass;
+    if (!store || ComponentClass.persist !== true) return Promise.resolve();
+
+    const componentId = component.getComponentId();
+    let json: string;
+    try {
+      json = component._snapshotState();
+    } catch (e) {
+      console.error(`Cannot serialize state of component ${componentId}:`, e);
+      return Promise.resolve();
+    }
+    const key = STATE_KEY_PREFIX + componentId;
+    const previous = this.persistQueues.get(componentId) ?? Promise.resolve();
+    const tail = previous
+      .then(() => store.set(key, json, this.stateTtlMs))
+      .catch(e => console.error(`StateStore.set failed for ${key}:`, e));
+    this.persistQueues.set(componentId, tail);
+    void tail.then(() => {
+      if (this.persistQueues.get(componentId) === tail) {
+        this.persistQueues.delete(componentId);
+      }
+    });
+    return tail;
   }
 
   // ===== Private Methods =====
@@ -449,6 +750,7 @@ export class LiveTSServer {
     if (message) {
       this.send(connectionId, message);
     }
+    await this.persistState(component);
   }
 
   private scheduleReap(componentId: string, delayMs: number): void {
