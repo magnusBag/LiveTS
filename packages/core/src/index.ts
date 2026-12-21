@@ -5,13 +5,17 @@
  * including the LiveView base class, server setup, and utilities.
  */
 
-export { LiveView } from './live-view';
+export { LiveView, LiveComponent } from './live-view';
 export type {
   TimerHandle,
   LiveViewMember,
   LiveViewHost,
   LiveViewClock,
-  EffectCallbackOptions
+  EffectCallbackOptions,
+  ChildKey,
+  SlotContent,
+  Slots,
+  LiveComponentClass
 } from './live-view';
 export {
   EffectRuntime,

@@ -13,6 +13,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { TodoApp, liveTodoItems } from './todo-app';
 import { FaultyFixture } from './fixtures/faulty-component';
 import { KeysFixture } from './fixtures/keys-component';
 import { MultiRootFixture } from './fixtures/multi-root-component';
@@ -70,6 +71,11 @@ server.registerComponent('/fixtures/effects', UndeclaredEffectFixture, {
 
 // A todo list written as a checkable state machine (schemas + invariants)
 server.registerComponent('/todo-machine', TodoMachineComponent, { title: 'Todos (state machine)' });
+
+// Composition: stateful TodoItem children inside a Layout with named slots
+server.registerComponent('/todo-app', TodoApp, { title: 'Todos (composition)' });
+// Texts of the TodoItem children mounted right now (e2e: removal unmounts)
+app.get('/todo-app/status', c => c.json({ items: [...liveTodoItems].map(item => item.text) }));
 
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
