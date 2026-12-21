@@ -18,6 +18,8 @@ import {
   type MountDescriptor
 } from './join-token';
 import type { StateStore } from './state-store';
+import { DevFileStateStore, defaultDevStateFile, stateShapeMismatch } from './dev-state';
+import { DevController, type DevSwapResult } from './dev';
 import type {
   ServerOptions,
   ComponentProps,
@@ -33,6 +35,8 @@ import {
   encodeNavigateFrame,
   encodeDrainFrame,
   encodeAckFrame,
+  encodeDevFrame,
+  type DevFrame,
   withPatchRef,
   isEventRef,
   RELOAD_FRAME,
@@ -47,6 +51,8 @@ const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
+// Dev restarts: clients retry at this fixed interval instead of backing off
+const DEV_RECONNECT_RETRY_MS = 200;
 
 type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
 
@@ -116,6 +122,9 @@ export class LiveTSServer {
   private draining = false;
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
+  // ----- Development (see docs/design/dev-reload.md) -----
+  private readonly dev: boolean;
+  private readonly devController?: DevController;
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -125,7 +134,15 @@ export class LiveTSServer {
     this.wsPublicUrl = options.wsPublicUrl;
     this.allowedOrigins = options.allowedOrigins;
     this.secret = LiveTSServer.resolveSecret(options.secret);
-    this.stateStore = options.stateStore;
+    const devOption = options.dev ?? process.env.LIVETS_DEV === '1';
+    this.dev = devOption !== false;
+    this.stateStore =
+      options.stateStore ??
+      (this.dev
+        ? new DevFileStateStore(
+            (typeof devOption === 'object' && devOption.stateFile) || defaultDevStateFile(this.port)
+          )
+        : undefined);
     this.stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
     this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
@@ -165,6 +182,29 @@ export class LiveTSServer {
     if (options.healthPath) {
       this.setupHealthCheck(options.healthPath);
     }
+    if (this.dev) {
+      if (process.env.NODE_ENV === 'production') {
+        console.warn(
+          '⚠️  LiveTS: dev mode is on with NODE_ENV=production. It saves every component to a ' +
+            'local file and exposes /livets/dev/status; unset LIVETS_DEV or pass `dev: false`.'
+        );
+      }
+      this.devController = new DevController(
+        {
+          isKnownComponentClass: cls => this.isKnownComponentClass(cls),
+          swapClasses: pairs => this.swapComponentClasses(pairs),
+          broadcastDev: frame => this.broadcastDev(frame),
+          shutdown: () => this.close({ drain: { reconnectWindowMs: 50, timeoutMs: 2000 } })
+        },
+        this.app,
+        { port: this.port, host: this.host }
+      );
+    }
+  }
+
+  /** True in development mode (`dev` option or `LIVETS_DEV=1`). */
+  isDev(): boolean {
+    return this.dev;
   }
 
   /**
@@ -188,7 +228,9 @@ export class LiveTSServer {
     this.app.get(path, async c => {
       try {
         const props = this.extractPropsFromContext(c);
-        const component = new ComponentClass(props);
+        // Looked up per request: a dev hot swap re-points the route to a new class
+        const Current = this.components.get(path) ?? ComponentClass;
+        const component = new Current(props);
         const componentId = component.getComponentId();
         // The token carries a signed mount descriptor so any node can recover it
         component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
@@ -239,6 +281,8 @@ export class LiveTSServer {
   async close(options: CloseOptions = {}): Promise<void> {
     if (options.drain) {
       await this.drain(options.drain === true ? {} : options.drain);
+    } else if (this.dev) {
+      await this.saveDevState();
     }
     for (const timer of this.reapTimers.values()) {
       clearTimeout(timer);
@@ -267,6 +311,9 @@ export class LiveTSServer {
     this.componentsInEvent.clear();
     this.everJoined.clear();
     this.uploadDirs.clear();
+    if (this.stateStore instanceof DevFileStateStore) {
+      this.stateStore.close();
+    }
   }
 
   /**
@@ -283,7 +330,7 @@ export class LiveTSServer {
     }
     if (this.draining) {
       // Shutting down: send the client elsewhere (it reconnects, no reload)
-      this.send(connectionId, encodeDrainFrame(this.drainReconnectWindowMs));
+      this.send(connectionId, this.drainFrame());
       return false;
     }
     const pending = this.recovering.get(componentId);
@@ -620,8 +667,12 @@ export class LiveTSServer {
         ]);
         clearTimeout(timer);
       }
+      if (this.dev) {
+        // Dev restart: save every component (not just persist = true ones)
+        await this.saveDevState();
+      }
 
-      const frame = encodeDrainFrame(this.drainReconnectWindowMs);
+      const frame = this.drainFrame();
       for (const connectionId of this.connectionComponents.keys()) {
         this.send(connectionId, frame);
       }
@@ -635,6 +686,14 @@ export class LiveTSServer {
       }
     })();
     return this.drainPromise;
+  }
+
+  /** Drain frame; in dev, clients also retry at a fixed short interval. */
+  private drainFrame(): string {
+    return encodeDrainFrame(
+      this.drainReconnectWindowMs,
+      this.dev ? DEV_RECONNECT_RETRY_MS : undefined
+    );
   }
 
   /** Secret from options, else LIVETS_SECRET, else random (with a production warning). */
@@ -691,10 +750,7 @@ export class LiveTSServer {
     }
     if (!ok) {
       // Draining started meanwhile: send the client elsewhere instead of reloading
-      this.send(
-        connectionId,
-        this.draining ? encodeDrainFrame(this.drainReconnectWindowMs) : RELOAD_FRAME
-      );
+      this.send(connectionId, this.draining ? this.drainFrame() : RELOAD_FRAME);
     }
     return ok;
   }
@@ -722,22 +778,22 @@ export class LiveTSServer {
     const ComponentClass = this.components.get(route)!;
     const componentId = descriptor.componentId;
     const props = { ...(descriptor.props ?? {}) };
-
-    const component = new ComponentClass(props);
-    component._adoptComponentId(componentId);
     // Fresh issue time, so a long-lived tab keeps a recoverable token
-    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
-    this.attachHookPushSink(component);
-    component._attachHost(this.liveViewHost);
-    await component._mount();
+    const token = createJoinToken(this.secret, componentId, { route, props });
 
+    let component = await this.instantiate(ComponentClass, componentId, props, token);
     let html: string;
+    let devNote: string | undefined;
     try {
-      await this.restoreState(component, ComponentClass);
+      devNote = await this.restoreState(component, ComponentClass);
       html = component._render();
     } catch (e) {
       await component._unmount().catch(() => {});
-      throw e;
+      if (!this.dev) throw e;
+      // Dev: the saved state broke the new code; start from a fresh mount
+      component = await this.instantiate(ComponentClass, componentId, props, token);
+      html = await this.renderOrUnmount(component);
+      devNote = `${LiveTSServer.className(ComponentClass)} state no longer fits (render failed: ${LiveTSServer.errorMessage(e)}), mounted fresh`;
     }
 
     // Defensive: a drain started (or the id appeared) while we were mounting
@@ -760,34 +816,92 @@ export class LiveTSServer {
 
     // Full replace of the root: the client's DOM may hold any older render
     this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+    if (devNote) this.sendDevNote(connectionId, devNote);
     await this.persistState(component);
     return true;
   }
 
-  private async restoreState(component: LiveView, ComponentClass: ComponentClass): Promise<void> {
-    if (!this.stateStore || ComponentClass.persist !== true) return;
+  /** Creates a component with a given id, props and token, wired to this server, and mounts it. */
+  private async instantiate(
+    ComponentClass: ComponentClass,
+    componentId: string,
+    props: ComponentProps,
+    token: string | undefined
+  ): Promise<LiveView> {
+    const component = new ComponentClass(props);
+    component._adoptComponentId(componentId);
+    if (token !== undefined) component._setJoinToken(token);
+    this.attachHookPushSink(component);
+    component._attachHost(this.liveViewHost);
+    await component._mount();
+    return component;
+  }
+
+  /** Renders a freshly mounted component; unmounts it if rendering throws. */
+  private async renderOrUnmount(component: LiveView): Promise<string> {
+    try {
+      return component._render();
+    } catch (e) {
+      await component._unmount().catch(() => {});
+      throw e;
+    }
+  }
+
+  private shouldPersist(ComponentClass: ComponentClass): boolean {
+    return this.stateStore !== undefined && (ComponentClass.persist === true || this.dev);
+  }
+
+  /**
+   * Restores persisted state into a freshly mounted component. In dev mode,
+   * saved state whose shape no longer matches the component's fresh state is
+   * discarded; the returned note says why.
+   */
+  private async restoreState(
+    component: LiveView,
+    ComponentClass: ComponentClass
+  ): Promise<string | undefined> {
+    if (!this.stateStore || !this.shouldPersist(ComponentClass)) return undefined;
     const key = STATE_KEY_PREFIX + component.getComponentId();
     let saved: string | undefined;
     try {
       saved = await this.stateStore.get(key);
     } catch (e) {
       console.error(`StateStore.get failed for ${key}:`, e);
-      return;
+      return undefined;
     }
-    if (saved === undefined) return;
+    if (saved === undefined) return undefined;
     try {
+      const mismatch = this.dev ? LiveTSServer.devStateMismatch(saved, component) : null;
+      if (mismatch) {
+        await this.stateStore.delete(key).catch(() => {});
+        return `${LiveTSServer.className(ComponentClass)} state no longer fits (${mismatch}), mounted fresh`;
+      }
       component._restoreState(saved);
     } catch (e) {
       console.warn(`Discarding unreadable persisted state for ${key}:`, e);
       await this.stateStore.delete(key).catch(() => {});
     }
+    return undefined;
+  }
+
+  /** Shape mismatch between saved JSON state and a mounted component's own snapshot. */
+  private static devStateMismatch(saved: string, component: LiveView): string | null {
+    return stateShapeMismatch(JSON.parse(saved), JSON.parse(component._snapshotState()));
+  }
+
+  private static className(cls: unknown): string {
+    return (typeof cls === 'function' && cls.name) || 'component';
+  }
+
+  private static errorMessage(e: unknown): string {
+    return e instanceof Error ? e.message : String(e);
   }
 
   /** Saves an opt-in component's state; writes per component stay in order. */
   private persistState(component: LiveView): Promise<void> {
     const store = this.stateStore;
     const ComponentClass = component.constructor as ComponentClass;
-    if (!store || ComponentClass.persist !== true) return Promise.resolve();
+    if (!store || !this.shouldPersist(ComponentClass)) return Promise.resolve();
 
     const componentId = component.getComponentId();
     let json: string;
@@ -809,6 +923,143 @@ export class LiveTSServer {
       }
     });
     return tail;
+  }
+
+  // ===== Development: state across restarts, hot swap, CSS reload =====
+
+  /** Saves every live component's state and flushes the dev state store. */
+  private async saveDevState(): Promise<void> {
+    await Promise.allSettled([...this.activeComponents.values()].map(c => this.persistState(c)));
+    await Promise.allSettled([...this.persistQueues.values()]);
+    if (this.stateStore instanceof DevFileStateStore) {
+      await this.stateStore.flush();
+    }
+  }
+
+  private isKnownComponentClass(cls: unknown): boolean {
+    for (const registered of this.components.values()) {
+      if (registered === cls) return true;
+    }
+    for (const component of this.activeComponents.values()) {
+      if (component.constructor === cls) return true;
+    }
+    return false;
+  }
+
+  private broadcastDev(frame: DevFrame): void {
+    const message = encodeDevFrame(frame);
+    for (const connectionId of this.connectionComponents.keys()) {
+      this.send(connectionId, message);
+    }
+  }
+
+  private sendDevNote(connectionId: string | undefined, note: string): void {
+    const message = `[livets] dev: ${note}`;
+    console.warn(message);
+    if (connectionId !== undefined) {
+      this.send(connectionId, encodeDevFrame({ type: 'note', message }));
+    }
+  }
+
+  /**
+   * Hot swap: re-points routes from each old class to its new class, then
+   * replaces every live instance of an old class with a new instance (same
+   * id, props and token, state carried over if it still fits) and sends the
+   * client a diff. Runs on each component's queue.
+   */
+  private async swapComponentClasses(pairs: Map<unknown, ComponentClass>): Promise<DevSwapResult> {
+    for (const [route, cls] of this.components) {
+      const next = pairs.get(cls);
+      if (next) this.components.set(route, next);
+    }
+    const result: DevSwapResult = { components: 0, fresh: [], errors: [] };
+    const targets = [...this.activeComponents].filter(([, c]) => pairs.has(c.constructor));
+    await Promise.all(
+      targets.map(([componentId, component]) =>
+        this.enqueueComponentTask(componentId, 'hot swap', async () => {
+          try {
+            const note = await this.hotSwapComponent(
+              componentId,
+              component,
+              pairs.get(component.constructor)!
+            );
+            if (note !== null) result.components++;
+            if (note) result.fresh.push(note);
+          } catch (e) {
+            result.errors.push(e);
+          }
+        })
+      )
+    );
+    return result;
+  }
+
+  /**
+   * Replaces one live component with an instance of `NextClass`. Returns a
+   * note if the state was dropped, '' if it was kept, null if the component
+   * was gone. Throws (leaving the old instance in place) if the new class
+   * cannot mount or render even with fresh state.
+   */
+  private async hotSwapComponent(
+    componentId: string,
+    old: LiveView,
+    NextClass: ComponentClass
+  ): Promise<string | null> {
+    if (this.activeComponents.get(componentId) !== old || !old.isMounted()) return null;
+    const props = { ...old.getProps() };
+    const token = old._getJoinToken();
+    let saved: string | undefined;
+    try {
+      saved = old._snapshotState();
+    } catch {
+      saved = undefined;
+    }
+
+    let next = await this.instantiate(NextClass, componentId, props, token);
+    let html: string | undefined;
+    let note = '';
+    const mismatch = saved !== undefined ? LiveTSServer.devStateMismatch(saved, next) : null;
+    if (mismatch) {
+      note = `${LiveTSServer.className(NextClass)} state no longer fits (${mismatch}), mounted fresh`;
+    } else if (saved !== undefined) {
+      try {
+        next._restoreState(saved);
+        html = next._render();
+      } catch (e) {
+        await next._unmount().catch(() => {});
+        note = `${LiveTSServer.className(NextClass)} state no longer fits (render failed: ${LiveTSServer.errorMessage(e)}), mounted fresh`;
+        next = await this.instantiate(NextClass, componentId, props, token);
+      }
+    }
+    if (html === undefined) html = await this.renderOrUnmount(next);
+
+    // Destroyed or replaced while the new instance was mounting
+    if (this.activeComponents.get(componentId) !== old) {
+      await next._unmount().catch(() => {});
+      return null;
+    }
+    this.activeComponents.set(componentId, next);
+    try {
+      await old._unmount();
+    } catch (e) {
+      console.error(`Error unmounting replaced component ${componentId}:`, e);
+    } finally {
+      old._disposeResources();
+    }
+
+    const connectionId = this.componentConnection.get(componentId);
+    const oldHtml = this.getCachedHtml(componentId);
+    this.setCachedHtml(componentId, html);
+    if (connectionId !== undefined) {
+      const message =
+        oldHtml !== undefined
+          ? this.buildPatchMessage(componentId, oldHtml, html)
+          : encodePatchFrame(componentId, [['e', '', html]]);
+      if (message) this.send(connectionId, message);
+    }
+    if (note) this.sendDevNote(connectionId, note);
+    void this.persistState(next);
+    return note;
   }
 
   // ===== Private Methods =====

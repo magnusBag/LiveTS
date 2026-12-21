@@ -3,7 +3,7 @@ import { defineConfig, devices } from '@playwright/test';
 /**
  * End-to-end tests for the counter example.
  *
- * `webServer` boots the real example (`npm run dev`: Hono on :3000, Rust WS
+ * `webServer` boots the real example (`npm start`: Hono on :3000, Rust WS
  * broker on :3001), so every test exercises the full stack: SSR -> client
  * connector -> WebSocket -> Rust broker -> LiveView handler -> differ -> patch.
  *
@@ -46,7 +46,7 @@ export default defineConfig({
   ],
 
   webServer: {
-    command: 'npm run dev',
+    command: 'npm start',
     env: { PORT: String(PORT) },
     url: `http://localhost:${PORT}/api/status`,
     // Only reuse a server on the default port: with E2E_PORT set, always boot our own.

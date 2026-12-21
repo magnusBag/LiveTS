@@ -80,6 +80,22 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+
+  // ----- Development -----
+
+  /**
+   * Development mode: every component's state is saved (to `stateStore`, or a
+   * file-backed dev store in the OS temp dir) and restored after a restart,
+   * changed component modules are swapped in place, and
+   * `GET /livets/dev/status` reports the last reload. Never enable it in
+   * production. Default: true when `LIVETS_DEV=1` (set by `livets dev`).
+   */
+  dev?: boolean | DevOptions;
+}
+
+export interface DevOptions {
+  /** File for the dev state store. Default: one per working directory and port in the OS temp dir. */
+  stateFile?: string;
 }
 
 export interface DrainOptions {

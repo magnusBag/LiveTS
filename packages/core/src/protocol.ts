@@ -17,8 +17,13 @@
  *   ["n", {to, kind, replace?}]              navigate: kind "live" (no reload) or "full"
  *   ["r"]                                    reload the page (unknown component that
  *                                            could not be recovered)
- *   ["d", reconnectWindowMs]                 server is draining (deploy/restart):
- *                                            reconnect within the window, no reload
+ *   ["d", reconnectWindowMs, retryMs?]       server is draining (deploy/restart):
+ *                                            reconnect within the window, no reload;
+ *                                            with retryMs (dev restarts), keep retrying
+ *                                            at that fixed interval instead of backing off
+ *   ["dv", {type: "css"} | {type: "note", message}]
+ *                                            dev mode only: reload stylesheets, or log a
+ *                                            note in the browser console
  *
  * Event refs (loading states): a client may append an integer `ref` to an
  * event frame. The server acknowledges every ref exactly once after the event
@@ -186,6 +191,18 @@ export function encodeNavigateFrame(nav: NavigateFrame): string {
  * client reconnects after a random delay within `reconnectWindowMs` and
  * re-joins; components are then recovered from their signed tokens.
  */
-export function encodeDrainFrame(reconnectWindowMs: number): string {
-  return JSON.stringify(['d', Math.max(0, Math.floor(reconnectWindowMs))]);
+export function encodeDrainFrame(reconnectWindowMs: number, retryMs?: number): string {
+  const frame: unknown[] = ['d', Math.max(0, Math.floor(reconnectWindowMs))];
+  if (retryMs !== undefined && retryMs > 0) frame.push(Math.floor(retryMs));
+  return JSON.stringify(frame);
+}
+
+// ===== Dev mode =====
+
+/** Dev-only server→client message (see docs/design/dev-reload.md). */
+export type DevFrame = { type: 'css' } | { type: 'note'; message: string };
+
+/** Encodes a dev-only frame: `["dv", {type: "css"}]` or `["dv", {type: "note", message}]`. */
+export function encodeDevFrame(frame: DevFrame): string {
+  return JSON.stringify(['dv', frame]);
 }

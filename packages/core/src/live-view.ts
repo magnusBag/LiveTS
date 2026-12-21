@@ -576,6 +576,11 @@ export abstract class LiveView {
     this.joinToken = token;
   }
 
+  /** The join token rendered on the component root (internal use). */
+  _getJoinToken(): string | undefined {
+    return this.joinToken;
+  }
+
   // ===== Recovery & persistence (scaling / deploy) =====
   //
   // Set `static persist = true` on a component class to have its state saved

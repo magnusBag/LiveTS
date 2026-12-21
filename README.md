@@ -684,6 +684,73 @@ on the main JS thread, so keep frequently updated components small. Add
 `ts-key` to list items that can be inserted or removed in the middle, so the
 differ sends one insert or remove instead of shifting every row's text.
 
+## Dev reload (`livets dev`)
+
+`livets dev` runs your app, watches the project and applies each edit without
+reloading the browser. Component state survives:
+
+```bash
+npx livets dev src/index.ts      # the counter example: npm run dev
+```
+
+| You change                                     | What happens                                                                                     |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| a `.css` file                                  | browsers re-fetch same-origin stylesheets; nothing re-renders                                    |
+| a module that only exports `LiveView` classes  | the classes are swapped in the running process; live components re-render with their state kept |
+| anything else (routes, helpers, config)        | the app drains and restarts; browsers reconnect and components are restored with their state    |
+
+The page is never reloaded, so scroll position, focus and client-side state
+stay too. Each reload prints one line that tools and agents can wait for:
+
+```
+[livets] start ok 840ms
+[livets] reload ok 18ms hot src/counter-component.ts
+[livets] reload ok 12ms css src/style.css
+[livets] reload ok 912ms restart src/index.ts
+[livets] reload failed src/counter-component.ts:14 Expected ";" but found "count"
+```
+
+The format is `[livets] reload ok <ms>ms <hot|css|restart> <files>` or
+`[livets] reload failed <file>[:<line>] <message>`, one line, paths relative
+to the working directory. `GET /livets/dev/status` returns the same as JSON
+(`seq`, `status`, `mode`, `files`, `file`, `line`, `message`, `ms`); `seq`
+goes up by one per reload, so you can note it before an edit and poll until it
+changes. If the app fails to start, the runner answers that endpoint itself
+(and 503 for every other path) until the next change.
+
+How it works:
+
+- The runner sets `LIVETS_DEV=1`, which turns on the server's `dev` option,
+  and passes one `LIVETS_SECRET` to every restart, so join tokens stay valid.
+- In dev mode every component's state is saved, not just that of
+  `static persist = true` classes, to a file-backed store in the OS temp dir,
+  and written out when the app drains. After a restart each component is re-mounted from its token
+  and its state restored.
+- A hot swap builds a new instance of the new class with the same id and
+  props, runs `mount()`, copies the old state in, renders, unmounts the old
+  instance and sends the client an ordinary diff. Timers and subscriptions are
+  re-created by the new code.
+- **When the state no longer fits**, the component is mounted fresh instead,
+  and both the server log and the browser console say why, for example
+  `[livets] dev: Counter state no longer fits (added: label), mounted fresh`.
+  Saved state fits when it has the same keys as the fresh state, with the
+  same kind of value for each (string, number, boolean, array, object; `null`
+  matches anything), and renders without throwing.
+- A syntax or load error in a swapped module leaves the old code running and
+  prints `reload failed`.
+
+Limits: hot swap needs a module whose runtime exports are all `LiveView`
+classes; a module that also exports a constant, a `Map` or a helper restarts
+instead, because other modules hold the old values. A subclass in another file
+keeps the old base class until that file changes. `livets dev` needs Node 20+
+and `tsx` installed in the project. Design notes:
+[`docs/design/dev-reload.md`](docs/design/dev-reload.md).
+
+Without the runner, any watcher (`node --watch`, `tsx watch`) still gets
+restarts with state kept, if the app passes `dev: true`, sets a fixed
+`secret` and calls `server.close({ drain: true })` on `SIGTERM` (see
+[Graceful shutdown](#graceful-shutdown-drain)).
+
 ## Deploying / scaling
 
 LiveTS keeps each live component in the memory of one server process. This
@@ -868,6 +935,7 @@ Check out the `examples/` directory for complete working examples:
   - `/fixtures/nav-a` and `/fixtures/nav-b`: live navigation
   - `/fixtures/slow` and `/fixtures/upload`: loading states and file uploads
   - `/fixtures/restart`: recovery after a restart (see `e2e/restart.spec.ts`)
+  - `src/fixtures/dev-app`: a tiny app the dev reload suite runs with `livets dev` (see `e2e/dev-reload.spec.ts`)
 
 ## Development
 
@@ -896,7 +964,7 @@ cd packages/core && npm test      # TypeScript tests (node:test via tsx)
 ### Running examples
 
 ```bash
-npm run dev
+npm run dev        # builds, then runs the counter example with livets dev
 # Opens http://localhost:3000
 ```
 
