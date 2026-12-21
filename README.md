@@ -36,8 +36,114 @@ It asks for a template, or pass one: `npm create livets my-app -- --template app
 - `app`: a few pages with `ts-nav` live navigation, a counter shared by every
   visitor and a chat, both over pub/sub.
 
-Each comes with a `tsconfig.json`, `dev`, `build` and `start` scripts and a
-short README.
+Each comes with a `tsconfig.json`, `dev`, `build`, `start` and `check` scripts
+and a short README.
+
+### Check your app: `livets check`
+
+`@magnusbag/livets-core` ships a `livets` command. `livets check` gives one
+pass/fail answer for a project, which is what coding agents (and CI, and a
+pre-commit hook) need:
+
+```bash
+npx livets check              # human-readable, exit code 0 or 1
+npx livets check --json       # machine-readable
+npx livets check --fail-fast  # stop at the first failing step
+```
+
+It runs, in order:
+
+1. **typecheck**: the project's `tsconfig.json`, like `tsc --noEmit`
+   (`-p <file>` picks another one);
+2. **tests**: `npm test`, if `package.json` has a `test` script (`--no-tests`
+   skips it);
+3. **livets**: static checks that need no running server:
+
+| Code        | Error or warning | What                                                                        |
+| ----------- | ---------------- | --------------------------------------------------------------------------- |
+| `LIVETS001` | error            | `ts-on:click="name"` names no handler on the component (suggests a fix)     |
+| `LIVETS002` | error            | it names a method that is not allowlisted (`@Event()`), so it is refused    |
+| `LIVETS004` | error            | empty handler name, or one starting with `_`                                |
+| `LIVETS005` | error            | an event type the connector never sends (only click, input, change, submit) |
+| `LIVETS010` | error            | the same route registered twice on one server                               |
+| `LIVETS011` | error            | a route path without a leading `/`                                          |
+| `LIVETS003` | warning          | the handler name is interpolated (`ts-on:click="${name}"`), not checked     |
+| `LIVETS006` | warning          | `ts-on:` in an `html` template outside a `LiveView` class, not checked      |
+| `LIVETS007` | warning          | unknown modifier (`.prevent`, `.stop` and `.once` exist)                    |
+| `LIVETS012` | warning          | `registerComponent()` gets something not known to be a `LiveView` class     |
+
+When a component inherits from a base class the check cannot see, or adds
+handlers with a non-literal `this.on(name)`, handler problems are warnings
+instead of errors. Warnings never fail the check.
+
+`--json` prints:
+
+```json
+{
+  "ok": false,
+  "steps": [
+    { "name": "typecheck", "ok": true, "durationMs": 610, "errors": [], "warnings": [] },
+    { "name": "tests", "ok": true, "durationMs": 0, "errors": [], "warnings": [], "skipped": "no test script in package.json" },
+    {
+      "name": "livets",
+      "ok": false,
+      "durationMs": 2,
+      "errors": [
+        {
+          "file": "src/counter.ts",
+          "line": 27,
+          "code": "LIVETS001",
+          "message": "ts-on:click=\"incremnt\": Counter has no event handler named incremnt (handlers: decrement, increment, reset, setStep)",
+          "fix": "Did you mean \"increment\"? Rename the attribute to ts-on:click=\"increment\""
+        }
+      ],
+      "warnings": []
+    }
+  ]
+}
+```
+
+Type errors have `code` `TS<number>`; a failing test script gives one
+`TESTS_FAILED` error with the end of its output.
+
+### One dev server per project: `.livets/dev.json`
+
+In development, `LiveTSServer` writes `.livets/dev.json` in the project root
+(the nearest `package.json` from the working directory) before it binds any
+port:
+
+```json
+{
+  "pid": 41235,
+  "port": 3000,
+  "wsPort": 3001,
+  "url": "http://localhost:3000",
+  "logPath": "/tmp/dev.log",
+  "startedAt": "2026-12-21T14:03:11.000Z",
+  "cwd": "/home/me/my-app",
+  "token": "…"
+}
+```
+
+A second start on the same port in the same project prints
+
+```
+LiveTS dev server already running at http://localhost:3000 (pid 41235). Stop it with: kill 41235
+```
+
+and exits with code 1, instead of failing with `EADDRINUSE`. So an agent that
+runs `npm run dev` again learns where the app already is. Details:
+
+- `logPath` is the file stdout is redirected to (`npm run dev > dev.log`), on
+  Linux; otherwise `null`.
+- The lock is removed by `close()`, `drain()` and a normal process exit.
+  A lock whose pid is no longer running (`kill -9`, a crash) is stale and
+  replaced. A restart by `tsx watch` waits up to 2 s for the old process.
+- A server on a different `PORT` is not refused; it runs, unrecorded.
+- `.livets/` gets its own `.gitignore`, so it is never committed.
+- It is off with `NODE_ENV=production` or `test`, under `node --test`, with
+  `LIVETS_DEV_LOCK=0`, or with `new LiveTSServer({ devLock: false })`.
+  `devLock: { root }` picks the directory.
 
 ### Add to an existing project
 
