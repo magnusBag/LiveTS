@@ -1870,6 +1870,23 @@ Check out the `examples/` directory for complete working examples:
   - `/fixtures/slow` and `/fixtures/upload`: loading states and file uploads
   - `/fixtures/restart`: recovery after a restart (see `e2e/restart.spec.ts`)
 
+## Editor support
+
+`packages/vscode` is a VS Code extension (not published; build the `.vsix`
+with `npm run package -w packages/vscode`). It highlights HTML inside
+`` html`...` `` templates and the `ts-*` attributes in them, and adds
+snippets for a component, an event handler and a client hook.
+
+Its checks live in a TypeScript language service plugin, `livets-ts-plugin`,
+so any editor or agent LSP integration that uses tsserver gets them. Inside a
+LiveView class's templates it completes `ts-*` attributes, `ts-on:` events,
+modifiers and handler names (from `@Event()` methods, in both
+`ts-on:click="name"` and `ts-on:click=${this.handler('name')}`), reports
+unknown handlers (with a "did you mean"), attributes and modifiers, and jumps
+from a handler name to its method. See
+[packages/vscode/README.md](packages/vscode/README.md) for the diagnostics
+and for setting it up in other editors.
+
 ## Development
 
 ### Prerequisites

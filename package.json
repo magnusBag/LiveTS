@@ -8,12 +8,13 @@
     "examples/*"
   ],
   "scripts": {
-    "build": "npm run build:rust && npm run build:core && npm run build:client && npm run build:testing && npm run build:create",
+    "build": "npm run build:rust && npm run build:core && npm run build:client && npm run build:testing && npm run build:create && npm run build:vscode",
     "build:rust": "cd packages/rust-core && npm run build",
     "build:core": "cd packages/core && npm run build",
     "build:client": "cd packages/client && npm run build",
     "build:testing": "cd packages/testing && npm run build",
     "build:create": "cd packages/create-livets && npm run build",
+    "build:vscode": "cd packages/vscode && npm run build",
     "dev": "npm run build && npm run dev:example",
     "dev:example": "cd examples/counter && npm run dev",
     "lint": "npm run lint:rust && npm run lint:ts",
@@ -27,7 +28,7 @@
     "format:check": "prettier --check 'packages/*/src/**/*.ts' 'packages/*/type-tests/**/*.ts' 'packages/create-livets/templates/**/*.ts' 'packages/create-livets/scripts/*.mjs' 'examples/*/src/**/*.ts' 'examples/*/e2e/**/*.ts' 'examples/*/*.ts' 'evals/**/*.{mjs,ts,js}'",
     "format:rust": "cd packages/rust-core && cargo fmt --check",
     "test": "npm run test:rust && npm run test:unit",
-    "test:unit": "npm run test --if-present --workspace=packages/core --workspace=packages/client --workspace=packages/testing --workspace=packages/create-livets && npm run test:unit --workspace=examples/counter",
+    "test:unit": "npm run test --if-present --workspace=packages/core --workspace=packages/client --workspace=packages/testing --workspace=packages/create-livets --workspace=packages/vscode && npm run test:unit --workspace=examples/counter",
     "test:e2e": "npm run test --workspace=examples/counter",
     "test:create": "npm run test:e2e --workspace=packages/create-livets",
     "test:rust": "cd packages/rust-core && cargo test",
