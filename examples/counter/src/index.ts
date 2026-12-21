@@ -3,6 +3,8 @@ import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
+import { ClockFixture, liveClocks } from './fixtures/clock-component';
+import { ChatFixture } from './fixtures/chat-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -24,6 +26,23 @@ server.registerComponent('/', CounterComponent, {
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+
+// Server-initiated updates: a timer-driven clock and a pub/sub chat
+server.registerComponent('/fixtures/clock', ClockFixture, { title: 'Clock fixture' });
+server.registerComponent('/fixtures/chat', ChatFixture, { title: 'Chat fixture' });
+// Which clock intervals are still ticking, plus server-wide timer/subscription counts
+app.get('/fixtures/clock/status', c =>
+  c.json({ liveClocks: [...liveClocks.keys()], stats: server.getStats() })
+);
+// Server-side broadcast from an ordinary HTTP route (POST {"from","text"})
+app.post('/fixtures/chat/:room/announce', async c => {
+  const body = await c.req.json().catch(() => ({}));
+  await server.broadcast(`chat:${c.req.param('room')}`, {
+    from: String(body.from ?? 'server'),
+    text: String(body.text ?? '')
+  });
+  return c.json({ ok: true });
+});
 
 // Start the Hono server
 serve({

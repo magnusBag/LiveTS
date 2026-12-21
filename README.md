@@ -356,7 +356,7 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 - Components manage their own state with `setState()`
 - After each client event the server re-renders the component, diffs it against the previous render in Rust and sends only the DOM patches
-- Server-initiated updates (timers, pub/sub between components) are not implemented yet
+- `setState` outside a client event (a timer, a pub/sub message, an async callback) also re-renders and pushes patches; see [Server-initiated updates](#server-initiated-updates)
 
 ### Event Handling
 
@@ -370,6 +370,176 @@ Use `ts-on:` attributes to bind events:
 ```
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+
+### Server-initiated updates
+
+A component can change without any user input: from a timer, a message from
+another user, or the result of an async call. Calling `setState` is enough.
+The server re-renders the component and pushes the patches over the
+component's WebSocket.
+
+```typescript
+import { LiveView, Event, html } from '@magnusbag/livets-core';
+
+export class Clock extends LiveView {
+  mount() {
+    this.setState({ now: new Date().toISOString() });
+    // Cleared automatically when the component goes away
+    this.setInterval(() => this.setState({ now: new Date().toISOString() }), 1000);
+  }
+  render() {
+    return html`<time>${this.state.now}</time>`;
+  }
+}
+
+export class Chat extends LiveView {
+  mount() {
+    this.setState({ messages: [], draft: '' });
+    // Unsubscribed automatically when the component goes away
+    this.subscribe('chat:lobby', message => {
+      this.setState({ messages: [...this.state.messages, message] });
+    });
+  }
+  render() {
+    return html`<ul>
+        ${this.state.messages.map((m: string) => html`<li>${m}</li>`)}
+      </ul>
+      <input value="${this.state.draft}" ts-on:input="draft" />
+      <button ts-on:click="send">Send</button>`;
+  }
+  @Event() draft(e: any) {
+    this.setState({ draft: e.target.value });
+  }
+  @Event() async send() {
+    // Every subscriber gets it, this component included
+    await this.broadcast('chat:lobby', this.state.draft);
+    this.setState({ draft: '' });
+  }
+}
+```
+
+How it behaves:
+
+- **Batched.** Several `setState` calls in a row produce one render and one
+  patch frame (batched per microtask, and coalesced until the render starts).
+- **Serialized with events.** Server-initiated renders run on the same
+  per-component queue as client events, so they never interleave with an
+  event handler. A `setState` inside an event handler (also after an `await`)
+  causes no extra push: that event's own render covers it.
+- **Before the client joins**, `setState` only updates state. When the page's
+  WebSocket joins the component, the server diffs against the HTML the page
+  was loaded with and sends what changed.
+- **While disconnected** (within `reconnectGraceMs`), timers and
+  subscriptions keep running and pushes are skipped. When the client
+  re-joins, the server replaces the whole component root with the current
+  HTML, because patches sent just before the drop may never have arrived.
+- **Cleanup.** Timers and subscriptions belong to the component. They are
+  cleared on unmount: when the server reaps a component nobody joined, after
+  the reconnect grace period, on `server.close()`, and when `mount()` throws.
+  Calls on a component that is already gone are ignored.
+- **Errors** thrown (or rejected) by timer callbacks and subscription
+  handlers are caught and logged; they never crash the server, and an
+  interval keeps running.
+
+#### Timers
+
+| Method                     | Description                                                    |
+| -------------------------- | -------------------------------------------------------------- |
+| `this.setInterval(fn, ms)` | Like the global, but owned by the component. Returns a handle. |
+| `this.setTimeout(fn, ms)`  | Like the global, but owned by the component. Returns a handle. |
+| `this.clearTimer(handle)`  | Cancels either kind early.                                     |
+
+Use these instead of the global `setInterval` / `setTimeout`, which keep
+running (and keep the component in memory) after the page is closed.
+
+#### Pub/sub
+
+| API                                | Description                                                             |
+| ---------------------------------- | ----------------------------------------------------------------------- |
+| `this.subscribe(topic, handler)`   | `handler(payload, topic)` for every message; returns an unsubscribe fn. |
+| `this.broadcast(topic, payload)`   | Publish to every subscriber. Returns a promise that never rejects.      |
+| `server.broadcast(topic, payload)` | The same from outside components, e.g. an HTTP route.                   |
+| `server.subscribe(topic, handler)` | Subscribe outside components; returns the unsubscribe fn.               |
+
+```typescript
+app.post('/api/announce', async c => {
+  await server.broadcast('chat:lobby', (await c.req.json()).text);
+  return c.json({ ok: true });
+});
+```
+
+Delivery goes through a `PubSubAdapter`, set with the `pubsub` server option.
+The default, `InMemoryPubSub`, delivers within one process, asynchronously (a
+microtask after `publish`), and isolates handler errors.
+
+```typescript
+interface PubSubAdapter {
+  publish(topic: string, payload: unknown): void | Promise<void>;
+  subscribe(
+    topic: string,
+    handler: (payload: unknown, topic: string) => void | Promise<void>
+  ): Unsubscribe | Promise<Unsubscribe>; // Unsubscribe = () => void | Promise<void>
+}
+```
+
+#### Several server nodes
+
+`InMemoryPubSub` only reaches components in the same process. Behind a load
+balancer, give every node an adapter backed by a shared broker, so a
+broadcast on one node reaches subscribers on all of them. A sketch using
+Redis with [`ioredis`](https://github.com/redis/ioredis) (not a LiveTS
+dependency):
+
+```typescript
+import Redis from 'ioredis';
+import { InMemoryPubSub, type PubSubAdapter } from '@magnusbag/livets-core';
+
+export function redisPubSub(url: string): PubSubAdapter {
+  const pub = new Redis(url);
+  const sub = new Redis(url); // a subscribing connection can't publish
+  const local = new InMemoryPubSub(); // fans out to this node's components
+  const counts = new Map<string, number>();
+
+  sub.on('message', (topic: string, raw: string) => local.publish(topic, JSON.parse(raw)));
+
+  return {
+    async publish(topic, payload) {
+      await pub.publish(topic, JSON.stringify(payload));
+    },
+    async subscribe(topic, handler) {
+      const off = local.subscribe(topic, handler);
+      const n = (counts.get(topic) ?? 0) + 1;
+      counts.set(topic, n);
+      if (n === 1) await sub.subscribe(topic); // one Redis subscription per topic per node
+      return async () => {
+        off();
+        const left = (counts.get(topic) ?? 1) - 1;
+        if (left > 0) return void counts.set(topic, left);
+        counts.delete(topic);
+        await sub.unsubscribe(topic);
+      };
+    }
+  };
+}
+
+new LiveTSServer({ app, pubsub: redisPubSub(process.env.REDIS_URL!) });
+```
+
+Notes for several nodes:
+
+- Payloads cross the network, so keep them JSON-serializable.
+- Publishing goes through Redis and back, so the sender's own components get
+  the message like everyone else's (the in-memory adapter behaves the same).
+- Each component still lives on the node that rendered it, and its WebSocket
+  must reach that node: use sticky sessions, and share `secret` between nodes
+  if a join may land elsewhere. Pub/sub only connects components to each
+  other, it doesn't move them.
+- Timers are per component and per node; a job that should run once
+  cluster-wide belongs outside LiveTS, publishing its result with
+  `server.broadcast`.
+
+`server.getStats()` reports `timers` and `subscriptions` held by live
+components, which is handy for spotting leaks.
 
 ## Performance
 
@@ -397,7 +567,7 @@ differ sends one insert or remove instead of shifting every row's text.
 Check out the `examples/` directory for complete working examples:
 
 - **Counter** - Basic state management and events
-- **Chat** (coming soon) - Real-time messaging
+- **Counter fixtures** - `/fixtures/clock` (a timer-driven clock) and `/fixtures/chat?room=…&name=…` (pub/sub chat; open it in two browsers)
 - **Dashboard** (coming soon) - Complex UI with live data
 
 ## Development
