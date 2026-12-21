@@ -13,6 +13,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - ⚡ **High performance**: Rust tree differ and WebSocket broker ([benchmarks](bench/RESULTS.md))
 - 🎯 **TypeScript-first**: full type safety, `html` templates that escape by default
 - 🔒 **Secure by default**: signed join tokens, allowlisted event handlers, one connection per component
+- 🛂 **Declared effects**: handlers say what they may touch (`net:api.stripe.com`, `db:todos.write`); undeclared I/O fails in development and is blocked in production ([Effects](#effects))
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
@@ -1072,6 +1073,144 @@ so a typo shows up when the page renders, not when someone clicks.
 | [LTS0405](packages/core/docs/errors.md#lts0405) | error | Upload failed |
 | [LTS0406](packages/core/docs/errors.md#lts0406) | warn | Upload temp dir not removed |
 
+## Effects
+
+An `@Event()` handler can be called by the client; a declared effect says
+what it may **do** once it runs. LiveTS checks every call against the
+declaration, so a wrong line written by an agent (or a person) cannot quietly
+reach a new host, write to another table or read a secret.
+
+```typescript
+import { LiveView, Event, Effects, html, type MemoryTable } from '@magnusbag/livets-core';
+
+class Checkout extends LiveView<State> {
+  static effects = ['db:orders.read']; // every handler, mount and timer of this class
+
+  @Event({ effects: ['db:orders.write', 'net:api.stripe.com'] })
+  async pay() {
+    const res = await this.fx.fetch('https://api.stripe.com/v1/charges', { method: 'POST' });
+    await this.fx.db<MemoryTable<Order>>('orders').update(this.state.id, { paid: res.ok });
+  }
+
+  @Effects(['timer']) // lifecycle methods use @Effects
+  async mount() {
+    this.setState({ orders: await this.fx.db<MemoryTable<Order>>('orders').list() });
+    this.setInterval(() => this.refresh(), 5000, { effects: ['net:api.stripe.com'] });
+  }
+}
+
+new LiveTSServer({ app, effects: { db: new MemoryDb() /* or your adapter */, strict: true } });
+```
+
+An undeclared effect throws `EffectViolationError` before any I/O happens. In
+development the message says what to add:
+
+```
+LTS0601: Checkout.pay used net:evil.example (via this.fx.fetch) without declaring it.
+Fix: declare it, e.g. @Event({ effects: ['net:evil.example'] }) on pay(), or add it to static effects. Declared for pay: db:orders.read, db:orders.write, net:api.stripe.com.
+```
+
+In production (`NODE_ENV=production`, or `effects: { production: true }`) the
+call is blocked the same way, the error is short
+(`LTS0601 effect blocked: net:evil.example in Checkout.pay`), and one
+structured line per handler and effect is logged. `mode: 'report'` blocks
+nothing and only logs, for rolling the feature out on an existing app.
+
+### Vocabulary
+
+| Effect                                  | Allows                                     | Checked at                                               |
+| --------------------------------------- | ------------------------------------------ | -------------------------------------------------------- |
+| `net:<host>`, `net:<host>:<port>`       | connecting to the host                     | `this.fx.fetch`; global `fetch`, `http(s)`, `net`, `tls` |
+| `db:<table>.read` / `.write`            | the `db` adapter's read / write operations | `this.fx.db(name).<op>()`                                |
+| `<kind>:<name>.<action>`                | any other adapter (`kv:sessions.read`)     | `this.fx.resource(kind, name).<op>()`                    |
+| `fs:<path>.read` / `.write`             | files under the path                       | `this.fx.fs.*`; `fs`, `fs/promises`                      |
+| `env:<NAME>`                            | one environment variable                   | `this.fx.env(name)`; `process.env`                       |
+| `pubsub:<topic>.publish` / `.subscribe` | `this.broadcast` / `this.subscribe`        | LiveView                                                 |
+| `timer`                                 | `this.setTimeout` / `this.setInterval`     | LiveView                                                 |
+| `proc:<command>`, `proc:worker`         | starting a child process / worker          | `child_process`, `new Worker`                            |
+| anything else (`mail:send`)             | what your app says it means                | `this.fx.run('mail:send', fn)`                           |
+
+`*` matches within a segment (`net:*.stripe.com`, `db:todos.*`), `**` across
+`/` (`fs:./uploads/**.write`). A bare `*` is rejected, and so is a typo like
+`db:todos.writ`, when the class is defined (`LTS0603`). A handler may use
+`static effects` plus its own declaration. Timer and subscription callbacks
+get `static effects` plus their own `{ effects }` option, not the effects of
+the handler that created them. `render()` may use nothing (`LTS0602`).
+
+Only components that declare something are checked. Set `strict: true` in
+production so that a component declaring nothing may also do nothing;
+otherwise deleting a declaration also deletes the check.
+
+### Resources
+
+`this.fx.db(name)` and `this.fx.resource(kind, name)` hand out the adapters
+you pass to the server. An adapter says which effect each operation needs, and
+only those operations are reachable:
+
+```typescript
+interface ResourceAdapter<Client> {
+  operations: Record<string, string>; // e.g. { list: 'read', get: 'read', insert: 'write' }
+  open(name: string): Client;         // the client for one table / bucket
+}
+```
+
+`MemoryDb` (in core) is an in-memory example. Adapters are trusted: the I/O
+they do inside a call (their own database socket) is not checked, but
+callbacks you pass into them run in your handler's scope and are.
+
+### What is guaranteed, and what is not
+
+**Guaranteed:** every call through `this.fx`, `this.setTimeout`/`setInterval`,
+`this.subscribe` and `this.broadcast` is checked against the running
+handler's declaration before it does anything. Code that only ever receives
+`this.fx` cannot reach a database, host or file it did not declare.
+
+**Best effort (defense in depth, not a sandbox):** once a checked component
+runs, LiveTS also patches global `fetch`, `http(s).request/get`, `net`/`tls`
+sockets, common `fs` functions, `process.env`, `child_process` and
+`worker_threads.Worker`, and checks them while a handler, `mount()`, timer
+or subscription callback runs (tracked with `AsyncLocalStorage`, so promise
+continuations and timers started by a handler stay checked). This catches the
+likely mistake of calling `fetch` or `fs` directly. It does **not** catch:
+
+- references captured before the patch (`const { readFileSync } = require('fs')`
+  at import time; call `installAmbientInterception()` first thing at start-up
+  to narrow this);
+- work handed to code running outside the handler's async context (a queue or
+  pool created at import time, an `AsyncResource` created outside);
+- what a child process or worker does once started, native addons, and APIs
+  not on the list (`dns`, `dgram`, `http2`, `fs.lstat`, `fs.realpath`, ...);
+- a component that overrides `handleEvent`.
+
+These are tested as bypasses in `packages/core/src/__tests__/effects-ambient.test.ts`.
+For a hard boundary, run Node with its permission model as well
+(`node --permission --allow-net=... --allow-fs-read=...`). It is enforced
+below JavaScript but process-wide; declared effects narrow it per handler.
+
+Not checked at all: code outside components (HTTP routes, `server.broadcast`,
+start-up code), and unchecked components.
+
+### Testing
+
+```typescript
+const view = await mount(Checkout, {}, {
+  effects: { db: new MemoryDb(), fetch: async () => Response.json({ ok: true }) }
+});
+await view.event('pay');
+assert.deepEqual(view.effects(), ['net:api.stripe.com', 'db:orders.write']);
+```
+
+`view.effects()` lists what the last event used, `view.violations()` every
+undeclared effect. A blocked effect fails `view.event()` even when the handler
+catches the error. `EffectsOptions.around(call, proceed)` wraps every
+`this.fx` call, for recording and replaying sessions.
+
+Cost: one `AsyncLocalStorage` scope per event of a checked component, about
+0.6 µs per event on the benchmark machine (~0.4% of an event round trip) (`node bench/effects.mjs`,
+[results](bench/RESULTS.md#6-declared-effects-scope-cost-per-event)); unchecked components pay
+nothing. Design and rationale: [docs/design/effects.md](docs/design/effects.md).
+Example: `examples/counter/src/todo-component.ts`.
+
 ## Testing components
 
 `@magnusbag/livets-testing` runs a component without a browser or a server.
@@ -1117,8 +1256,10 @@ What a `TestView` gives you:
 | `view.component` | The component instance. |
 
 Options (third argument of `mount`): `pubsub` to share one adapter between
-views (two chat windows talking to each other), and `timers: 'real'` to use the
-global timers. See `examples/counter/src/__tests__/components.test.ts` for
+views (two chat windows talking to each other), `timers: 'real'` to use the
+global timers, and `effects` to stub `this.fx` (`{ db, fetch, resources }`)
+and pick the mode. `view.effects()` lists the effects the last event used, and
+`view.violations()` every undeclared one (see [Effects](#effects)). See `examples/counter/src/__tests__/components.test.ts` for
 tests of every example component.
 
 ### Components as state machines: schemas, invariants, explore()
@@ -1220,7 +1361,7 @@ support), `time: { maxMs }` (also mix in `@time` steps that fire timers), and
 Handlers without a payload schema get a `ts-on:click` payload with an empty
 value. Limits: one component at a time, no pub/sub messages or uploads,
 async handlers run one after another, and `Math.random()` in handlers makes
-results hard to reproduce. `examples/counter/src/todo-component.ts` and
+results hard to reproduce. `examples/counter/src/todo-machine-component.ts` and
 `src/__tests__/explore.test.ts` show a full example, and
 [docs/design/state-machines.md](docs/design/state-machines.md) explains the
 design.
@@ -1424,7 +1565,7 @@ described above. See `examples/counter/src/index.ts`.
 Check out the `examples/` directory for complete working examples:
 
 - **Counter** (`/`): basic state and events.
-- **Todos** (`/todos`): a component with state and payload schemas and invariants, explored by `src/__tests__/explore.test.ts`.
+- **Todos (state machine)** (`/todo-machine`): a component with state and payload schemas and invariants, explored by `src/__tests__/explore.test.ts`.
 - **Fixtures** used by the e2e suite, each a small working example:
   - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat (open it in two browsers)
   - `/fixtures/hooks`: a client hook drawing a widget inside `ts-update="ignore"`

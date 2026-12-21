@@ -1,0 +1,35 @@
+{
+  "bench": "effects",
+  "version": "v2",
+  "rev": "feat/declared-effects (before the results commit)",
+  "node": "v26.14.0",
+  "budgetMs": 50,
+  "rounds": 30,
+  "nsPerEvent": {
+    "unchecked": 1041.8,
+    "checked": 1649.6,
+    "unchecked-fx": 1442.1,
+    "checked-fx": 2329.5,
+    "unchecked-async": 1323.6,
+    "checked-async": 2024.8,
+    "mode-off": 1011.9,
+    "ambient-env": 2725.7
+  },
+  "medianNsPerEvent": {
+    "unchecked": 2302.5,
+    "checked": 3446.1,
+    "unchecked-fx": 3120.7,
+    "checked-fx": 5307.3,
+    "unchecked-async": 2967.3,
+    "checked-async": 4130.5,
+    "mode-off": 2152.7,
+    "ambient-env": 6112.9
+  },
+  "overheadNsPerEvent": {
+    "scope": 607.8,
+    "scopeWithFx": 887.4,
+    "scopeAsync": 701.2,
+    "modeOff": -29.9,
+    "ambientEnvRead": 1076.1
+  }
+}

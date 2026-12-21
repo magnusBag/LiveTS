@@ -1,7 +1,9 @@
 import { Hono } from 'hono';
-import { LiveTSServer } from '@magnusbag/livets-core';
+import { LiveTSServer, MemoryDb } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
-import { TodoComponent } from './todo-component';
+import { TodoComponent, todoApi } from './todo-component';
+import { UndeclaredEffectFixture } from './fixtures/effects-component';
+import { TodoMachineComponent } from './todo-machine-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
@@ -23,7 +25,18 @@ const PORT = Number(process.env.PORT ?? 3000);
 // In production set LIVETS_SECRET (same value on every node / across restarts)
 // so clients are recovered after a deploy instead of reloaded. `healthPath`
 // answers 503 while draining, so a load balancer stops routing here.
-const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz' });
+// `effects.db` is the adapter behind `this.fx.db(...)` in components that
+// declare effects (TodoComponent). Set NODE_ENV=production to block undeclared
+// effects with a short logged error instead of a development error.
+const todoDb = new MemoryDb();
+todoDb.seed('todos', [{ title: 'Read the Effects section of the README', done: false }]);
+todoApi.base = `http://localhost:${PORT}`;
+const server = new LiveTSServer({
+  app,
+  port: PORT,
+  healthPath: '/healthz',
+  effects: { db: todoDb }
+});
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -35,8 +48,27 @@ server.registerComponent('/', CounterComponent, {
   styles: ['https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css']
 });
 
-// A todo list written as a checkable state machine (schemas + invariants)
+// Declared effects: a todo list backed by the db adapter, with an
+// "external" suggestion API (served here so the example runs offline)
 server.registerComponent('/todos', TodoComponent, { title: 'Todos' });
+const suggestions = ['Water the plants', 'Call grandma', 'Write a test'];
+let nextSuggestion = 0;
+app.get('/api/todo-suggestion', c =>
+  c.json({ title: suggestions[nextSuggestion++ % suggestions.length] })
+);
+// The fixture's undeclared "analytics" call targets this; it must stay at 0
+let trackHits = 0;
+app.post('/api/track', c => {
+  trackHits++;
+  return c.json({ ok: true });
+});
+app.get('/api/track/count', c => c.json({ hits: trackHits }));
+server.registerComponent('/fixtures/effects', UndeclaredEffectFixture, {
+  title: 'Effects fixture'
+});
+
+// A todo list written as a checkable state machine (schemas + invariants)
+server.registerComponent('/todo-machine', TodoMachineComponent, { title: 'Todos (state machine)' });
 
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });

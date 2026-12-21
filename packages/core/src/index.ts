@@ -6,7 +6,41 @@
  */
 
 export { LiveView } from './live-view';
-export type { TimerHandle, LiveViewMember, LiveViewHost, LiveViewClock } from './live-view';
+export type {
+  TimerHandle,
+  LiveViewMember,
+  LiveViewHost,
+  LiveViewClock,
+  EffectCallbackOptions
+} from './live-view';
+export {
+  EffectRuntime,
+  EffectViolationError,
+  EffectConfigError,
+  MemoryDb,
+  validateEffect,
+  validateEffects,
+  describeViolation,
+  currentEffectScope,
+  type EffectsOptions,
+  type EffectsMode,
+  type EffectPhase,
+  type EffectSource,
+  type EffectUse,
+  type EffectViolation,
+  type EffectErrorCode,
+  type EffectCall,
+  type EffectInterceptor,
+  type EffectCapabilities,
+  type EffectFs,
+  type EffectScope,
+  type ResourceAdapter,
+  type ResourceClient,
+  type MemoryTable,
+  type MemoryRow,
+  type FetchLike
+} from './effects';
+export { installAmbientInterception, isAmbientInterceptionInstalled } from './effects-ambient';
 export * from './pubsub';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';

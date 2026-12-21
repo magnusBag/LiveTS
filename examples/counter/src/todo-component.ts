@@ -1,155 +1,100 @@
 /**
- * Todo list - a component written as a checkable state machine.
+ * A todo list with declared effects (see the README's "Effects" section).
  *
- * The state schema, the payload schemas and the invariants below are checked
- * after every event in dev and in tests, and `explore(TodoComponent)` from
- * @magnusbag/livets-testing sends random event sequences against them (see
- * src/__tests__/explore.test.ts and docs/design/state-machines.md).
+ * - `static effects` lets every handler (and mount) read the todos table.
+ * - Writing needs `db:todos.write`, declared only on the handlers that write.
+ * - `suggest` calls an external API through `this.fx.fetch`, declared as
+ *   `net:localhost` (the example serves the "external" API itself).
+ *
+ * The database is whatever `db` adapter the server (or a test) was given:
+ * `new LiveTSServer({ effects: { db: new MemoryDb() } })`.
  */
 
-import {
-  LiveView,
-  Event,
-  html,
-  classNames,
-  type InferOutput,
-  type Invariants
-} from '@magnusbag/livets-core';
-import { z } from 'zod';
+import { LiveView, Event, html, type LiveEvent, type MemoryTable } from '@magnusbag/livets-core';
 
-export const MAX_TODOS = 50;
-export const MAX_TEXT = 120;
+export interface Todo {
+  id: string;
+  title: string;
+  done: boolean;
+}
 
-const Todo = z.object({
-  id: z.number().int().positive(),
-  text: z.string().min(1).max(MAX_TEXT),
-  done: z.boolean()
-});
+interface TodoState {
+  todos: Todo[];
+  draft: string;
+}
 
-const Filter = z.enum(['all', 'active', 'done']);
-
-const TodoState = z.object({
-  todos: z.array(Todo).max(MAX_TODOS),
-  nextId: z.number().int().positive(),
-  draft: z.string().max(MAX_TEXT),
-  filter: Filter
-});
-export type TodoState = InferOutput<typeof TodoState>;
-
-// Payloads, as the browser sends them for the bindings in render()
-const DraftInput = z.object({ target: z.object({ value: z.string().max(MAX_TEXT) }) });
-const TodoTarget = z.object({
-  target: z.object({
-    value: z
-      .string()
-      .regex(/^[1-9][0-9]{0,5}$/)
-      .transform(Number)
-  })
-});
-const FilterTarget = z.object({ target: z.object({ value: Filter }) });
+/** Base URL of the suggestion API (set by index.ts; tests stub fetch instead). */
+export const todoApi = { base: 'http://localhost:3000' };
 
 export class TodoComponent extends LiveView<TodoState> {
-  static stateSchema = TodoState;
-  static invariants: Invariants<TodoState> = {
-    uniqueIds: s => new Set(s.todos.map(t => t.id)).size === s.todos.length,
-    idsBelowNextId: s => s.todos.every(t => t.id < s.nextId),
-    noBlankTodos: s => s.todos.every(t => t.text.trim() === t.text && t.text !== '')
-  };
+  static effects = ['db:todos.read'];
 
-  mount(): void {
-    this.setState({ todos: [], nextId: 1, draft: '', filter: 'all' });
+  protected get todos(): MemoryTable<Todo> {
+    return this.fx.db<MemoryTable<Todo>>('todos');
+  }
+
+  async mount(): Promise<void> {
+    this.setState({ todos: await this.todos.list(), draft: '' });
   }
 
   render(): string {
-    const { todos, draft, filter } = this.state;
-    const visible = filter === 'all' ? todos : todos.filter(t => t.done === (filter === 'done'));
-    const remaining = todos.filter(t => !t.done).length;
-    const filterButton = (value: TodoState['filter'], label: string) =>
-      html`<button
-        class="${classNames('filter', { active: filter === value })}"
-        value="${value}"
-        ts-on:click=${this.handler('setFilter')}
-      >
-        ${label}
-      </button>`;
-
-    return html`
-      <div id="todos">
-        <h1>Todos</h1>
-        <div class="new-todo">
-          <input
-            id="draft"
-            maxlength="${MAX_TEXT}"
-            placeholder="What needs doing?"
-            value="${draft}"
-            ts-on:input=${this.handler('updateDraft')}
-          />
-          <button id="add" ts-on:click=${this.handler('add')}>Add</button>
-        </div>
-        <ul id="todo-list">
-          ${visible.map(
-            t =>
-              html`<li class="${classNames('todo', { done: t.done })}" ts-key="${t.id}">
-                <input
-                  type="checkbox"
-                  value="${t.id}"
-                  ${t.done ? 'checked' : ''}
-                  ts-on:change=${this.handler('toggle')}
-                />
-                <span class="text">${t.text}</span>
-                <button class="remove" value="${t.id}" ts-on:click=${this.handler('remove')}>
-                  ×
-                </button>
-              </li>`
-          )}
-        </ul>
-        <p id="remaining">${remaining} left</p>
-        <div class="filters">
-          ${filterButton('all', 'All')} ${filterButton('active', 'Active')}
-          ${filterButton('done', 'Done')}
-        </div>
-        <button id="clear-done" ts-on:click=${this.handler('clearDone')}>Clear done</button>
-      </div>
-    `;
+    const { todos, draft } = this.state;
+    const open = todos.filter(t => !t.done).length;
+    return html`<div id="todos">
+      <h1>Todos</h1>
+      <form ts-on:submit=${this.handler('add')}>
+        <input id="todo-draft" name="title" value="${draft}" ts-on:input=${this.handler('draft')} />
+        <button id="todo-add" type="submit">Add</button>
+        <button id="todo-suggest" type="button" ts-on:click=${this.handler('suggest')}>
+          Suggest
+        </button>
+      </form>
+      <p id="todo-open">${open} open</p>
+      <ul id="todo-list">
+        ${todos.map(
+          t =>
+            html`<li class="${t.done ? 'todo done' : 'todo'}">
+              <button class="todo-toggle" value="${t.id}" ts-on:click=${this.handler('toggle')}>
+                ${t.done ? 'Undo' : 'Done'}
+              </button>
+              <span class="todo-title">${t.title}</span>
+            </li>`
+        )}
+      </ul>
+      ${this.renderExtra()}
+    </div>`;
   }
 
-  @Event({ payload: DraftInput })
-  updateDraft(e: InferOutput<typeof DraftInput>): void {
-    this.setState({ draft: e.target.value });
+  /** Extra markup for subclasses (the e2e fixture adds a button). */
+  protected renderExtra(): string {
+    return '';
   }
 
   @Event()
-  add(): void {
-    const text = this.state.draft.trim();
-    if (text === '' || this.state.todos.length >= MAX_TODOS) return;
-    const { todos, nextId } = this.state;
-    this.setState({
-      todos: [...todos, { id: nextId, text, done: false }],
-      nextId: nextId + 1,
-      draft: ''
-    });
+  draft(e: LiveEvent): void {
+    this.setState({ draft: e.target.value ?? '' });
   }
 
-  @Event({ payload: TodoTarget })
-  toggle(e: InferOutput<typeof TodoTarget>): void {
-    const id = e.target.value;
-    this.setState({
-      todos: this.state.todos.map(t => (t.id === id ? { ...t, done: !t.done } : t))
-    });
+  @Event({ effects: ['db:todos.write'] })
+  async add(): Promise<void> {
+    const title = this.state.draft.trim();
+    if (!title) return;
+    await this.todos.insert({ title, done: false });
+    this.setState({ todos: await this.todos.list(), draft: '' });
   }
 
-  @Event({ payload: TodoTarget })
-  remove(e: InferOutput<typeof TodoTarget>): void {
-    this.setState({ todos: this.state.todos.filter(t => t.id !== e.target.value) });
+  @Event({ effects: ['db:todos.write'] })
+  async toggle(e: LiveEvent): Promise<void> {
+    const todo = await this.todos.get(e.target.value ?? '');
+    if (!todo) return;
+    await this.todos.update(todo.id, { done: !todo.done });
+    this.setState({ todos: await this.todos.list() });
   }
 
-  @Event()
-  clearDone(): void {
-    this.setState({ todos: this.state.todos.filter(t => !t.done) });
-  }
-
-  @Event({ payload: FilterTarget })
-  setFilter(e: InferOutput<typeof FilterTarget>): void {
-    this.setState({ filter: e.target.value });
+  @Event({ effects: ['net:localhost'] })
+  async suggest(): Promise<void> {
+    const res = await this.fx.fetch(`${todoApi.base}/api/todo-suggestion`);
+    const { title } = (await res.json()) as { title: string };
+    this.setState({ draft: title });
   }
 }

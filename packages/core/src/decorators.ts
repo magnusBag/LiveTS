@@ -2,6 +2,7 @@
  * Decorators for LiveTS components
  */
 
+import { registerMethodEffects, validateEffects } from './effects';
 import { isStandardSchema, type InferOutput, type StandardSchemaV1 } from './checks';
 import { LiveTSError } from './errors';
 
@@ -130,15 +131,22 @@ function assertValidEventName(name: string, what: string): void {
   }
 }
 
-/** Options for `@Event({ payload })`. */
+/** Options of `@Event({ ... })`. */
 export interface EventOptions<S extends StandardSchemaV1 = StandardSchemaV1> {
+  /** Client-facing event name; defaults to the method name. */
+  name?: string;
+  /**
+   * Effects the handler may use, added to the component's `static effects`
+   * (see docs/design/effects.md): `['db:todos.write', 'net:api.example.com']`.
+   */
+  effects?: readonly string[];
   /**
    * Schema the payload must match (any Standard Schema: zod, valibot,
    * arktype, ...). Checked before the handler runs, in every environment; the
    * handler receives the schema's output. A payload that does not match is
    * rejected with a LiveTSCheckError and the handler does not run.
    */
-  payload: S;
+  payload?: S;
 }
 
 /** A handler whose payload parameter accepts what schema `S` produces. */
@@ -167,6 +175,7 @@ export interface PayloadEventDecorator<S extends StandardSchemaV1> {
  *
  * ```ts
  * @Event() increment() { ... }
+ * @Event({ effects: ['db:todos.write'] }) async save() { ... }
  * render() { return html`<button ts-on:click=${this.handler('increment')}>+</button>`; }
  * ```
  *
@@ -183,23 +192,30 @@ export interface PayloadEventDecorator<S extends StandardSchemaV1> {
  * @Event({ payload: SetStep }) setStep(e: InferOutput<typeof SetStep>) { ... }
  * ```
  *
- * @param eventName client-facing event name; defaults to the method name.
+ * @param nameOrOptions client-facing event name (defaults to the method
+ *   name), or `{ name?, effects?, payload? }`.
+ * @param options `{ effects?, payload? }` when the first argument is a name.
  *
  * Works with both `experimentalDecorators` (legacy) and standard (TC39) decorators.
  */
 export function Event<S extends StandardSchemaV1>(
-  options: EventOptions<S>
+  options: EventOptions<S> & { payload: S }
 ): PayloadEventDecorator<S>;
 export function Event<S extends StandardSchemaV1>(
   eventName: string,
-  options: EventOptions<S>
+  options: EventOptions<S> & { payload: S }
 ): PayloadEventDecorator<S>;
-export function Event(eventName?: string): any;
-export function Event(nameOrOptions?: string | EventOptions, maybeOptions?: EventOptions): any {
-  const eventName = typeof nameOrOptions === 'string' ? nameOrOptions : undefined;
-  const options = typeof nameOrOptions === 'object' ? nameOrOptions : maybeOptions;
-  const payload = options?.payload;
-  if (options !== undefined && !isStandardSchema(payload)) {
+export function Event(nameOrOptions?: string | EventOptions, options?: EventOptions): any;
+export function Event(nameOrOptions?: string | EventOptions, options?: EventOptions): any {
+  const opts: EventOptions =
+    typeof nameOrOptions === 'object' && nameOrOptions !== null
+      ? nameOrOptions
+      : { ...options, name: nameOrOptions ?? options?.name };
+  const eventName = opts.name;
+  const effects =
+    opts.effects === undefined ? undefined : validateEffects(opts.effects, `@Event effects`);
+  const payload = opts.payload;
+  if ('payload' in opts && !isStandardSchema(payload)) {
     throw new Error(
       '@Event({ payload }): payload must be a Standard Schema (zod, valibot, arktype, ...); ' +
         `got ${payload === null ? 'null' : typeof payload}`
@@ -227,6 +243,7 @@ export function Event(nameOrOptions?: string | EventOptions, maybeOptions?: Even
       assertValidEventName(name, 'event name');
       context.addInitializer(function (this: any) {
         registerEvent(Object.getPrototypeOf(this), name, methodName, payload);
+        if (effects) registerMethodEffects(Object.getPrototypeOf(this), methodName, effects);
       });
       return;
     }
@@ -243,5 +260,43 @@ export function Event(nameOrOptions?: string | EventOptions, maybeOptions?: Even
     assertValidEventName(methodName, 'method name');
     assertValidEventName(name, 'event name');
     registerEvent(target, name, methodName, payload);
+    if (effects) registerMethodEffects(target, methodName, effects);
+  };
+}
+
+/**
+ * Declares the effects of a lifecycle method that is not an event handler:
+ * `mount`, `unmount` or `handleUpload` (see docs/design/effects.md).
+ *
+ * ```ts
+ * @Effects(['db:todos.read', 'timer'])
+ * async mount() { ... }
+ * ```
+ *
+ * Event handlers declare theirs with `@Event({ effects })`.
+ */
+export function Effects(effects: readonly string[]): any {
+  const validated = validateEffects(effects, '@Effects');
+  return function (target: any, keyOrContext: any): void {
+    if (keyOrContext && typeof keyOrContext === 'object' && 'kind' in keyOrContext) {
+      const context = keyOrContext as {
+        kind: string;
+        name: string | symbol;
+        static?: boolean;
+        addInitializer(fn: (this: any) => void): void;
+      };
+      if (context.kind !== 'method' || context.static) {
+        throw new Error('@Effects can only decorate instance methods');
+      }
+      const methodName = String(context.name);
+      context.addInitializer(function (this: any) {
+        registerMethodEffects(Object.getPrototypeOf(this), methodName, validated);
+      });
+      return;
+    }
+    if (typeof target === 'function') {
+      throw new Error('@Effects can only decorate instance methods, not static methods');
+    }
+    registerMethodEffects(target, String(keyOrContext), validated);
   };
 }

@@ -5,6 +5,7 @@
 import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { StateStore } from './state-store';
+import type { EffectsOptions, EffectRuntime } from './effects';
 
 /**
  * State of a component that does not declare its own state type. Declare one
@@ -110,6 +111,13 @@ export interface ServerOptions {
    * Redis- or NATS-backed adapter to deliver messages across several nodes.
    */
   pubsub?: PubSubAdapter;
+
+  /**
+   * Declared effects (see docs/design/effects.md): the mode
+   * ('enforce' | 'report' | 'off'), `strict`, and the adapters behind
+   * `this.fx` (`db`, `resources`, `fetch`). Default: enforce, not strict.
+   */
+  effects?: EffectsOptions | EffectRuntime;
 
   // ----- Scaling / deploy -----
 

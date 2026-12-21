@@ -8,7 +8,7 @@ import { test, expect } from '@playwright/test';
 import { openLive } from './helpers';
 
 test.beforeEach(async ({ page }) => {
-  await openLive(page, '/todos');
+  await openLive(page, '/todo-machine');
 });
 
 test('adds, toggles, filters and removes todos', async ({ page }) => {

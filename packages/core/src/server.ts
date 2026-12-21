@@ -44,6 +44,7 @@ import {
   type DevErrorKind
 } from './protocol';
 import { ComponentTaskQueue } from './component-queue';
+import { EffectRuntime } from './effects';
 import { RustBroker, createRustEngine, buildPatchFrame } from './native';
 import {
   acquireDevLock,
@@ -167,6 +168,10 @@ export class LiveTSServer {
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
       pubsub: this.pubsub,
+      effects:
+        options.effects instanceof EffectRuntime
+          ? options.effects
+          : new EffectRuntime(options.effects ?? {}),
       reporter: this.reporter,
       inspectRender: this.dev ? (component, html) => this.inspectRender(component, html) : undefined
     };
@@ -1341,7 +1346,7 @@ export class LiveTSServer {
           let newHtml: string;
           this.componentsInEvent.add(componentId);
           try {
-            await Promise.resolve(component.handleUpload!(name, files));
+            await Promise.resolve(component._handleUpload(name, files));
             newHtml = component._render();
           } catch (e) {
             component._takeNavigation(); // a failed handler does not navigate

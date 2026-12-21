@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { Event, type InferOutput } from '@magnusbag/livets-core';
 import { assertExplore, explore } from '@magnusbag/livets-testing';
 import { CounterComponent } from '../counter-component';
-import { TodoComponent } from '../todo-component';
+import { TodoMachineComponent } from '../todo-machine-component';
 
 // Toggle/remove ids drawn from the ones the first few adds create, so the
 // explorer hits existing todos instead of random six-digit ids
@@ -41,9 +41,9 @@ describe('CounterComponent as a state machine', () => {
   });
 });
 
-describe('TodoComponent as a state machine', () => {
+describe('TodoMachineComponent as a state machine', () => {
   it('keeps its invariants under random event sequences', async () => {
-    await assertExplore(TodoComponent, {
+    await assertExplore(TodoMachineComponent, {
       runs: 300,
       maxSteps: 30,
       seed: 1,
@@ -53,7 +53,7 @@ describe('TodoComponent as a state machine', () => {
 
   it('finds a planted bug and shrinks it to two events', async () => {
     // Planted bug: add() forgets to trim the draft
-    class UntrimmedTodo extends TodoComponent {
+    class UntrimmedTodo extends TodoMachineComponent {
       add(): void {
         const { todos, nextId, draft } = this.state;
         if (draft === '') return;

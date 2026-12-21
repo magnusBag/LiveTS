@@ -31,6 +31,21 @@ import {
 import { singleRootTagEnd } from './root-shape';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import {
+  createCapabilities,
+  currentEffectScope,
+  defaultEffectRuntime,
+  getMethodEffects,
+  getStaticEffects,
+  runInEffectScope,
+  runInSyncEffectScope,
+  validateEffects,
+  type EffectCapabilities,
+  type EffectPhase,
+  type EffectRuntime,
+  type EffectScope
+} from './effects';
+import { installAmbientInterception } from './effects-ambient';
+import {
   resolveUploadConfig,
   type UploadConfig,
   type ResolvedUploadConfig,
@@ -82,10 +97,18 @@ export interface LiveViewHost {
    * timers; @magnusbag/livets-testing passes a fake one.
    */
   readonly clock?: LiveViewClock;
+  /** Declared-effects configuration (see effects.ts). Defaults to enforce mode. */
+  readonly effects?: EffectRuntime;
   /** Where the component reports coded errors (server log, JSONL log in dev). */
   readonly reporter?: ErrorReporter;
   /** Dev-only: inspects each render (look-alike attribute warnings). */
   inspectRender?(component: LiveView, html: string): void;
+}
+
+/** Options for a managed timer or subscription callback. */
+export interface EffectCallbackOptions {
+  /** Effects the callback may use, on top of the component's `static effects`. */
+  effects?: readonly string[];
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
@@ -149,6 +172,9 @@ export abstract class LiveView<
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  private _fx?: EffectCapabilities;
+  /** Effect scopes by phase/label/extra effects; immutable, so reused per event. */
+  private _scopes?: Map<string, EffectScope>;
   // ----- Development checks (see checks.ts, docs/design/state-machines.md) -----
   private _checks = defaultChecksEnabled();
   private _rendering = false;
@@ -322,12 +348,17 @@ export abstract class LiveView<
       this._report(this._unknownEventReport(event));
       return;
     }
+    // The handler's result is passed through (callers and tests may use it)
     const run = (input: EventPayload): void | Promise<void> => {
       const result = invoke(input);
       if (result && typeof (result as Promise<void>).then === 'function') {
-        return (result as Promise<void>).then(() => this._checkState(`event '${event}'`, event));
+        return (result as Promise<void>).then(value => {
+          this._checkState(`event '${event}'`, event);
+          return value;
+        });
       }
       this._checkState(`event '${event}'`, event);
+      return result;
     };
     const schema = getDecoratedPayloadSchema(this, event);
     if (!schema) return run(payload);
@@ -587,7 +618,8 @@ export abstract class LiveView<
 
     const handler = this.eventHandlers.get(event);
     if (handler) {
-      return payload => handler(event, payload);
+      return payload =>
+        this._runScoped('event', event, undefined, undefined, () => handler(event, payload));
     }
 
     let methodName = getDecoratedEventMethod(this, event);
@@ -606,7 +638,9 @@ export abstract class LiveView<
     if (typeof method !== 'function') {
       return undefined;
     }
-    return payload => method.call(this, payload);
+    const name = methodName;
+    return payload =>
+      this._runScoped('event', name, name, undefined, () => method.call(this, payload));
   }
 
   private static isAllowedEventName(name: unknown): name is string {
@@ -712,11 +746,19 @@ export abstract class LiveView<
    * a disconnect). Errors thrown by `fn` (sync or async) are logged, never
    * crash the server. Call `setState` in `fn` to push an update.
    */
-  protected setTimeout(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+  protected setTimeout(
+    fn: () => void | Promise<void>,
+    ms: number,
+    options?: EffectCallbackOptions
+  ): TimerHandle | undefined {
     if (!this.canAcquireResource('setTimeout')) return undefined;
+    this._requireEffect('timer', 'this.setTimeout');
+    const extra = LiveView.callbackEffects(options, 'setTimeout');
     const handle: TimerHandle = this.clock.setTimeout(() => {
       this._timers.delete(handle);
-      this.runGuarded('LTS0009', 'setTimeout callback', fn);
+      this.runGuarded('LTS0009', 'setTimeout callback', () =>
+        this._runScoped('timer', 'setTimeout callback', undefined, extra, fn)
+      );
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -728,10 +770,18 @@ export abstract class LiveView<
    * automatically when it unmounts. Errors in `fn` are logged and the
    * interval keeps running.
    */
-  protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+  protected setInterval(
+    fn: () => void | Promise<void>,
+    ms: number,
+    options?: EffectCallbackOptions
+  ): TimerHandle | undefined {
     if (!this.canAcquireResource('setInterval')) return undefined;
+    this._requireEffect('timer', 'this.setInterval');
+    const extra = LiveView.callbackEffects(options, 'setInterval');
     const handle: TimerHandle = this.clock.setInterval(() => {
-      this.runGuarded('LTS0009', 'setInterval callback', fn);
+      this.runGuarded('LTS0009', 'setInterval callback', () =>
+        this._runScoped('timer', 'setInterval callback', undefined, extra, fn)
+      );
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -751,12 +801,22 @@ export abstract class LiveView<
    * or not a client is currently connected; call `setState` in the handler
    * to push an update. Returns a function to unsubscribe early.
    */
-  protected subscribe(topic: string, handler: PubSubHandler): () => void {
+  protected subscribe(
+    topic: string,
+    handler: PubSubHandler,
+    options?: EffectCallbackOptions
+  ): () => void {
     if (!this.canAcquireResource('subscribe')) return () => {};
     const pubsub = this.requireHost('subscribe').pubsub;
+    this._requireEffect(`pubsub:${topic}.subscribe`, 'this.subscribe');
+    const extra = LiveView.callbackEffects(options, 'subscribe');
     const guarded: PubSubHandler = (payload, t) => {
       if (this._disposed) return;
-      this.runGuarded('LTS0010', `pub/sub handler for '${t}'`, () => handler(payload, t));
+      this.runGuarded('LTS0010', `pub/sub handler for '${t}'`, () =>
+        this._runScoped('pubsub', `subscribe('${topic}') handler`, undefined, extra, () =>
+          handler(payload, t)
+        )
+      );
     };
 
     const subscription: Promise<Unsubscribe | undefined> = Promise.resolve()
@@ -797,6 +857,7 @@ export abstract class LiveView<
    */
   protected broadcast(topic: string, payload: unknown): Promise<void> {
     const pubsub = this.requireHost('broadcast').pubsub;
+    this._requireEffect(`pubsub:${topic}.publish`, 'this.broadcast');
     return Promise.resolve()
       .then(() => pubsub.publish(topic, payload))
       .catch(error => {
@@ -894,6 +955,93 @@ export abstract class LiveView<
     }
   }
 
+  // ===== Declared effects (see effects.ts and docs/design/effects.md) =====
+
+  /**
+   * Effect-scoped clients: `this.fx.fetch(url)`, `this.fx.db('todos').insert(row)`,
+   * `this.fx.env('API_KEY')`, `this.fx.fs.readFile(path)`, `this.fx.run('mail:send', fn)`.
+   * Each call checks the running handler's declared effects first
+   * (`@Event({ effects })`, `@Effects`, `static effects`) and throws
+   * EffectViolationError (code LTS0601) if the effect is not declared.
+   */
+  protected get fx(): EffectCapabilities {
+    this._fx ??= createCapabilities({
+      runtime: () => this._effectRuntime(),
+      scope: () => this._effectScopeForCall(),
+      componentName: this.constructor.name || 'component'
+    });
+    return this._fx;
+  }
+
+  private _effectRuntime(): EffectRuntime {
+    return this._host?.effects ?? defaultEffectRuntime();
+  }
+
+  /**
+   * Runs `fn` in an effect scope for `phase` if the component is checked.
+   * The allowed set is `static effects` ∪ the method's declaration ∪ `extra`;
+   * render() gets nothing.
+   */
+  private _runScoped<T>(
+    phase: EffectPhase,
+    label: string,
+    methodName: string | undefined,
+    extra: readonly string[] | undefined,
+    fn: () => T
+  ): T {
+    const runtime = this._effectRuntime();
+    if (!runtime.isChecked(this)) return fn();
+    const key = extra ? `${phase}\0${label}\0${extra.join('\0')}` : `${phase}\0${label}`;
+    this._scopes ??= new Map();
+    let scope = this._scopes.get(key);
+    if (!scope || scope.runtime !== runtime) {
+      if (runtime.ambient) installAmbientInterception();
+      let declared: readonly string[] = [];
+      if (phase !== 'render') {
+        const own = methodName === undefined ? undefined : getMethodEffects(this, methodName);
+        const base = getStaticEffects(this.constructor) ?? [];
+        declared = own || extra ? [...new Set([...base, ...(own ?? []), ...(extra ?? [])])] : base;
+      }
+      scope = runtime.createScope(this, phase, label, declared);
+      this._scopes.set(key, scope);
+    }
+    // render() is synchronous: a plain variable is enough (and cheaper)
+    return phase === 'render' ? runInSyncEffectScope(scope, fn) : runInEffectScope(scope, fn);
+  }
+
+  /** The scope `this.fx` and LiveView's own APIs check against. */
+  private _effectScopeForCall(): EffectScope | undefined {
+    const runtime = this._effectRuntime();
+    const current = currentEffectScope();
+    if (current && current.runtime === runtime) return current;
+    if (!runtime.isChecked(this)) return current;
+    // A checked component called outside any of its scopes: static effects apply
+    return runtime.createScope(
+      this,
+      'other',
+      '(outside a handler)',
+      getStaticEffects(this.constructor) ?? []
+    );
+  }
+
+  /** Checks a LiveView API effect (timer, pub/sub); throws if blocked. */
+  private _requireEffect(effect: string, via: string): void {
+    this._effectRuntime().enforce(
+      this._effectScopeForCall(),
+      { effect, via, source: 'framework' },
+      { component: this.constructor.name || 'component' }
+    );
+  }
+
+  private static callbackEffects(
+    options: EffectCallbackOptions | undefined,
+    what: string
+  ): readonly string[] | undefined {
+    return options?.effects === undefined
+      ? undefined
+      : validateEffects(options.effects, `${what}(..., { effects })`);
+  }
+
   // ===== File uploads =====
 
   /**
@@ -919,6 +1067,13 @@ export abstract class LiveView<
    */
   handleUpload?(name: string, files: UploadedFile[]): void | Promise<void>;
 
+  /** Calls handleUpload in its effect scope (internal use, called by the server). */
+  _handleUpload(name: string, files: UploadedFile[]): void | Promise<void> {
+    return this._runScoped('upload', 'handleUpload', 'handleUpload', undefined, () =>
+      this.handleUpload!(name, files)
+    );
+  }
+
   /** Upload config for `name`, if declared (internal use, read by the server). */
   _getUploadConfig(name: string): ResolvedUploadConfig | undefined {
     return this.uploadConfigs.get(name);
@@ -935,7 +1090,9 @@ export abstract class LiveView<
     }
 
     try {
-      await Promise.resolve(this.mount());
+      await Promise.resolve(
+        this._runScoped('mount', 'mount', 'mount', undefined, () => this.mount())
+      );
       this._checkState('mount()');
       this.metadata.mounted = true;
     } catch (error) {
@@ -962,7 +1119,9 @@ export abstract class LiveView<
     try {
       // Call unmount lifecycle hook if it exists
       if (this.unmount) {
-        await Promise.resolve(this.unmount());
+        await Promise.resolve(
+          this._runScoped('unmount', 'unmount', 'unmount', undefined, () => this.unmount!())
+        );
       }
 
       this.metadata.mounted = false;
@@ -995,7 +1154,9 @@ export abstract class LiveView<
     // Patches address elements by child-index path from the root, so no
     // per-element selector attributes are injected. Errors propagate: the
     // server logs them with the component class (and shows them in dev).
-    const html = this.renderChecked();
+    const html = this._runScoped('render', 'render', undefined, undefined, () =>
+      this.renderChecked()
+    );
     this._host?.inspectRender?.(this, html);
     return this.wrapWithComponentId(html);
   }

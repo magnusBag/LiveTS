@@ -20,10 +20,15 @@
 
 import {
   ComponentTaskQueue,
+  EffectRuntime,
+  EffectViolationError,
   InMemoryPubSub,
   buildPatchFrame,
   createRustEngine,
   type ComponentProps,
+  type EffectsOptions,
+  type EffectUse,
+  type EffectViolation,
   type EventPayload,
   type LiveView,
   type LiveViewHost,
@@ -69,6 +74,13 @@ export interface MountOptions {
    * only run on `view.advanceTime(ms)`. 'real': they use the global timers.
    */
   timers?: 'fake' | 'real';
+  /**
+   * Declared-effects configuration, as on the server: the adapters behind
+   * `this.fx` (`db`, `resources`, `fetch`, so tests stub them), `mode`,
+   * `production`, `strict`, `around`. Violations are not logged by default
+   * (`log: false`); they fail the event instead, see `view.event()`.
+   */
+  effects?: EffectsOptions;
 }
 
 type ComponentClass<T extends LiveView> = new (props?: ComponentProps) => T;
@@ -114,6 +126,14 @@ export class TestView<T extends LiveView = LiveView> {
   private inEvent = false;
   private renderPending = false;
   private backgroundErrors: unknown[] = [];
+  private readonly effectRuntime: EffectRuntime;
+  private readonly effectUses: EffectUse[] = [];
+  private readonly effectViolations: EffectViolation[] = [];
+  /** Violations not yet thrown to the test (enforce mode). */
+  private unreportedViolations: EffectViolation[] = [];
+  /** Index into effectUses where the last event started. */
+  private lastEventStart = 0;
+  private lastEventEnd = 0;
 
   constructor(component: T, options: MountOptions = {}) {
     this.component = component;
@@ -122,10 +142,25 @@ export class TestView<T extends LiveView = LiveView> {
     component._setChecks(true);
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
     if ((options.timers ?? 'fake') === 'fake') this.clock = new FakeClock();
+    const effects = options.effects ?? {};
+    this.effectRuntime = new EffectRuntime({
+      log: false,
+      ...effects,
+      onEffect: use => {
+        this.effectUses.push(use);
+        effects.onEffect?.(use);
+      },
+      onViolation: violation => {
+        this.effectViolations.push(violation);
+        if (violation.blocked) this.unreportedViolations.push(violation);
+        effects.onViolation?.(violation);
+      }
+    });
     const host: LiveViewHost = {
       requestRender: () => this.requestRender(),
       pubsub: this.pubsub,
-      clock: this.clock
+      clock: this.clock,
+      effects: this.effectRuntime
     };
     component._attachHost(host);
     component._setHookPushSink((name, payload) => this.onHookPush(name, payload));
@@ -133,10 +168,18 @@ export class TestView<T extends LiveView = LiveView> {
 
   /** @internal Used by mount(). */
   async _mountAndRender(): Promise<void> {
-    await this.component._mount();
+    try {
+      await this.component._mount();
+    } catch (e) {
+      this.forgetViolation(e);
+      throw e;
+    }
     try {
       this.currentHtml = this.component._render();
+      // A violation mount() caught and swallowed still fails the mount
+      this.throwUnreportedViolation();
     } catch (e) {
+      this.forgetViolation(e);
       await this.component._unmount().catch(() => {});
       throw e;
     }
@@ -185,6 +228,29 @@ export class TestView<T extends LiveView = LiveView> {
     return last && { ...last };
   }
 
+  // ===== Effects =====
+
+  /**
+   * The distinct effects the last `view.event()` used, in order of first
+   * use: through `this.fx`, ambiently (global fetch, fs, ...) and through
+   * LiveView's own timers and pub/sub. Includes undeclared ones that were
+   * blocked. E.g. `['db:todos.write', 'net:api.example.com']`.
+   */
+  effects(): string[] {
+    const uses = this.effectUses.slice(this.lastEventStart, this.lastEventEnd);
+    return [...new Set(uses.map(u => u.effect))];
+  }
+
+  /** Every effect use recorded since mount (all phases), oldest first. */
+  effectLog(): EffectUse[] {
+    return this.effectUses.map(u => ({ ...u }));
+  }
+
+  /** Every undeclared effect since mount, blocked or (report mode) not. */
+  violations(): EffectViolation[] {
+    return this.effectViolations.map(v => ({ ...v }));
+  }
+
   /** True if `event` is an allowed (declared) event handler of the component. */
   canHandle(event: string): boolean {
     return this.component.canHandleEvent(event);
@@ -216,13 +282,21 @@ export class TestView<T extends LiveView = LiveView> {
     }
     let failure: { error: unknown } | undefined;
     await this.queue.enqueue(this.componentId, `event '${name}'`, async () => {
+      this.lastEventStart = this.effectUses.length;
       try {
         await this.runEvent(name, (payload ?? {}) as EventPayload);
       } catch (error) {
         failure = { error };
+      } finally {
+        this.lastEventEnd = this.effectUses.length;
       }
     });
-    if (failure) throw failure.error;
+    if (failure) {
+      this.forgetViolation(failure.error);
+      throw failure.error;
+    }
+    // A violation the handler caught and swallowed still fails the event
+    this.throwUnreportedViolation();
     await this.settle();
   }
 
@@ -259,7 +333,27 @@ export class TestView<T extends LiveView = LiveView> {
     } while (this.renderPending || this.queue.isBusy(this.componentId));
     const [first] = this.backgroundErrors;
     this.backgroundErrors = [];
-    if (first !== undefined) throw first;
+    if (first !== undefined) {
+      this.forgetViolation(first);
+      throw first;
+    }
+    // Undeclared effects in timers and pub/sub handlers (whose errors are only logged)
+    this.throwUnreportedViolation();
+  }
+
+  /** Throws the oldest blocked violation not yet surfaced to the test. */
+  private throwUnreportedViolation(): void {
+    const [violation] = this.unreportedViolations;
+    if (!violation) return;
+    this.unreportedViolations = [];
+    throw new EffectViolationError(violation, this.effectRuntime.production);
+  }
+
+  /** `error` was thrown to the test already: do not throw its violation again. */
+  private forgetViolation(error: unknown): void {
+    if (error instanceof EffectViolationError) {
+      this.unreportedViolations = this.unreportedViolations.filter(v => v !== error.violation);
+    }
   }
 
   /** Unmounts the component like the server does when a client leaves. */
