@@ -27,6 +27,8 @@
     "test:unit": "npm run test --if-present --workspace=packages/core --workspace=packages/client",
     "test:e2e": "npm run test --workspace=examples/counter",
     "test:rust": "cd packages/rust-core && cargo test",
+    "bench": "node bench/run-all.mjs",
+    "bench:quick": "node bench/run-all.mjs --quick",
     "clean": "npm run clean:rust && npm run clean:ts",
     "clean:rust": "cd packages/rust-core && cargo clean",
     "clean:ts": "rm -rf packages/*/dist packages/*/build",
