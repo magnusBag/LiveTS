@@ -5,7 +5,13 @@
 import { Hono } from 'hono';
 import { readFileSync } from 'fs';
 import { LiveView } from './live-view';
-import type { ServerOptions, ComponentProps, RenderOptions } from './types';
+import { renderLayout } from './renderer';
+import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
+import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
+import { parseClientFrame, encodePatchFrame, RELOAD_FRAME, type ClientFrame } from './protocol';
+
+const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
+const DEFAULT_RECONNECT_GRACE_MS = 10_000;
 
 // Import the Rust core engine types
 import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust-core';
@@ -14,6 +20,8 @@ import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust
 let LiveTSEngine: typeof LiveTsEngine | null;
 let LiveTSWebSocketBroker: typeof LiveTsWebSocketBroker | null;
 try {
+  // Optional native module: loaded with require so a missing binary is not fatal
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const rustCore = require('@magnusbag/livets-rust-core');
   LiveTSEngine = rustCore.LiveTsEngine; // Note: lowercase 's' in generated binding
   LiveTSWebSocketBroker = rustCore.LiveTsWebSocketBroker;
@@ -26,34 +34,42 @@ try {
 export class LiveTSServer {
   private components: Map<string, new (props?: ComponentProps) => LiveView> = new Map();
   private activeComponents: Map<string, LiveView> = new Map();
-  private componentHtmlCache: Map<string, string> = new Map(); // Cache for HTML diffing
+  // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
+  private componentHtmlCache: Map<string, string> = new Map();
   private rustEngine?: LiveTsEngine;
-  // Rust WS broker and mapping of connection->components
+  // Rust WS broker
   private rustBroker?: LiveTsWebSocketBroker;
-  private brokerConnComponents: Map<string, Set<string>> = new Map();
+  private connectionComponents: Map<string, Set<string>> = new Map();
+  // componentId -> connectionId that joined it (with a valid join token)
+  private componentConnection: Map<string, string> = new Map();
+  // componentId -> timer that reaps it if it isn't (re)joined in time
+  private reapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  // componentId -> tail of the per-component event queue (serializes events)
+  private eventQueues: Map<string, Promise<void>> = new Map();
+  private readonly secret: string | Buffer;
+  private readonly joinTimeoutMs: number;
+  private readonly reconnectGraceMs: number;
   private port: number;
   private host: string;
   private app: Hono;
+  private wsPort: number;
+  private wsPublicUrl?: string;
+  private allowedOrigins?: string[];
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
     this.host = options.host ?? 'localhost';
     this.app = options.app;
+    this.wsPort = options.wsPort ?? this.port + 1;
+    this.wsPublicUrl = options.wsPublicUrl;
+    this.allowedOrigins = options.allowedOrigins;
+    this.secret = options.secret ?? generateServerSecret();
+    this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
+    this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
 
     // Initialize Rust engine/broker if available
     if (LiveTSEngine) {
       this.rustEngine = new LiveTSEngine();
-
-      // Set up optimized event processor callback for Phase 2 optimization
-      if (typeof this.rustEngine.setEventProcessor === 'function') {
-        try {
-          this.rustEngine.setEventProcessor((requestJson: string) => {
-            return this.handleEventProcessingRequest(requestJson);
-          });
-        } catch (e) {
-          console.warn('Failed to set up optimized event processor:', e);
-        }
-      }
     } else {
       console.log('📝 Using JavaScript fallback for DOM manipulation');
     }
@@ -101,27 +117,27 @@ export class LiveTSServer {
       try {
         const props = this.extractPropsFromContext(c);
         const component = new ComponentClass(props);
+        const componentId = component.getComponentId();
+        component._setJoinToken(createJoinToken(this.secret, componentId));
 
         // Mount the component
         await component._mount();
 
-        // Store active component
-        this.activeComponents.set(component.getComponentId(), component);
-
         // Render the component
-        const html = component._render();
-
-        // Cache component HTML in Rust for Phase 2 optimization
-        if (this.rustEngine && typeof this.rustEngine.cacheComponentHtml === 'function') {
-          try {
-            this.rustEngine.cacheComponentHtml(component.getComponentId(), html);
-          } catch (e) {
-            console.warn(`Failed to cache HTML for component ${component.getComponentId()}:`, e);
-          }
+        let html: string;
+        try {
+          html = component._render();
+        } catch (e) {
+          await component._unmount().catch(() => {});
+          throw e;
         }
 
+        // Store active component; reap it if no client joins it in time
+        this.activeComponents.set(componentId, component);
+        this.scheduleReap(componentId, this.joinTimeoutMs);
+
         // Cache the initial HTML for diffing
-        this.componentHtmlCache.set(component.getComponentId(), html);
+        this.setCachedHtml(componentId, html);
 
         const fullHtml = this.wrapInLayout(html, options);
 
@@ -134,18 +150,109 @@ export class LiveTSServer {
   }
 
   async close(): Promise<void> {
+    for (const timer of this.reapTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reapTimers.clear();
+
     if (this.rustBroker) {
       try {
-        this.rustBroker.stop();
-      } catch {}
+        await this.rustBroker.stop();
+      } catch (e) {
+        console.error('Failed to stop Rust broker:', e);
+      }
     }
 
     // Clean up active components
-    for (const component of this.activeComponents.values()) {
-      await component._unmount();
+    for (const componentId of [...this.activeComponents.keys()]) {
+      await this.destroyComponent(componentId);
     }
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
+    this.componentConnection.clear();
+    this.connectionComponents.clear();
+    this.eventQueues.clear();
+  }
+
+  /**
+   * Binds a rendered component to a WebSocket connection.
+   * Called for join frames: ["j", componentId, joinToken].
+   * Returns true if the token is valid for the component and it was bound.
+   * An unknown component (e.g. after a server restart) makes the client reload.
+   */
+  async handleJoin(connectionId: string, componentId: string, token: string): Promise<boolean> {
+    if (typeof connectionId !== 'string' || typeof componentId !== 'string') {
+      return false;
+    }
+    if (!this.activeComponents.has(componentId)) {
+      this.send(connectionId, RELOAD_FRAME);
+      return false;
+    }
+    if (!verifyJoinToken(this.secret, componentId, token)) {
+      console.warn(`Rejected join for component ${componentId.slice(0, 64)}: invalid token`);
+      return false;
+    }
+    const boundTo = this.componentConnection.get(componentId);
+    if (boundTo !== undefined && boundTo !== connectionId) {
+      // Already driven by another live connection
+      console.warn(
+        `Rejected join for component ${componentId}: already joined by another connection`
+      );
+      return false;
+    }
+
+    this.clearReap(componentId);
+    this.componentConnection.set(componentId, connectionId);
+    let set = this.connectionComponents.get(connectionId);
+    if (!set) {
+      set = new Set();
+      this.connectionComponents.set(connectionId, set);
+    }
+    set.add(componentId);
+    return true;
+  }
+
+  /**
+   * Handles a client event for a component. The component must have been joined
+   * on this connection (see handleJoin); otherwise the event is dropped.
+   * Events for the same component are processed strictly one at a time.
+   * The resulting patch frame is sent to the connection via the broker.
+   */
+  handleClientEvent(
+    connectionId: string,
+    componentId: string,
+    eventName: string,
+    payload: EventPayload
+  ): Promise<void> {
+    if (typeof componentId === 'string' && !this.activeComponents.has(componentId)) {
+      this.send(connectionId, RELOAD_FRAME);
+      return Promise.resolve();
+    }
+    if (
+      typeof componentId !== 'string' ||
+      typeof eventName !== 'string' ||
+      this.componentConnection.get(componentId) !== connectionId
+    ) {
+      console.warn(
+        `Rejected event for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}`
+      );
+      return Promise.resolve();
+    }
+
+    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
+    const run = previous.then(() =>
+      this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
+    );
+    const tail = run.catch(e => {
+      console.error(`Error processing event '${eventName}' for component ${componentId}:`, e);
+    });
+    this.eventQueues.set(componentId, tail);
+    void tail.then(() => {
+      if (this.eventQueues.get(componentId) === tail) {
+        this.eventQueues.delete(componentId);
+      }
+    });
+    return tail;
   }
 
   /**
@@ -155,42 +262,47 @@ export class LiveTSServer {
     return {
       activeComponents: this.activeComponents.size,
       registeredRoutes: this.components.size,
-      wsConnections: 0 // TODO: Add connection count method to Rust broker
+      wsConnections: this.rustBroker?.connectionCount ?? 0
     };
   }
 
   // ===== Private Methods =====
 
-  private findComponentIdByShortId(shortId: string): string | null {
-    // Find component by matching first 8 characters of ID
-    for (const [fullId] of this.activeComponents) {
-      if (fullId.substring(0, 8) === shortId) {
-        return fullId;
-      }
+  // ----- HTML cache (single source of truth: Rust ComponentCache if present, else a Map) -----
+
+  private getCachedHtml(componentId: string): string | undefined {
+    if (this.rustEngine) {
+      return this.rustEngine.getCachedHtml(componentId) ?? undefined;
     }
-    return null;
+    return this.componentHtmlCache.get(componentId);
+  }
+
+  private setCachedHtml(componentId: string, html: string): void {
+    if (this.rustEngine) {
+      this.rustEngine.cacheComponentHtml(componentId, html);
+    } else {
+      this.componentHtmlCache.set(componentId, html);
+    }
+  }
+
+  private deleteCachedHtml(componentId: string): void {
+    if (this.rustEngine) {
+      this.rustEngine.removeComponentCache(componentId);
+    } else {
+      this.componentHtmlCache.delete(componentId);
+    }
   }
 
   private setupMiddleware(): void {
-    // CORS middleware
-    this.app.use('*', async (c, next) => {
-      c.header('Access-Control-Allow-Origin', '*');
-      c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-      if (c.req.method === 'OPTIONS') {
-        return c.text('', 204 as any);
-      }
-
-      await next();
-      return;
-    });
-
     // LiveTS connector script - serve the built client
     this.app.get('/livets/connector.js', c => {
-      const connectorScript = this.generateConnectorScript();
       c.header('Content-Type', 'application/javascript');
-      return c.text(connectorScript);
+      try {
+        return c.text(this.generateConnectorScript());
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return c.text(`console.error(${JSON.stringify(message)});`, 500 as any);
+      }
     });
   }
 
@@ -199,10 +311,33 @@ export class LiveTSServer {
     if (!this.rustBroker) {
       throw new Error('Rust broker is not available');
     }
-    // Use dedicated WebSocket port for optimal performance
-    const wsPort = this.port + 1;
-    this.rustBroker.listen(this.host, wsPort);
-    console.log(`🦀 Rust WebSocket broker listening on ws://${this.host}:${wsPort}/livets-ws`);
+    // Dedicated WebSocket port; throws (instead of crashing Node) if it is in use
+    const boundPort = this.rustBroker.listen(this.host, this.wsPort, {
+      path: LiveTSServer.WS_PATH,
+      allowedOrigins: this.getBrokerAllowedOrigins()
+    });
+    this.wsPort = boundPort;
+    console.log(
+      `🦀 Rust WebSocket broker listening on ws://${this.host}:${boundPort}${LiveTSServer.WS_PATH}`
+    );
+  }
+
+  private static readonly WS_PATH = '/livets-ws';
+
+  /**
+   * Origins the broker accepts. `undefined` lets the broker fall back to a
+   * same-host check (Origin hostname must equal the Host header's hostname).
+   */
+  private getBrokerAllowedOrigins(): string[] | undefined {
+    if (this.allowedOrigins) return this.allowedOrigins;
+    const wildcardHosts = ['0.0.0.0', '::', '[::]', ''];
+    if (this.wsPublicUrl || wildcardHosts.includes(this.host)) return undefined;
+    const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'];
+    const hosts = loopback.includes(this.host) ? ['localhost', '127.0.0.1', '[::1]'] : [this.host];
+    return hosts.flatMap(h => {
+      const hostPart = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+      return [`http://${hostPart}:${this.port}`, `https://${hostPart}:${this.port}`];
+    });
   }
 
   private async handleBrokerEvent(evtJson: string): Promise<void> {
@@ -230,584 +365,216 @@ export class LiveTSServer {
         case 'Connected':
           // Optionally handle new connections
           break;
-        case 'Message': {
-          const { connection_id, data } = evt;
-
-          // Phase 2 Optimization: Two-step processing (1 FFI crossing for business logic!)
-          if (this.rustEngine && typeof this.rustEngine.parseEventAndGetCache === 'function') {
-            // Fast ping check in Rust
-            if (this.rustEngine.isPingMessage(data)) {
-              return; // Skip ping processing
-            }
-
-            try {
-              // Step 1: Parse event and get cached HTML in Rust (no FFI)
-              const eventDataJson = this.rustEngine.parseEventAndGetCache(data);
-              const eventData = JSON.parse(eventDataJson);
-
-              // Step 2: Process business logic in TypeScript (1 FFI crossing)
-              const responseJson = await this.handleEventProcessingRequest(eventDataJson);
-              const response = JSON.parse(responseJson);
-
-              if (
-                response.success &&
-                typeof this.rustEngine.processResponseAndGenerateMessage === 'function'
-              ) {
-                // Step 3: Generate diff and message in Rust (no FFI)
-                const responseMessage = this.rustEngine.processResponseAndGenerateMessage(
-                  eventData.component_id,
-                  eventData.old_html,
-                  response.new_html
-                );
-
-                // Send the response directly via broker
-                try {
-                  this.rustBroker?.sendToConnection(connection_id, responseMessage);
-                } catch (e) {
-                  console.error('Failed sending optimized response via broker:', e);
-                }
-                return;
-              }
-            } catch (e) {
-              console.warn('Rust optimized processing failed, falling back:', e);
-            }
-          }
-
-          // Fallback to original parsing logic for compatibility
-          if (data === '"p"') {
-            return;
-          } else if (data.startsWith('"e|')) {
-            await this.handleCompactEvent(connection_id, data);
-          } else if (data.startsWith('{"type":"event"')) {
-            await this.handleEventMessageDirect(connection_id, data);
-          } else {
-            const message = JSON.parse(data);
-            await this.handleBrokerMessage(connection_id, message);
-          }
+        case 'Message':
+          await this.handleClientFrame(evt.connection_id as string, evt.data as string);
           break;
-        }
-        case 'Closed': {
-          // Cleanup component registrations for this connection
-          const connection_id = evt.connection_id as string;
-          const set = this.brokerConnComponents.get(connection_id);
-          if (set && this.rustBroker) {
-            for (const componentId of set) {
-              try {
-                this.rustBroker.unregisterComponent(componentId, connection_id);
-              } catch {}
-            }
-          }
-          this.brokerConnComponents.delete(connection_id);
+        case 'Closed':
+          // Unbind (and later reap) components joined on this connection
+          this.handleConnectionClosed(evt.connection_id as string);
           break;
-        }
       }
     } catch (e) {
       console.error('Error in broker event handler:', e);
     }
   }
 
-  private async handleCompactEvent(connection_id: string, data: string): Promise<void> {
+  /**
+   * Single entry point for every client→server frame (wire protocol v2).
+   */
+  private async handleClientFrame(connectionId: string, raw: string): Promise<void> {
+    let frame: ClientFrame;
     try {
-      // Parse compact format: "e|shortId|eventName|value|checked|tagName"
-      // Remove quotes and split by pipes
-      const content = data.slice(1, -1); // Remove surrounding quotes
-      const parts = content.split('|');
+      frame = this.parseFrame(raw);
+    } catch (e) {
+      console.warn('Dropping malformed client frame:', e instanceof Error ? e.message : e);
+      return;
+    }
 
-      if (parts.length < 3 || parts[0] !== 'e') {
-        console.warn('Invalid compact event format:', data);
+    switch (frame.kind) {
+      case 'p':
         return;
-      }
-
-      const shortId = parts[1] || '';
-      const eventName = parts[2] || '';
-      const value = parts[3] || '';
-      const checked = parts[4] === '1';
-      const tagName = parts[5] || '';
-
-      // Find full component ID from short ID
-      const componentId = this.findComponentIdByShortId(shortId);
-      if (!componentId) {
-        console.warn(`Component not found for short ID: ${shortId}`);
+      case 'j':
+        await this.handleJoin(connectionId, frame.componentId, frame.token);
         return;
-      }
-
-      // Reconstruct payload in expected format
-      const payload = {
-        type: 'input', // Default event type
-        target: {
-          tagName: tagName.toLowerCase(),
-          value: value || '',
-          checked: checked,
-          dataset: {}
-        }
-      };
-
-      // Track registration
-      let set = this.brokerConnComponents.get(connection_id);
-      if (!set) {
-        set = new Set();
-        this.brokerConnComponents.set(connection_id, set);
-      }
-      if (!set.has(componentId)) {
-        try {
-          this.rustBroker?.registerComponent(componentId, connection_id);
-        } catch {}
-        set.add(componentId);
-      }
-
-      const compactMsg = await this.processEventAndGenerateMessage(componentId, eventName, payload);
-      if (!compactMsg) return;
-
-      try {
-        this.rustBroker?.sendToConnection(connection_id, compactMsg);
-      } catch (e) {
-        console.error('Failed sending patches via broker:', e);
-      }
-    } catch (e) {
-      console.error('Failed parsing compact event:', e, 'data:', data);
-    }
-  }
-
-  private async handleEventMessageDirect(connection_id: string, data: string): Promise<void> {
-    try {
-      // Fast parsing for: {"type":"event","componentId":"xxx","eventName":"yyy","payload":{...}}
-      const componentIdMatch = data.match(/"componentId":"([^"]+)"/);
-      const eventNameMatch = data.match(/"eventName":"([^"]+)"/);
-      const payloadMatch = data.match(/"payload":({.*})}/);
-
-      if (!componentIdMatch || !eventNameMatch) {
-        // Fall back to JSON parsing if fast parsing fails
-        const message = JSON.parse(data);
-        await this.handleClientEventFromBroker(connection_id, message);
-        return;
-      }
-
-      const componentId = componentIdMatch[1]!;
-      const eventName = eventNameMatch[1]!;
-      const payload = payloadMatch ? JSON.parse(payloadMatch[1]!) : {};
-
-      // Track registration to avoid duplicates
-      let set = this.brokerConnComponents.get(connection_id);
-      if (!set) {
-        set = new Set();
-        this.brokerConnComponents.set(connection_id, set);
-      }
-      if (!set.has(componentId)) {
-        try {
-          this.rustBroker?.registerComponent(componentId, connection_id);
-        } catch {}
-        set.add(componentId);
-      }
-
-      const compactMsg = await this.processEventAndGenerateMessage(componentId, eventName, payload);
-      if (!compactMsg) return;
-
-      try {
-        this.rustBroker?.sendToConnection(connection_id, compactMsg);
-      } catch (e) {
-        console.error('Failed sending patches via broker:', e);
-      }
-    } catch (e) {
-      console.error('Failed direct event parsing, falling back to JSON:', e);
-      // Fallback to full JSON parsing
-      const message = JSON.parse(data);
-      await this.handleClientEventFromBroker(connection_id, message);
-    }
-  }
-
-  private async handleBrokerMessage(connection_id: string, message: any): Promise<void> {
-    switch (message.type) {
-      case 'event':
-        await this.handleClientEventFromBroker(connection_id, message);
-        break;
-      case 'ping':
-        // The broker responds to ping internally; no-op here
-        break;
-      default:
-        console.warn(`Unknown broker message type: ${message.type}`);
-    }
-  }
-
-  private async handleRustParsedEvent(connection_id: string, parsedEvent: any): Promise<void> {
-    const { component_id, event_name, event_data } = parsedEvent;
-
-    // Convert Rust-parsed event to our internal format
-    const payload = {
-      type: event_data.event_type,
-      target: {
-        tagName: event_data.target.tag_name,
-        value: event_data.target.value,
-        checked: event_data.target.checked,
-        dataset: event_data.target.attributes || {}
-      }
-    };
-
-    // Track registration to avoid duplicates
-    let set = this.brokerConnComponents.get(connection_id);
-    if (!set) {
-      set = new Set();
-      this.brokerConnComponents.set(connection_id, set);
-    }
-    if (!set.has(component_id)) {
-      try {
-        this.rustBroker?.registerComponent(component_id, connection_id);
-      } catch {}
-      set.add(component_id);
-    }
-
-    const compactMsg = await this.processEventAndGenerateMessage(component_id, event_name, payload);
-    if (!compactMsg) return;
-
-    try {
-      this.rustBroker?.sendToConnection(connection_id, compactMsg);
-    } catch (e) {
-      console.error('Failed sending patches via broker:', e);
-    }
-  }
-
-  private async handleEventProcessingRequest(requestJson: string): Promise<string> {
-    try {
-      const request = JSON.parse(requestJson);
-      const { component_id, event_name, event_data } = request;
-
-      // Convert to our internal payload format
-      const payload = {
-        type: event_data.event_type,
-        target: {
-          tagName: event_data.target.tag_name,
-          value: event_data.target.value,
-          checked: event_data.target.checked,
-          dataset: event_data.target.attributes || {}
-        }
-      };
-
-      // Find the component and process the event
-      const component = this.activeComponents.get(component_id);
-      if (!component) {
-        return JSON.stringify({
-          success: false,
-          new_html: '',
-          error: `Component not found: ${component_id}`
-        });
-      }
-
-      try {
-        // Process the event
-        await Promise.resolve(component.handleEvent(event_name, payload));
-
-        // Generate new HTML
-        const newHtml = component._render();
-
-        return JSON.stringify({
-          success: true,
-          new_html: newHtml,
-          error: null
-        });
-      } catch (e) {
-        return JSON.stringify({
-          success: false,
-          new_html: '',
-          error: `Event processing failed: ${e instanceof Error ? e.message : String(e)}`
-        });
-      }
-    } catch (e) {
-      return JSON.stringify({
-        success: false,
-        new_html: '',
-        error: `Request parsing failed: ${e instanceof Error ? e.message : String(e)}`
-      });
-    }
-  }
-
-  private async handleClientEventFromBroker(connection_id: string, message: any): Promise<void> {
-    const { componentId, eventName, payload } = message;
-
-    // track registration to avoid duplicates
-    let set = this.brokerConnComponents.get(connection_id);
-    if (!set) {
-      set = new Set();
-      this.brokerConnComponents.set(connection_id, set);
-    }
-    if (!set.has(componentId)) {
-      try {
-        this.rustBroker?.registerComponent(componentId, connection_id);
-      } catch {}
-      set.add(componentId);
-    }
-
-    const compactMsg = await this.processEventAndGenerateMessage(componentId, eventName, payload);
-
-    if (!compactMsg) return;
-
-    try {
-      this.rustBroker?.sendToConnection(connection_id, compactMsg);
-    } catch (e) {
-      console.error('Failed sending patches via broker:', e);
-    }
-  }
-
-  private async processEventAndGenerateMessage(
-    componentId: string,
-    eventName: string,
-    payload: any
-  ): Promise<string | null> {
-    const component = this.activeComponents.get(componentId);
-    if (!component) {
-      console.warn(`Component not found for id: ${componentId}`);
-      return null;
-    }
-
-    const oldHtml = this.componentHtmlCache.get(componentId) ?? component._render();
-
-    try {
-      await Promise.resolve(component.handleEvent(eventName, payload));
-    } catch (e) {
-      console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
-      return null;
-    }
-
-    let newHtml: string;
-    try {
-      newHtml = component._render();
-    } catch (e) {
-      console.error(`Error rendering component after event for ${componentId}:`, e);
-      return null;
-    }
-
-    // Update cache with latest HTML
-    this.componentHtmlCache.set(componentId, newHtml);
-
-    // Generate complete message using Rust (zero JSON operations)
-    try {
-      if (this.rustEngine && typeof this.rustEngine.renderComponentMessage === 'function') {
-        return this.rustEngine.renderComponentMessage(componentId, oldHtml, newHtml);
-      }
-    } catch (e) {
-      console.warn('Rust engine message generation failed, falling back:', e);
-    }
-
-    // Fallback: manual string building for full replace
-    const shortId = componentId.substring(0, 8);
-    return `{"t":"p","c":"${shortId}","d":["h|[data-livets-id=\\"${componentId}\\"]|${newHtml.replace(/"/g, '\\"')}"]}`;
-  }
-
-  private async processEventAndDiff(
-    componentId: string,
-    eventName: string,
-    payload: any
-  ): Promise<any[] | null> {
-    const component = this.activeComponents.get(componentId);
-    if (!component) {
-      console.warn(`Component not found for id: ${componentId}`);
-      return null;
-    }
-
-    const oldHtml = this.componentHtmlCache.get(componentId) ?? component._render();
-
-    try {
-      await Promise.resolve(component.handleEvent(eventName, payload));
-    } catch (e) {
-      console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
-      return null;
-    }
-
-    let newHtml: string;
-    try {
-      newHtml = component._render();
-    } catch (e) {
-      console.error(`Error rendering component after event for ${componentId}:`, e);
-      return null;
-    }
-
-    // Update cache with latest HTML
-    this.componentHtmlCache.set(componentId, newHtml);
-
-    // Compute patches
-    try {
-      if (this.rustEngine && typeof this.rustEngine.renderComponentCompact === 'function') {
-        const result = this.rustEngine.renderComponentCompact(componentId, oldHtml, newHtml);
-
-        // The Rust engine now returns a JSON string
-        if (typeof result === 'string') {
-          try {
-            return JSON.parse(result);
-          } catch (parseError) {
-            console.warn('Failed to parse Rust engine result as JSON:', parseError);
+      case 'e':
+        await this.handleClientEvent(connectionId, frame.componentId, frame.eventName, {
+          type: frame.eventName,
+          target: {
+            tagName: frame.tagName.toLowerCase(),
+            value: frame.value,
+            checked: frame.checked,
+            dataset: {}
           }
-        }
+        });
+        return;
+    }
+  }
 
-        // Already an object/array (for backwards compatibility)
-        if (Array.isArray(result)) return result;
-      }
+  /** Decodes a frame in Rust when available, else in TS; both return the same shape. */
+  private parseFrame(raw: string): ClientFrame {
+    if (this.rustEngine) {
+      return JSON.parse(this.rustEngine.parseClientFrame(raw)) as ClientFrame;
+    }
+    return parseClientFrame(raw);
+  }
+
+  /** Runs one queued event: handler → render → diff → send. */
+  private async runClientEvent(
+    connectionId: string,
+    componentId: string,
+    eventName: string,
+    payload: EventPayload
+  ): Promise<void> {
+    // Re-check: the component may have been destroyed/unbound while queued
+    if (this.componentConnection.get(componentId) !== connectionId) {
+      return;
+    }
+    const component = this.activeComponents.get(componentId);
+    if (!component) return;
+
+    const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+
+    let newHtml: string;
+    try {
+      await Promise.resolve(component.handleEvent(eventName, payload));
+      newHtml = component._render();
     } catch (e) {
-      console.warn('Rust engine diff failed, falling back to full replace:', e);
+      console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
+      return;
     }
 
-    // Fallback: replace the entire component inner HTML
-    console.log('Falling back to full replace for component:', componentId);
-    return [
-      {
-        type: 'ReplaceInnerHtml',
-        selector: `[data-livets-id="${componentId}"]`,
-        html: newHtml
+    this.setCachedHtml(componentId, newHtml);
+
+    const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
+    if (message) {
+      this.send(connectionId, message);
+    }
+  }
+
+  private scheduleReap(componentId: string, delayMs: number): void {
+    this.clearReap(componentId);
+    const timer = setTimeout(() => {
+      this.reapTimers.delete(componentId);
+      if (!this.componentConnection.has(componentId)) {
+        void this.destroyComponent(componentId);
       }
-    ];
+    }, delayMs);
+    timer.unref?.();
+    this.reapTimers.set(componentId, timer);
+  }
+
+  private clearReap(componentId: string): void {
+    const timer = this.reapTimers.get(componentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.reapTimers.delete(componentId);
+    }
+  }
+
+  /** Unmounts a component and drops every reference the server holds to it. */
+  private async destroyComponent(componentId: string): Promise<void> {
+    this.clearReap(componentId);
+    const component = this.activeComponents.get(componentId);
+    this.activeComponents.delete(componentId);
+    this.eventQueues.delete(componentId);
+    try {
+      this.deleteCachedHtml(componentId);
+    } catch {
+      // best effort: the broker/cache may already have dropped it
+    }
+
+    const connectionId = this.componentConnection.get(componentId);
+    if (connectionId !== undefined) {
+      this.componentConnection.delete(componentId);
+      this.connectionComponents.get(connectionId)?.delete(componentId);
+    }
+
+    if (component) {
+      try {
+        await component._unmount();
+      } catch (e) {
+        console.error(`Error unmounting component ${componentId}:`, e);
+      }
+    }
+  }
+
+  /**
+   * Unbinds all components of a closed connection. They are destroyed after
+   * reconnectGraceMs unless a reconnecting client joins them again.
+   */
+  private handleConnectionClosed(connectionId: string): void {
+    const set = this.connectionComponents.get(connectionId);
+    this.connectionComponents.delete(connectionId);
+    if (!set) return;
+    for (const componentId of set) {
+      if (this.componentConnection.get(componentId) !== connectionId) continue;
+      this.componentConnection.delete(componentId);
+      if (this.reconnectGraceMs > 0) {
+        this.scheduleReap(componentId, this.reconnectGraceMs);
+      } else {
+        void this.destroyComponent(componentId);
+      }
+    }
+  }
+
+  /** Builds a v2 patch frame, or null if nothing changed. */
+  private buildPatchMessage(componentId: string, oldHtml: string, newHtml: string): string | null {
+    if (this.rustEngine) {
+      try {
+        return this.rustEngine.renderComponentMessage(componentId, oldHtml, newHtml);
+      } catch (e) {
+        console.warn('Rust diff failed, falling back to full replace:', e);
+      }
+    }
+    if (oldHtml === newHtml) return null;
+    // Full replace of the component root ("" target); newHtml includes the root element.
+    return encodePatchFrame(componentId, [['e', '', newHtml]]);
+  }
+
+  private send(connectionId: string, message: string): void {
+    try {
+      this.rustBroker?.sendToConnection(connectionId, message);
+    } catch (e) {
+      console.error('Failed sending message via broker:', e);
+    }
   }
 
   private generateConnectorScript(): string {
     try {
-      // Try to load the built client connector
       const clientPath = require.resolve('@magnusbag/livets-client/dist/connector.js');
       return readFileSync(clientPath, 'utf-8');
     } catch (error) {
-      console.warn('Could not load built client connector, falling back to inline version');
-      // Fallback to a minimal inline connector if package is not available
-      return this.getFallbackConnectorScript();
+      const message =
+        'LiveTS: could not load @magnusbag/livets-client/dist/connector.js. ' +
+        'Install @magnusbag/livets-client and build it (npm run build:client).';
+      console.error(message, error);
+      throw new Error(message);
     }
   }
 
   // Injects page layout with optional WS URL override when using Rust broker
   private wrapInLayout(html: string, options?: RenderOptions): string {
-    const title = options?.title ?? 'LiveTS App';
-    const meta = options?.meta ?? {};
-    const scripts = options?.scripts ?? [];
-    const styles = options?.styles ?? [];
-
-    const metaTags = Object.entries(meta)
-      .map(([key, value]) => `<meta name="${key}" content="${value}">`)
-      .join('\n    ');
-
-    const styleTags = styles.map(href => `<link rel="stylesheet" href="${href}">`).join('\n    ');
-
-    const scriptTags = scripts.map(src => `<script src="${src}"></script>`).join('\n    ');
-
     // If broker is active, inject a global override for the client to use
     const wsOverrideScript = this.rustBroker
-      ? `<script>window.LIVETS_WS_URL = "${this.getBrokerWsUrl()}";</script>`
+      ? `<script>window.LIVETS_WS_URL = ${this.getBrokerWsUrl()};</script>`
       : '';
-
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
-    ${metaTags}
-    ${styleTags}
-</head>
-<body>
-    <div data-livets-root>
-        ${html}
-    </div>
-
-    ${wsOverrideScript}
-    <script src="/livets/connector.js"></script>
-    ${scriptTags}
-</body>
-</html>`;
+    return renderLayout(html, options, wsOverrideScript);
   }
 
+  /**
+   * Returns a JavaScript expression (for the inline layout script) that
+   * evaluates to the broker URL. Without `wsPublicUrl` the browser derives
+   * protocol and hostname from its own location, so TLS and non-local hosts work.
+   */
   private getBrokerWsUrl(): string {
-    const wsPort = this.port + 1;
-    // We default to ws:// for dev server; users can front with TLS if needed
-    const protocol = 'ws://';
-    const host = this.host;
-    return `${protocol}${host}:${wsPort}`;
-  }
-
-  private getFallbackConnectorScript(): string {
-    // Construct a small connector that resolves WS URL at runtime
-    return `
-console.log('Using fallback connector - please install @magnusbag/livets-client for full functionality');
-
-// Minimal fallback connector
-class FallbackConnector {
-  constructor() {
-    this.ws = new WebSocket(this.getWsUrl());
-    this.setupEventListeners();
-  }
-
-  getWsUrl() {
-    if (window.LIVETS_WS_URL) return window.LIVETS_WS_URL;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = window.location.host;
-    return protocol + '//' + host + '/livets-ws';
-  }
-
-  setupEventListeners() {
-    this.ws.onopen = () => console.log('LiveTS WebSocket connected');
-    this.ws.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      if (message.type === 'patches') this.applyPatches(message.patches);
-    };
-    this.ws.onclose = () => console.log('LiveTS WebSocket disconnected');
-    this.ws.onerror = (error) => console.error('LiveTS WebSocket error:', error);
-
-    document.addEventListener('click', this.handleDomEvent.bind(this));
-    document.addEventListener('input', this.handleDomEvent.bind(this));
-    document.addEventListener('submit', this.handleDomEvent.bind(this));
-    document.addEventListener('change', this.handleDomEvent.bind(this));
-  }
-
-  handleDomEvent(event) {
-    const element = event.target.closest('[ts-on\\\\:' + event.type + ']');
-    if (!element) return;
-
-    const handler = element.getAttribute('ts-on:' + event.type);
-    const componentElement = element.closest('[data-livets-id]');
-
-    if (!handler || !componentElement) return;
-
-    event.preventDefault();
-
-    if (this.ws.readyState === WebSocket.OPEN) {
-      // Use compact event format for fallback connector too
-      const componentId = componentElement.dataset.livetsId;
-      const shortId = componentId.substring(0, 8);
-      const value = element.value || '';
-      const checked = element.checked ? '1' : '0';
-      const tagName = element.tagName.toLowerCase();
-      
-      this.ws.send('"e|' + shortId + '|' + handler + '|' + value + '|' + checked + '|' + tagName + '"');
+    if (this.wsPublicUrl) {
+      // Escape '<' so the value cannot terminate the inline <script>.
+      return JSON.stringify(this.wsPublicUrl).replace(/</g, '\\u003c');
     }
+    const path = JSON.stringify(LiveTSServer.WS_PATH);
+    return `(location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.hostname + ':' + ${Number(this.wsPort)} + ${path}`;
   }
 
-  applyPatches(patches) {
-    patches.forEach(patch => {
-      try {
-        switch (patch.type) {
-          case 'ReplaceText':
-          case 'UpdateText':
-            const textEl = document.querySelector(patch.selector);
-            if (textEl) textEl.textContent = patch.content || patch.text;
-            break;
-          case 'SetAttribute':
-            const attrEl = document.querySelector(patch.selector);
-            if (attrEl) attrEl.setAttribute(patch.attr, patch.value);
-            break;
-          case 'RemoveAttribute':
-            const removeAttrEl = document.querySelector(patch.selector);
-            if (removeAttrEl) removeAttrEl.removeAttribute(patch.attr);
-            break;
-          case 'ReplaceInnerHtml':
-            const replaceEl = document.querySelector(patch.selector);
-            if (replaceEl) replaceEl.innerHTML = patch.html;
-            break;
-        }
-      } catch (error) {
-        console.error('Error applying patch:', patch, error);
-      }
-    });
-  }
-}
-
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => new FallbackConnector());
-} else {
-  new FallbackConnector();
-}
-`;
-  }
   // Extract props from Hono context (query params only for now)
   private extractPropsFromContext(c: any): ComponentProps {
     try {

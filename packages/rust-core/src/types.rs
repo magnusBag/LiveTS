@@ -1,7 +1,6 @@
 //! Type definitions for the LiveTS core engine
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// Unique identifier for a WebSocket connection
 pub type ConnectionId = String;
@@ -9,50 +8,30 @@ pub type ConnectionId = String;
 /// Unique identifier for a component instance
 pub type ComponentId = String;
 
-/// Unique identifier for a pub/sub channel
-pub type ChannelId = String;
-
-/// Client event sent from the browser
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientEvent {
-    pub event_type: String,
-    pub event_name: String,
-    pub component_id: String,
-    pub payload: serde_json::Value,
-    pub target: Option<EventTarget>,
-}
-
-/// Optimized compact event format for high-performance parsing
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompactEvent {
-    pub component_id: String,
-    pub event_name: String,
-    pub value: String,
-    pub checked: bool,
-    pub tag_name: String,
-}
-
-/// Parsed event ready for processing
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParsedEvent {
-    pub component_id: String,
-    pub event_name: String,
-    pub event_data: EventData,
-}
-
-/// Event data extracted from client
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventData {
-    pub event_type: String,
-    pub target: EventTarget,
-}
-
-/// Event parsing result
-#[derive(Debug, Clone)]
-pub enum EventParseResult {
-    Compact(CompactEvent),
-    Json(ClientEvent),
-    Invalid(String),
+/// A decoded client→server WebSocket frame (wire protocol v2).
+///
+/// On the wire every frame is a JSON array:
+/// - `["e", componentId, eventName, value, checked, tagName]`
+/// - `["j", componentId, joinToken]`
+/// - `["p"]`
+///
+/// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
+/// TypeScript (serialized as `{"kind": "e" | "j" | "p", ...}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum ClientFrame {
+    #[serde(rename = "e", rename_all = "camelCase")]
+    Event {
+        component_id: String,
+        event_name: String,
+        value: String,
+        checked: bool,
+        tag_name: String,
+    },
+    #[serde(rename = "j", rename_all = "camelCase")]
+    Join { component_id: String, token: String },
+    #[serde(rename = "p")]
+    Ping,
 }
 
 /// Component HTML cache entry
@@ -63,95 +42,79 @@ pub struct CachedComponent {
     pub last_updated: u64,
 }
 
-/// Event processing request for TypeScript callback
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventProcessingRequest {
-    pub component_id: String,
-    pub event_name: String,
-    pub event_data: EventData,
-}
-
-/// Event processing response from TypeScript
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventProcessingResponse {
-    pub success: bool,
-    pub new_html: String,
-    pub error: Option<String>,
-}
-
-/// Information about the DOM element that triggered the event
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventTarget {
-    pub tag_name: String,
-    pub attributes: HashMap<String, String>,
-    pub value: Option<String>,
-    pub checked: Option<bool>,
-}
-
-/// DOM patch operation for updating the client-side DOM
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// DOM patch operation for updating the client-side DOM.
+///
+/// Targets are element paths relative to the component root (the element
+/// carrying `data-livets-id`): `""` is the root itself, `"0.3.1"` means
+/// `root.children[0].children[3].children[1]`. Only element children count,
+/// so text, whitespace and comment nodes never shift a path. Patches must be
+/// applied in the order they are emitted; see `differ.rs` for the ordering
+/// rule and the wire format produced by [`DomPatch::to_wire`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DomPatch {
-    ReplaceText {
-        selector: String,
-        content: String,
-    },
-    UpdateText {
-        selector: String,
-        text: String,
-    },
+    /// `["t", target, text]`: set `textContent` (text is already entity-decoded).
+    SetText { target: String, text: String },
+    /// `["a", target, attr, value]`: set an attribute (value is entity-decoded).
     SetAttribute {
-        selector: String,
+        target: String,
         attr: String,
         value: String,
     },
-    RemoveAttribute {
-        selector: String,
-        attr: String,
-    },
-    ReplaceElement {
-        selector: String,
-        html: String,
-    },
-    InsertElement {
+    /// `["r", target, attr]`: remove an attribute.
+    RemoveAttribute { target: String, attr: String },
+    /// `["h", target, html]`: replace the element's children with `html`.
+    SetInnerHtml { target: String, html: String },
+    /// `["e", target, html]`: replace the element itself (`outerHTML`).
+    ReplaceElement { target: String, html: String },
+    /// `["i", parent, index, html]`: insert `html` (one element) so that it
+    /// becomes element child number `index` of `parent` (append when
+    /// `index == parent.children.length`).
+    InsertChild {
         parent: String,
-        position: InsertPosition,
+        index: usize,
         html: String,
     },
-    RemoveElement {
-        selector: String,
-    },
-    ReplaceInnerHtml {
-        selector: String,
-        html: String,
+    /// `["x", target]`: remove the element.
+    RemoveElement { target: String },
+    /// `["m", parent, from, to]`: move element child `from` of `parent` so
+    /// that it ends up at element index `to`.
+    MoveChild {
+        parent: String,
+        from: usize,
+        to: usize,
     },
 }
 
-/// Position for inserting new elements
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum InsertPosition {
-    BeforeBegin,
-    AfterBegin,
-    BeforeEnd,
-    AfterEnd,
+impl DomPatch {
+    /// Encodes the patch as a protocol v2 JSON array `[op, target, ...args]`.
+    pub fn to_wire(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            DomPatch::SetText { target, text } => json!(["t", target, text]),
+            DomPatch::SetAttribute {
+                target,
+                attr,
+                value,
+            } => json!(["a", target, attr, value]),
+            DomPatch::RemoveAttribute { target, attr } => json!(["r", target, attr]),
+            DomPatch::SetInnerHtml { target, html } => json!(["h", target, html]),
+            DomPatch::ReplaceElement { target, html } => json!(["e", target, html]),
+            DomPatch::InsertChild {
+                parent,
+                index,
+                html,
+            } => json!(["i", parent, index, html]),
+            DomPatch::RemoveElement { target } => json!(["x", target]),
+            DomPatch::MoveChild { parent, from, to } => json!(["m", parent, from, to]),
+        }
+    }
 }
 
-/// WebSocket message types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum WebSocketMessage {
-    Patches {
-        patches: Vec<DomPatch>,
-    },
-    Event {
-        event: ClientEvent,
-    },
-    PubSub {
-        channel: String,
-        data: serde_json::Value,
-    },
-    Ping,
-    Pong,
+/// Builds a server→client patch frame: `["p", componentId, [patch, ...]]`.
+pub fn patch_frame(component_id: &str, patches: &[DomPatch]) -> String {
+    let wire: Vec<serde_json::Value> = patches.iter().map(DomPatch::to_wire).collect();
+    serde_json::json!(["p", component_id, wire]).to_string()
 }
 
 /// Error types for the LiveTS engine
@@ -160,23 +123,11 @@ pub enum LiveTSError {
     #[error("Connection not found: {0}")]
     ConnectionNotFound(String),
 
-    #[error("Component not found: {0}")]
-    ComponentNotFound(String),
-
     #[error("WebSocket error: {0}")]
     WebSocketError(String),
 
     #[error("HTML parsing error: {0}")]
     HtmlParsingError(String),
-
-    #[error("Serialization error: {0}")]
-    SerializationError(String),
-
-    #[error("Event routing error: {0}")]
-    EventRoutingError(String),
-
-    #[error("PubSub error: {0}")]
-    PubSubError(String),
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),

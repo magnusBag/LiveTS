@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
+import { ListFixture } from './fixtures/list-component';
+import { EchoFixture } from './fixtures/echo-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -17,6 +19,10 @@ app.get('/api/status', c => {
 server.registerComponent('/', CounterComponent, {
   styles: ['https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css']
 });
+
+// Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
+server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
+server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
 
 // Start the Hono server
 serve({

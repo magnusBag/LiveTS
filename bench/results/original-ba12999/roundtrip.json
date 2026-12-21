@@ -1,0 +1,46 @@
+{
+  "bench": "roundtrip",
+  "version": "original",
+  "root": "old",
+  "rev": "ba12999",
+  "n": 5000,
+  "warmup": 1000,
+  "latencyMs": {
+    "mean": 3.375,
+    "p50": 3.304,
+    "p95": 3.767,
+    "p99": 4.036,
+    "max": 6.178
+  },
+  "eventsPerSec": 295,
+  "wire": {
+    "clientFrameBytes": 32,
+    "serverFrameBytesAvg": 50,
+    "serverFrameBytesMin": 50,
+    "serverFrameBytesMax": 50,
+    "exampleClientFrame": "\"e|9221cf9b|increment||0|button\"",
+    "exampleServerFrames": [
+      {
+        "i": 0,
+        "frame": "{\"t\":\"p\",\"c\":\"9221cf9b\",\"d\":[\"t|001d8xwy.3|1001\"]}"
+      },
+      {
+        "i": 1,
+        "frame": "{\"t\":\"p\",\"c\":\"9221cf9b\",\"d\":[\"t|001d8xwy.3|1002\"]}"
+      },
+      {
+        "i": 2,
+        "frame": "{\"t\":\"p\",\"c\":\"9221cf9b\",\"d\":[\"t|001d8xwy.3|1003\"]}"
+      },
+      {
+        "i": 8,
+        "frame": "{\"t\":\"p\",\"c\":\"9221cf9b\",\"d\":[\"t|001d8xwy.3|1009\"]}"
+      },
+      {
+        "i": 9,
+        "frame": "{\"t\":\"p\",\"c\":\"9221cf9b\",\"d\":[\"t|001d8xwy.3|1010\"]}"
+      }
+    ]
+  },
+  "unexpectedFrames": 0
+}

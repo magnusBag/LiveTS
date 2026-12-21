@@ -10,8 +10,9 @@ build/
 *.node
 
 # Rust
+# Cargo.lock is committed on purpose: rust-core is a cdylib (an application
+# artifact), so builds and the CI cache key must be reproducible.
 target/
-Cargo.lock
 
 # TypeScript
 *.tsbuildinfo
@@ -73,3 +74,9 @@ temp/
 *.njsproj
 *.sln
 *.sw?
+
+# Playwright
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/

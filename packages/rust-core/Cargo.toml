@@ -14,12 +14,15 @@ napi = { version = "2.13.0", default-features = false, features = ["napi4"] }
 napi-derive = "2.13.0"
 
 # WebSocket handling
-tungstenite = { version = "0.20", features = ["native-tls"] }
-tokio-tungstenite = "0.20"
+# Plain TCP only (TLS is terminated by a reverse proxy); no native-tls/OpenSSL so
+# musl/ARM cross builds work.
+tungstenite = { version = "0.20", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.20", default-features = false, features = ["handshake"] }
 futures-util = "0.3"
 
 # Async runtime
-tokio = { version = "1.0", features = ["full"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio-util = { version = "0.7.9", features = ["rt"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -28,19 +31,16 @@ serde_json = "1.0"
 # HTML parsing and manipulation
 scraper = "0.18"
 html5ever = "0.26"
-regex = "1.10"
 
 # Data structures
 dashmap = "5.5"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 
 # Error handling
-anyhow = "1.0"
 thiserror = "1.0"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = "0.3"
 
 [build-dependencies]
 napi-build = "2.0.1"

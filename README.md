@@ -22,28 +22,23 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 ### Installation
 
 ```bash
-npm install @livets/core @livets/client @livets/rust-core
+npm install @magnusbag/livets-core @magnusbag/livets-client @magnusbag/livets-rust-core
 ```
 
 ### Basic Counter Example
 
 ```typescript
 // counter-component.ts
-import { LiveView } from '@livets/core';
+import { LiveView, Event, html } from '@magnusbag/livets-core';
 
-interface CounterState {
-  count: number;
-  step: number;
-}
-
-export class CounterComponent extends LiveView<CounterState> {
-  getInitialState(): CounterState {
-    return { count: 0, step: 1 };
+export class CounterComponent extends LiveView {
+  mount() {
+    this.setState({ count: 0, step: 1 });
   }
 
   render() {
     const { count, step } = this.state;
-    return `
+    return html`
       <div class="counter">
         <h1>Count: ${count}</h1>
         <button ts-on:click="increment">+${step}</button>
@@ -53,25 +48,28 @@ export class CounterComponent extends LiveView<CounterState> {
     `;
   }
 
-  increment() {
+  // Only methods marked with @Event() can be called from the browser.
+  @Event() increment() {
     this.setState({ count: this.state.count + this.state.step });
   }
 
-  decrement() {
+  @Event() decrement() {
     this.setState({ count: this.state.count - this.state.step });
   }
 
-  setStep(payload: any) {
+  @Event() setStep(payload: any) {
     const step = parseInt(payload.target.value, 10);
-    this.setState({ step });
+    if (step > 0) this.setState({ step });
   }
 }
 ```
 
+Decorators need `"experimentalDecorators": true` in your `tsconfig.json` (TC39 standard decorators also work).
+
 ```typescript
 // server.ts
 import { Hono } from 'hono';
-import { LiveTSServer } from '@livets/core';
+import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { serve } from '@hono/node-server';
 
@@ -102,9 +100,9 @@ console.log('🚀 Simple counter running on http://localhost:3000');
 
 LiveTS uses a hybrid architecture combining the best of both worlds:
 
-- **TypeScript Layer** (`@livets/core`) - Component definitions, state management, routing
-- **Rust Core** (`@livets/rust-core`) - High-performance HTML diffing, WebSocket handling, state storage
-- **Client Connector** (`@livets/client`) - Lightweight browser client for DOM patching
+- **TypeScript Layer** (`@magnusbag/livets-core`) - Component definitions, state management, routing
+- **Rust Core** (`@magnusbag/livets-rust-core`) - High-performance HTML diffing, WebSocket handling, state storage
+- **Client Connector** (`@magnusbag/livets-client`) - Lightweight browser client for DOM patching
 
 ```mermaid
 graph TD
@@ -222,23 +220,17 @@ let message = self.build_compact_message(component_id, patches);
 #### 6. **Client-Side DOM Patching**
 
 ```javascript
-// Apply minimal DOM updates
-compactPatches.forEach(patch => {
-  const [op, selector, data] = patch.split('|');
-  const element = document.querySelector(`[data-ts-sel="${selector}"]`);
-
-  switch (op) {
-    case 't':
-      element.textContent = data;
-      break; // Text update
-    case 'a':
-      element.setAttribute(data, value);
-      break; // Attribute update
-    case 'h':
-      element.innerHTML = data;
-      break; // HTML update
-  }
-});
+// Server sends ["p", componentId, [[op, target, ...args], ...]].
+// target is an element-child index path from the component root ("" = root, "0.3.1").
+applyPatches(componentId, patches);
+//   ["t", target, text]          set textContent
+//   ["a", target, attr, value]   set attribute (also syncs .value / .checked)
+//   ["r", target, attr]          remove attribute
+//   ["h", target, html]          set innerHTML
+//   ["e", target, html]          replace element
+//   ["i", parent, index, html]   insert child at index
+//   ["x", target]                remove element
+//   ["m", parent, from, to]      move child
 ```
 
 ### Performance Optimizations
@@ -303,29 +295,68 @@ This optimized architecture achieves **near-optimal performance** while maintain
 LiveTS components are TypeScript classes that extend `LiveView`:
 
 ```typescript
-export class MyComponent extends LiveView<MyState> {
-  getInitialState(): MyState {
-    /* ... */
+export class MyComponent extends LiveView {
+  mount() {
+    /* initialize state with this.setState(...) */
   }
   render(): string {
-    /* ... */
+    return html`...`;
   }
 
-  // Event handlers
-  handleClick() {
+  // Event handlers callable from the browser
+  @Event() handleClick() {
     /* ... */
   }
-  handleInput(payload: any) {
-    /* ... */
+  @Event('input') handleInput(payload: any) {
+    /* payload.target.value, payload.target.checked, ... */
   }
 }
 ```
 
+Handlers can also be listed in `static events = ['handleClick']` or registered with `this.on(name, fn)`. Any other method, including everything on `LiveView` itself and names starting with `_`, is refused.
+
+### Templates
+
+`render()` returns HTML built with the `html` tagged template. Interpolated values are escaped by default:
+
+```typescript
+import { html, raw, classNames } from '@magnusbag/livets-core';
+
+render(): string {
+  const { todos, isAdmin, title } = this.state;
+  return html`
+    <section class="${classNames('todos', { empty: todos.length === 0 })}">
+      <h2 title="${title}">${title}</h2>
+      <ul>
+        ${todos.map(t => html`<li>${t.text}</li>`)}
+      </ul>
+      ${isAdmin && html`<button ts-on:click="clear">Clear</button>`}
+      ${raw(trustedMarkup)}
+    </section>
+  `;
+}
+```
+
+Interpolation rules:
+
+| Value                                       | Renders as                                          |
+| ------------------------------------------- | --------------------------------------------------- |
+| string, number (incl. `0`), other objects   | stringified and HTML-escaped (`& < > " '`)          |
+| nested `html` template result or `raw(...)` | inserted as-is                                      |
+| array                                       | each item rendered by these rules, joined with `''` |
+| `null`, `undefined`, `false`, `true`        | `''` (so ``${cond && html`...`}`` works)            |
+
+Escaping makes values safe in text and quoted attributes. It does not make them safe inside `<script>`/`<style>`, unquoted attributes or URL attributes such as `href` (`javascript:` URLs are not filtered). Only pass HTML you control to `raw()`.
+
+`html` returns an `Html` value: typed as a branded `string`, but at runtime a `String` object (`SafeHtml`) so nested templates can be recognised. It works with string methods, template literals and concatenation; use `String(value)` if you need a primitive (for `typeof` or `===` checks). `isSafeHtml(value)` tells you whether a value is trusted HTML. `escapeHtml(value)` is exported for manual use.
+
+`classNames` accepts strings, `{ className: condition }` objects and nested arrays, and skips falsy values.
+
 ### State Management
 
 - Components manage their own state with `setState()`
-- State changes trigger automatic re-renders
-- Only changed DOM elements are updated
+- After each client event the server re-renders the component, diffs it against the previous render in Rust and sends only the DOM patches
+- Server-initiated updates (timers, pub/sub between components) are not implemented yet
 
 ### Event Handling
 
@@ -335,33 +366,31 @@ Use `ts-on:` attributes to bind events:
 <button ts-on:click="handleClick">Click me</button>
 <input ts-on:input="handleInput" />
 <form ts-on:submit="handleSubmit">...</form>
+<a href="/x" ts-on:click.prevent="open">Open</a>
 ```
 
-### Real-time Updates
-
-Components can subscribe to channels for real-time updates:
-
-```typescript
-export class ChatComponent extends LiveView<ChatState> {
-  mount() {
-    this.subscribe('chat-updates');
-  }
-
-  updated() {
-    // Handle external updates
-  }
-}
-```
+Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
 
 ## Performance
 
-LiveTS is designed for performance:
+Rendering happens on the server. On each event LiveTS re-renders the
+component, diffs the old and new HTML in Rust (html5ever tree diff), and sends
+only the changed text, attributes and nodes over a persistent WebSocket.
 
-- **Intelligent diffing**: Only updates changed DOM elements
-- **Minimal payloads**: Sends targeted patches, not full HTML
-- **Rust-powered**: Core diffing algorithm written in Rust
-- **Class change detection**: Efficiently handles CSS class updates
-- **WebSocket optimization**: Persistent connections with minimal overhead
+Measured on a Ryzen 7 5800H laptop, loopback, release build (see
+[`bench/RESULTS.md`](bench/RESULTS.md); reproduce with `npm run bench`):
+
+|                                             |                                   |
+| ------------------------------------------- | --------------------------------- |
+| Event round trip, counter (p50 / p99)       | 0.15 / 0.24 ms                    |
+| Throughput, one Node process                | ~13,800 events/s (10–100 clients) |
+| Diff, counter / 1000-row list / ~50 KB page | 54 µs / 1.6 ms / 3.0 ms           |
+| Patch frame for a counter increment         | 65 B                              |
+
+Diff time grows roughly linearly with the component's HTML size, and diffs run
+on the main JS thread, so keep frequently updated components small. Add
+`ts-key` to list items that can be inserted or removed in the middle, so the
+differ sends one insert or remove instead of shifting every row's text.
 
 ## Examples
 
@@ -391,7 +420,8 @@ npm run build
 ### Running tests
 
 ```bash
-npm test
+npm test                          # Rust tests
+cd packages/core && npm test      # TypeScript tests (node:test via tsx)
 ```
 
 ### Running examples

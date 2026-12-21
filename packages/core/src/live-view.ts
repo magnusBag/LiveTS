@@ -2,18 +2,26 @@
  * LiveView base class - The foundation for all LiveTS components
  */
 
-import { v4 as uuidv4 } from 'uuid';
-import { injectReactiveSelectorsSmart } from './utils';
+import { randomUUID } from 'crypto';
+import { escapeHtml } from './utils';
+import { getDecoratedEventMethod } from './decorators';
 import type {
   LiveViewState,
   EventPayload,
   ComponentProps,
   EventHandler,
-  PubSubHandler,
   LiveViewMetadata,
-  PubSubMessage,
   ComponentId
 } from './types';
+
+/**
+ * Names that can never be invoked as client events, regardless of how they are
+ * declared. Anything defined on LiveView.prototype (and Object.prototype) is
+ * rejected as well, see isAllowedEventName().
+ */
+const RESERVED_EVENT_NAMES = new Set(['constructor', 'mount', 'render', 'updated', 'unmount']);
+
+const MAX_EVENT_NAME_LENGTH = 128;
 
 export abstract class LiveView {
   protected state: LiveViewState = {};
@@ -21,15 +29,15 @@ export abstract class LiveView {
   protected props: ComponentProps;
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
-  protected subscriptions: Map<string, PubSubHandler> = new Map();
+  private joinToken?: string;
 
   constructor(props: ComponentProps = {}) {
-    this.componentId = props.id || uuidv4();
+    // Component IDs are always server-generated; never derived from props/query.
+    this.componentId = randomUUID();
     this.props = props;
     this.metadata = {
       componentId: this.componentId,
-      mounted: false,
-      subscriptions: new Set()
+      mounted: false
     };
   }
 
@@ -37,7 +45,7 @@ export abstract class LiveView {
 
   /**
    * Called when the component is first mounted
-   * Use this to initialize state and set up subscriptions
+   * Use this to initialize state
    */
   abstract mount(): void | Promise<void>;
 
@@ -57,26 +65,21 @@ export abstract class LiveView {
 
   /**
    * Called when the component is being unmounted
-   * Use this to clean up subscriptions and resources
+   * Use this to clean up timers and other resources
    */
   unmount?(): void | Promise<void>;
 
   // ===== State Management =====
 
   /**
-   * Updates the component state and triggers a re-render
+   * Updates the component state. The server re-renders and sends patches
+   * after each client event is handled.
    */
   protected setState(updates: Partial<LiveViewState>): void {
-    const previousState = { ...this.state };
     this.state = { ...this.state, ...updates };
 
-    // Trigger re-render if mounted
-    if (this.metadata.mounted) {
-      this.scheduleRerender();
-    }
-
-    // Call updated lifecycle hook if it exists
-    if (this.updated) {
+    // Call updated lifecycle hook if it exists (only once mounted)
+    if (this.metadata.mounted && this.updated) {
       Promise.resolve(this.updated()).catch(error => {
         console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
       });
@@ -93,24 +96,77 @@ export abstract class LiveView {
   // ===== Event Handling =====
 
   /**
-   * Handles events from the client
-   * Override this method to handle custom events
+   * Handles events from the client.
+   *
+   * Only explicitly allowed handlers are invoked, in this order:
+   *  1. handlers registered with `this.on(event, handler)`
+   *  2. methods decorated with `@Event()` / `@Event('name')`
+   *  3. methods listed in a static `events` array on the component class
+   *     (`static events = ['increment', 'decrement']`)
+   *
+   * Event names starting with '_', lifecycle names (mount, render, updated,
+   * unmount, constructor) and any LiveView base-class / Object.prototype member
+   * are always rejected. Override this method only if you validate event names
+   * yourself.
    */
   handleEvent(event: string, payload: EventPayload): void | Promise<void> {
+    const invoke = this.resolveEventHandler(event);
+    if (!invoke) {
+      console.warn(
+        `Rejected event '${String(event).slice(0, MAX_EVENT_NAME_LENGTH)}' on component ${this.componentId}: not a declared event handler`
+      );
+      return;
+    }
+    return invoke(payload);
+  }
+
+  /**
+   * Returns true if `event` resolves to an allowed handler on this component.
+   */
+  canHandleEvent(event: string): boolean {
+    return this.resolveEventHandler(event) !== undefined;
+  }
+
+  private resolveEventHandler(
+    event: string
+  ): ((payload: EventPayload) => void | Promise<void>) | undefined {
+    if (!LiveView.isAllowedEventName(event)) {
+      return undefined;
+    }
+
     const handler = this.eventHandlers.get(event);
     if (handler) {
-      return handler(event, payload);
+      return payload => handler(event, payload);
     }
 
-    // Default behavior: try to call a method with the event name
-    const methodName = event;
+    let methodName = getDecoratedEventMethod(this, event);
+    if (methodName === undefined) {
+      const staticEvents = (this.constructor as { events?: unknown }).events;
+      if (Array.isArray(staticEvents) && staticEvents.includes(event)) {
+        methodName = event;
+      }
+    }
+
+    if (methodName === undefined || !LiveView.isAllowedEventName(methodName)) {
+      return undefined;
+    }
+
     const method = (this as any)[methodName];
-
-    if (typeof method === 'function') {
-      return method.call(this, payload);
+    if (typeof method !== 'function') {
+      return undefined;
     }
+    return payload => method.call(this, payload);
+  }
 
-    console.warn(`No handler found for event '${event}' on component ${this.componentId}`);
+  private static isAllowedEventName(name: unknown): name is string {
+    return (
+      typeof name === 'string' &&
+      name.length > 0 &&
+      name.length <= MAX_EVENT_NAME_LENGTH &&
+      !name.startsWith('_') &&
+      !RESERVED_EVENT_NAMES.has(name) &&
+      !(name in LiveView.prototype)
+    );
   }
 
   /**
@@ -125,59 +181,6 @@ export abstract class LiveView {
    */
   protected off(event: string): void {
     this.eventHandlers.delete(event);
-  }
-
-  // ===== Pub/Sub Messaging =====
-
-  /**
-   * Subscribes to a pub/sub channel
-   */
-  protected subscribe(channel: string, handler: PubSubHandler): void {
-    this.subscriptions.set(channel, handler);
-    this.metadata.subscriptions.add(channel);
-
-    // TODO: Register with the Rust core engine
-    console.log(`Component ${this.componentId} subscribed to channel: ${channel}`);
-  }
-
-  /**
-   * Unsubscribes from a pub/sub channel
-   */
-  protected unsubscribe(channel: string): void {
-    this.subscriptions.delete(channel);
-    this.metadata.subscriptions.delete(channel);
-
-    // TODO: Unregister with the Rust core engine
-    console.log(`Component ${this.componentId} unsubscribed from channel: ${channel}`);
-  }
-
-  /**
-   * Broadcasts a message to a pub/sub channel
-   */
-  protected broadcast(channel: string, data: any): void {
-    const message: PubSubMessage = {
-      channel,
-      data,
-      timestamp: Date.now()
-    };
-
-    // TODO: Send through the Rust core engine
-    console.log(`Component ${this.componentId} broadcasting to channel ${channel}:`, data);
-  }
-
-  /**
-   * Handles incoming pub/sub messages
-   */
-  handlePubSubMessage(message: PubSubMessage): void {
-    const handler = this.subscriptions.get(message.channel);
-    if (handler) {
-      Promise.resolve(handler(message.data)).catch(error => {
-        console.error(
-          `Error handling pub/sub message for channel ${message.channel} on component ${this.componentId}:`,
-          error
-        );
-      });
-    }
   }
 
   // ===== Component Lifecycle Management =====
@@ -208,11 +211,6 @@ export abstract class LiveView {
     }
 
     try {
-      // Clean up subscriptions
-      for (const channel of this.metadata.subscriptions) {
-        this.unsubscribe(channel);
-      }
-
       // Call unmount lifecycle hook if it exists
       if (this.unmount) {
         await Promise.resolve(this.unmount());
@@ -234,12 +232,9 @@ export abstract class LiveView {
     }
 
     try {
-      const html = this.render();
-      // Inject reactive selectors before wrapping with component ID
-      // Pass state keys to help identify reactive elements
-      const stateKeys = Object.keys(this.state);
-      const htmlWithSelectors = injectReactiveSelectorsSmart(html, this.componentId, stateKeys);
-      return this.wrapWithComponentId(htmlWithSelectors);
+      // Patches address elements by child-index path from the root, so no
+      // per-element selector attributes are injected.
+      return this.wrapWithComponentId(String(this.render()));
     } catch (error) {
       console.error(`Error rendering component ${this.componentId}:`, error);
       throw error;
@@ -270,24 +265,32 @@ export abstract class LiveView {
   }
 
   /**
-   * Schedules a re-render (internal use)
+   * Sets the join token rendered on the component root (internal use, set by the server)
    */
-  private scheduleRerender(): void {
-    // TODO: Communicate with the Rust core to trigger a re-render
-    console.log(`Scheduling re-render for component ${this.componentId}`);
+  _setJoinToken(token: string): void {
+    this.joinToken = token;
   }
 
   /**
    * Wraps the rendered HTML with component identification
    */
   private wrapWithComponentId(html: string): string {
-    // Add data attribute to identify this component
-    // Handle leading whitespace by finding the first tag
-    const wrappedHtml = html.replace(
-      /^(\s*)<(\w+)([^>]*)>/,
-      `$1<$2$3 data-livets-id="${this.componentId}">`
-    );
+    // Add data attributes to identify this component (values are always escaped)
+    let attrs = ` data-livets-id="${escapeHtml(this.componentId)}"`;
+    if (this.joinToken) {
+      attrs += ` data-livets-token="${escapeHtml(this.joinToken)}"`;
+    }
 
-    return wrappedHtml || `<div data-livets-id="${this.componentId}">${html}</div>`;
+    // Handle leading whitespace by finding the first tag
+    const rootTag = /^(\s*)<(\w+)([^>]*)>/;
+    if (!rootTag.test(html)) {
+      return `<div${attrs}>${html}</div>`;
+    }
+    // Function replacer so '$' sequences in values are never interpreted
+    return html.replace(rootTag, (_m, ws, tag, rest: string) =>
+      rest.endsWith('/')
+        ? `${ws}<${tag}${rest.slice(0, -1)}${attrs} />`
+        : `${ws}<${tag}${rest}${attrs}>`
+    );
   }
 }

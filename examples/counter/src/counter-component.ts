@@ -2,7 +2,7 @@
  * Counter Component - A simple LiveView example
  */
 
-import { LiveView, html, classNames } from '@magnusbag/livets-core';
+import { LiveView, Event, html, classNames } from '@magnusbag/livets-core';
 
 interface CounterState {
   count: number;
@@ -22,11 +22,6 @@ export class CounterComponent extends LiveView {
     this.setState({
       count: 0,
       step: 1
-    });
-
-    // Subscribe to pub/sub events (example)
-    this.subscribe('counter-updates', data => {
-      console.log('Received counter update:', data);
     });
 
     console.log('Counter component mounted');
@@ -104,25 +99,29 @@ export class CounterComponent extends LiveView {
     `;
   }
 
-  // Event handlers
+  // Event handlers: only @Event()-decorated methods are callable from the client
+  @Event()
   increment(): void {
     this.setState({
       count: this.state.count + this.state.step
     });
   }
 
+  @Event()
   decrement(): void {
     this.setState({
       count: this.state.count - this.state.step
     });
   }
 
+  @Event()
   reset(): void {
     this.setState({
       count: 0
     });
   }
 
+  @Event()
   random(): void {
     const newCount = Math.floor(Math.random() * 201) - 100; // Random between -100 and 100
     this.setState({
@@ -130,6 +129,7 @@ export class CounterComponent extends LiveView {
     });
   }
 
+  @Event()
   setStep(payload: any): void {
     const step = parseInt(payload.target.value, 10);
     if (!isNaN(step) && step > 0) {
