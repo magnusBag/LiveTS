@@ -49,6 +49,7 @@ generator, so client and server do not share an event loop.
 | `roundtrip.mjs`  | A single client: GET `/`, read the component id (and the join token on v2) from the HTML, open the WebSocket, join (v2), warm up, then send N sequential `increment` events. Each event is timed from `ws.send` until its patch frame arrives. Also records the bytes of every client and server frame.                                                                                                                                                                                                                                                    | `--n` (5000), `--warmup`                                 |
 | `throughput.mjs` | C = 1, 10, 100 clients, each with its own component and socket, in a closed loop (each client sends its next event as soon as the previous patch arrives). Reports aggregate events/s, p50/p99 latency, server and load-generator CPU, and server RSS. Starts a fresh server for each level.                                                                                                                                                                                                                                                               | `--clients 1,10,100`, `--duration` (10 s), `--warmup`    |
 | `render.mjs`     | (a) p50/p99 time of GET `/` (full server-side render) over 1000 sequential keep-alive requests. (b) 10,000 GETs that never open a socket, then `activeComponents`, RSS and heapUsed (after a forced GC) right away and again after the join timeout. The server runs with `joinTimeoutMs = 2000` (v2). The original version has no reaper.                                                                                                                                                                                                                 | `--requests`, `--gets`, `--join-timeout-ms`              |
+| `effects.mjs`    | Declared effects: ns per event of `handleEvent()` + `_render()` in-process, for unchecked vs checked components (handler scope + render purity), with a `this.fx` call, an async handler, `mode: 'off'`, and an ambient `process.env` read. Reports the fastest and the median of many interleaved short rounds.                                                                                                                                                                                                                                           | `--budget-ms` (50), `--rounds` (30)                      |
 | `run-all.mjs`    | Runs all of the above for one checkout and records machine info.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `--root`, `--out-dir`, `--quick`, `--only differ,render` |
 | `report.mjs`     | Builds markdown tables from one or two result directories.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `report.mjs <dir> [<baseline dir>]`                      |
 
@@ -58,6 +59,18 @@ Ports: the scripts pick the first free pair P/P+1 (HTTP + broker) starting at
 Profiling: set `BENCH_SERVER_NODE_ARGS="--cpu-prof --cpu-prof-dir=/tmp/prof"`
 to pass extra Node flags to the server process, e.g.
 `BENCH_SERVER_NODE_ARGS="--cpu-prof --cpu-prof-dir=/tmp/prof" node bench/throughput.mjs --clients 10 --duration 5`.
+
+## Session recording overhead
+
+Benchmarks run with session recording off (`record: false`), although it is on
+by default outside production. Set `BENCH_RECORD=<dir>` to record every
+component's trace to `<dir>` and compare:
+
+```bash
+node bench/run-all.mjs --only roundtrip,throughput --out-dir /tmp/rec-off
+BENCH_RECORD=/tmp/traces node bench/run-all.mjs --only roundtrip,throughput --out-dir /tmp/rec-on
+node bench/report.mjs /tmp/rec-on /tmp/rec-off
+```
 
 ## Components used
 
