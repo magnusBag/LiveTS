@@ -75,7 +75,9 @@ class Pushy extends LiveView {
 const servers: LiveTSServer[] = [];
 let nextPort = 43000 + Math.floor(Math.random() * 2000) * 2;
 
-function makeServer(opts: { reconnectGraceMs?: number; pubsub?: PubSubAdapter } = {}) {
+function makeServer(
+  opts: { reconnectGraceMs?: number; pubsub?: PubSubAdapter; secret?: string } = {}
+) {
   const app = new Hono();
   const server = new LiveTSServer({ app, port: nextPort, ...opts });
   nextPort += 2;
@@ -551,5 +553,32 @@ test('navigate() from a timer without a state change still navigates', async () 
   assert.deepEqual(
     sent.map(([, f]) => f),
     [['n', { to: '/elsewhere', kind: 'live' }]]
+  );
+});
+
+// ----- Interplay with restart recovery -----
+
+test('a component recovered on another node still pushes server updates and hook events', async () => {
+  const secret = 'x'.repeat(48);
+  const a = makeServer({ secret });
+  const b = makeServer({ secret });
+  const r = await render(a.app); // rendered on A, never joined there
+  assert.equal(await b.server.handleJoin('c9', r.id, r.token), true, 'B re-mounts it');
+  const recovered = lastInstance!;
+  assert.notEqual(recovered, r.component);
+  assert.equal(recovered.getComponentId(), r.id);
+  b.sent.length = 0;
+
+  recovered.once(1, () => {
+    recovered.set(5);
+    recovered.hookPush('points', { v: 5 });
+  });
+  await sleep(30);
+  assert.deepEqual(
+    b.sent.map(([conn, f]) => [conn, f[0], f[1]]),
+    [
+      ['c9', 'p', r.id],
+      ['c9', 'h', r.id]
+    ]
   );
 });

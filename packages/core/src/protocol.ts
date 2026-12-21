@@ -13,8 +13,11 @@
  * Server → client:
  *   ["p", componentId, [patch, ...]]   patches; patch = [op, target, ...args]
  *   ["h", componentId, eventName, payload]   push to the component's client hooks
- *   ["r"]                              reload the page (unknown component)
  *   ["n", {to, kind, replace?}]        navigate: kind "live" (no reload) or "full"
+ *   ["r"]                              reload the page (unknown component that
+ *                                      could not be recovered)
+ *   ["d", reconnectWindowMs]           server is draining (deploy/restart):
+ *                                      reconnect within the window, no reload
  *
  * Patch target is a path of element-child indices from the component root
  * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
@@ -132,4 +135,13 @@ export function encodeNavigateFrame(nav: NavigateFrame): string {
   const body: NavigateFrame = { to: nav.to, kind: nav.kind };
   if (nav.replace) body.replace = true;
   return JSON.stringify(['n', body]);
+}
+
+/**
+ * Server→client drain frame: the server is shutting down or restarting. The
+ * client reconnects after a random delay within `reconnectWindowMs` and
+ * re-joins; components are then recovered from their signed tokens.
+ */
+export function encodeDrainFrame(reconnectWindowMs: number): string {
+  return JSON.stringify(['d', Math.max(0, Math.floor(reconnectWindowMs))]);
 }

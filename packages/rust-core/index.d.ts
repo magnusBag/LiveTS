@@ -68,10 +68,12 @@ export declare class LiveTsWebSocketBroker {
    */
   listen(host: string, port: number, options?: BrokerOptions | undefined | null): number
   /**
-   * Stop listening and close all connections (Close frame 1001). Resolves once
-   * connections have closed or a short grace period elapsed. Idempotent.
+   * Stop listening and close all connections (Close frame 1001, or 1012
+   * "service restart" when `restart` is true, after flushing frames already
+   * queued). Resolves once connections have closed or a short grace period
+   * elapsed. Idempotent.
    */
-  stop(): Promise<void>
+  stop(restart?: boolean | undefined | null): Promise<void>
   /** Number of open WebSocket connections */
   get connectionCount(): number
   /**

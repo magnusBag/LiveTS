@@ -234,6 +234,7 @@ pub struct LiveTSWebSocketBroker {
 pub struct StopTask {
     rt: Arc<Runtime>,
     server: Option<Arc<BrokerServer>>,
+    restart: bool,
 }
 
 impl napi::Task for StopTask {
@@ -242,7 +243,12 @@ impl napi::Task for StopTask {
 
     fn compute(&mut self) -> napi::Result<()> {
         if let Some(server) = self.server.take() {
-            if !self.rt.block_on(server.shutdown(STOP_GRACE)) {
+            let finished = if self.restart {
+                self.rt.block_on(server.shutdown_for_restart(STOP_GRACE))
+            } else {
+                self.rt.block_on(server.shutdown(STOP_GRACE))
+            };
+            if !finished {
                 tracing::warn!("WebSocket broker connections did not close within grace period");
             }
         }
@@ -341,15 +347,18 @@ impl LiveTSWebSocketBroker {
         Ok(bound_port.into())
     }
 
-    /// Stop listening and close all connections (Close frame 1001). Resolves once
-    /// connections have closed or a short grace period elapsed. Idempotent.
+    /// Stop listening and close all connections (Close frame 1001, or 1012
+    /// "service restart" when `restart` is true, after flushing frames already
+    /// queued). Resolves once connections have closed or a short grace period
+    /// elapsed. Idempotent.
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn stop(&mut self) -> AsyncTask<StopTask> {
+    pub fn stop(&mut self, restart: Option<bool>) -> AsyncTask<StopTask> {
         // Drop the JS callback so it no longer keeps the Node event loop alive.
         self.event_handler.remove("handler");
         AsyncTask::new(StopTask {
             rt: self.rt.clone(),
             server: self.server.take(),
+            restart: restart.unwrap_or(false),
         })
     }
 

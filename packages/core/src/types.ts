@@ -4,6 +4,7 @@
 
 import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
+import type { StateStore } from './state-store';
 
 export interface LiveViewState {
   [key: string]: any;
@@ -39,9 +40,10 @@ export interface ServerOptions {
    */
   allowedOrigins?: string[];
   /**
-   * Secret used to sign component join tokens (HMAC-SHA256). Defaults to a
-   * random value generated at startup; set it explicitly when running several
-   * server processes behind a load balancer without sticky sessions.
+   * Secret used to sign component join tokens and mount descriptors
+   * (HMAC-SHA256). Falls back to the `LIVETS_SECRET` environment variable, then
+   * to a random per-process value. Every node (and every restart) must share
+   * the same secret for components to be recovered instead of reloaded.
    */
   secret?: string | Buffer;
   /** Unmount components that no WebSocket joined within this time. Default 30000 ms. */
@@ -57,6 +59,42 @@ export interface ServerOptions {
    * Redis- or NATS-backed adapter to deliver messages across several nodes.
    */
   pubsub?: PubSubAdapter;
+
+  // ----- Scaling / deploy -----
+
+  /**
+   * Where opt-in components (`static persist = true`) save their state after
+   * every render, so a re-mount on another node or after a restart restores it.
+   * Default: none (recovered components start from `mount()`).
+   */
+  stateStore?: StateStore;
+  /** TTL for persisted state entries. Default 86400000 ms (24 h). */
+  stateTtlMs?: number;
+  /**
+   * Max age of a join token's mount descriptor for recovery (re-mount of an
+   * unknown component id). 0 disables the limit. Default 86400000 ms (24 h).
+   */
+  recoveryMaxAgeMs?: number;
+  /**
+   * If set, GET on this path answers 200 `{"status":"ok"}`, or 503
+   * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
+   */
+  healthPath?: string;
+}
+
+export interface DrainOptions {
+  /**
+   * Clients spread their reconnects over this window (random jitter) to avoid
+   * a thundering herd on the remaining/new nodes. Default 1000 ms.
+   */
+  reconnectWindowMs?: number;
+  /** Max time to wait for in-flight events to finish. Default 5000 ms. */
+  timeoutMs?: number;
+}
+
+export interface CloseOptions {
+  /** Drain first (see `LiveTSServer.drain`) so clients reconnect without a reload. */
+  drain?: boolean | DrainOptions;
 }
 
 export interface RenderOptions {

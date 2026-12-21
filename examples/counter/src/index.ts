@@ -7,13 +7,17 @@ import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
 import { NavAFixture, NavBFixture, liveNavComponents } from './fixtures/nav-components';
 import { ClockFixture, liveClocks } from './fixtures/clock-component';
 import { ChatFixture } from './fixtures/chat-component';
+import { RestartFixture } from './fixtures/restart-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
 const app = new Hono();
 // Create LiveTSServer with your Hono app
 const PORT = Number(process.env.PORT ?? 3000);
-const server = new LiveTSServer({ app, port: PORT });
+// In production set LIVETS_SECRET (same value on every node / across restarts)
+// so clients are recovered after a deploy instead of reloaded. `healthPath`
+// answers 503 while draining, so a load balancer stops routing here.
+const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz' });
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -62,11 +66,30 @@ app.post('/fixtures/chat/:room/announce', async c => {
   return c.json({ ok: true });
 });
 
+// Restart recovery (see e2e/restart.spec.ts)
+server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart fixture' });
+
 // Start the Hono server
-serve({
+const httpServer = serve({
   fetch: app.fetch,
   port: PORT,
   hostname: 'localhost'
 });
 
 console.log(`🚀 Simple counter running on http://localhost:${PORT}`);
+
+// Graceful shutdown (deploys, `docker stop`, Kubernetes): drain first. Clients
+// get a "reconnect" notice and a 1012 close, reconnect with jitter to the new
+// process (or another node) and are recovered from their signed join tokens,
+// with no page reload. Persisted components (static persist = true + a
+// stateStore) keep their state too.
+let shuttingDown = false;
+process.on('SIGTERM', () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  void (async () => {
+    await server.close({ drain: { reconnectWindowMs: 1000 } });
+    httpServer.close();
+    process.exit(0);
+  })();
+});

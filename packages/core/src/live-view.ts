@@ -532,6 +532,52 @@ export abstract class LiveView {
     this.joinToken = token;
   }
 
+  // ===== Recovery & persistence (scaling / deploy) =====
+  //
+  // Set `static persist = true` on a component class to have its state saved
+  // to the server's StateStore after every render and restored when the
+  // component is re-mounted after a restart or on another node.
+
+  /**
+   * Serializable snapshot of the state to persist. Override to persist only
+   * part of the state; the result must survive JSON round-tripping.
+   */
+  protected serializeState(): unknown {
+    return this.state;
+  }
+
+  /**
+   * Restores a snapshot produced by serializeState(). Called after mount() and
+   * before the first render of a recovered component. Default: shallow merge.
+   */
+  protected restoreState(saved: unknown): void {
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      this.state = { ...this.state, ...(saved as LiveViewState) };
+    }
+  }
+
+  /** JSON of serializeState() (internal use, called by the server). */
+  _snapshotState(): string {
+    return JSON.stringify(this.serializeState());
+  }
+
+  /** Applies a JSON snapshot (internal use, called by the server). */
+  _restoreState(json: string): void {
+    this.restoreState(JSON.parse(json));
+  }
+
+  /**
+   * Re-uses the id of a component being recovered from a signed mount
+   * descriptor (internal use, called by the server before mount).
+   */
+  _adoptComponentId(componentId: ComponentId): void {
+    if (this.metadata.mounted) {
+      throw new Error('Cannot change the id of a mounted component');
+    }
+    (this as unknown as { componentId: ComponentId }).componentId = componentId;
+    this.metadata.componentId = componentId;
+  }
+
   /**
    * Wraps the rendered HTML with component identification
    */

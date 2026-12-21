@@ -116,8 +116,11 @@ test('leave destroys the component and runs unmount', async () => {
   assert.equal(await server.handleLeave('c1', id), true);
   assert.equal(component.unmounted, true);
   assert.equal(server.getStats().activeComponents, 0);
-  // Gone for good: events are answered with a reload, re-joins fail.
-  assert.equal(await server.handleJoin('c1', id, token), false);
+  // The instance is gone. A later join with the same signed token (e.g. a
+  // stale tab) is treated like recovery after a restart: a fresh instance.
+  assert.equal(await server.handleJoin('c1', id, token), true);
+  assert.equal(server.getStats().activeComponents, 1);
+  assert.notEqual(lastInstance, component);
 });
 
 test('leave from another connection (or before joining) is ignored', async () => {
