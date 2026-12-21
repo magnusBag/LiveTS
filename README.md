@@ -371,6 +371,103 @@ Use `ts-on:` attributes to bind events:
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
 
+### Client hooks (JS interop)
+
+Hooks attach small JS widgets (charts, date pickers, maps) to server-rendered elements without the differ wiping them. A full example is `examples/counter/src/fixtures/hooks-component.ts` (route `/fixtures/hooks`).
+
+**1. Render a hooked element.** Give it `ts-hook="Name"` and a stable `id` or `ts-key`, so the differ keeps matching it to the same DOM node across renders instead of replacing it. If the widget builds its own DOM inside the element, also add `ts-update="ignore"`:
+
+```ts
+render() {
+  return html`<div>
+    <h2>Visitors: ${this.state.total}</h2>
+    <div id="chart" ts-hook="Chart" ts-update="ignore" data-unit="${this.state.unit}"></div>
+    <button ts-on:click="refresh">Refresh</button>
+  </div>`;
+}
+```
+
+**2. Register the hook in the browser.** Add it to `window.LiveTS.hooks`. Use this pattern, which works whether your script runs before or after the connector:
+
+```js
+// public/hooks.js
+window.LiveTS = window.LiveTS || {};
+window.LiveTS.hooks = window.LiveTS.hooks || {};
+window.LiveTS.hooks.Chart = {
+  mounted() {
+    this.chart = drawChart(this.el); // `this` is per element; store state on it
+    this.handleEvent('points', ({ values }) => this.chart.add(values));
+    this.el.addEventListener('pick', e => this.pushEvent('picked', { id: e.detail }));
+  },
+  updated() { this.chart.setUnit(this.el.dataset.unit); },
+  destroyed() { this.chart.dispose(); },
+  disconnected() { this.chart.setStale(true); },
+  reconnected() { this.chart.setStale(false); }
+};
+```
+
+Load it with `RenderOptions.scripts`. Those scripts run after the connector:
+
+```ts
+server.registerComponent('/stats', StatsView, { scripts: ['/hooks.js'] });
+```
+
+You can also define hooks in an inline script before the connector, or register one later (for example from an `async` script). Hooks registered after page load mount immediately on matching elements. Don't replace `window.LiveTS` itself after the connector has loaded, because it also holds the connector's exports.
+
+**Inside a callback, `this` has:**
+
+| member | |
+|---|---|
+| `el` | the element with `ts-hook` |
+| `componentId` | id of the owning LiveView |
+| `pushEvent(name, payload)` | sends `["h", componentId, name, payload]` to the server; `payload` is any JSON value (default `{}`). Frames over 60 KiB are dropped with a console error, because the broker caps messages at 64 KiB. Frames sent while disconnected are queued (up to 100) and flushed after the re-join. |
+| `handleEvent(name, cb)` | calls `cb(payload)` for each server push `name`; returns an unsubscribe function |
+
+`this` also inherits from your hook object, so its helper methods are available as `this.helper()`.
+
+**Lifecycle:**
+
+| callback | called when |
+|---|---|
+| `mounted` | on page load, when the hook is registered later, and when a patch inserts or replaces an element with `ts-hook` |
+| `updated` | after a batch of patches touched the element itself (for example an attribute) or anything in its subtree. It is not called for the ignored children of a `ts-update="ignore"` region, because those are never patched. |
+| `destroyed` | the element was removed or replaced by a patch, or its `ts-hook` value changed |
+| `disconnected` / `reconnected` | the WebSocket dropped, or reconnected and re-joined |
+
+**Server → hook.** `this.pushEvent(name, payload)` in a LiveView sends `["h", componentId, name, payload]` to the connection that joined the component. Use it to feed data to a widget without re-rendering it. A push made inside an event handler is delivered after that event's patch frame, so hooks that the patch inserted already receive it. A push for a component that is not currently joined is **dropped**. This covers pushes during `mount()`, before the first join, and while the client is reconnecting. Render initial data into the HTML (for example as `data-*` attributes) instead.
+
+```ts
+@Event()
+refresh() {
+  this.setState({ total: this.state.total + 1 });
+  this.pushEvent('points', { values: [1, 2, 3] });
+}
+```
+
+**Hook → server.** `this.pushEvent(name, payload)` in a hook goes through the same checks as a `ts-on:` event:
+
+- the connection must have joined the component;
+- `name` must be an allowlisted handler (`@Event()`, `static events` or `this.on()`);
+- it runs in the component's event queue, and is followed by a re-render and patch.
+
+The handler receives the hook's payload as-is (a `null` payload arrives as `{}`). Validate it, because it is client input:
+
+```ts
+@Event()
+picked(payload: unknown) {
+  const id = typeof (payload as { id?: unknown })?.id === 'string' ? (payload as { id: string }).id : null;
+  if (id) this.setState({ selected: id });
+}
+```
+
+**Ignore regions.** With `ts-update="ignore"`, the server's differ never emits a patch for the element's children, and the client also skips any patch that would change them. The element's own attributes *are* still patched, and they are a good channel for passing small values to `updated()`. Sibling paths are unaffected. In three cases the region is re-created from the new render:
+
+- it gains or loses `ts-update="ignore"`;
+- its tag changes;
+- an ancestor is replaced whole. This happens with a tag change, with a text change in an ancestor that mixes text and elements, or when no children match. Keep the region inside a stable keyed parent.
+
+Without the native Rust engine, the server falls back to replacing the whole component, which also re-creates hooks.
+
 ## Performance
 
 Rendering happens on the server. On each event LiveTS re-renders the

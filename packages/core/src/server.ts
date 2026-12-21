@@ -8,7 +8,13 @@ import { LiveView } from './live-view';
 import { renderLayout } from './renderer';
 import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
 import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
-import { parseClientFrame, encodePatchFrame, RELOAD_FRAME, type ClientFrame } from './protocol';
+import {
+  parseClientFrame,
+  encodePatchFrame,
+  encodeHookFrame,
+  RELOAD_FRAME,
+  type ClientFrame
+} from './protocol';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
@@ -46,6 +52,8 @@ export class LiveTSServer {
   private reapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   // componentId -> tail of the per-component event queue (serializes events)
   private eventQueues: Map<string, Promise<void>> = new Map();
+  // componentId -> hook pushes made while one of its events is running (sent after its patch)
+  private hookPushBuffers: Map<string, string[]> = new Map();
   private readonly secret: string | Buffer;
   private readonly joinTimeoutMs: number;
   private readonly reconnectGraceMs: number;
@@ -119,6 +127,7 @@ export class LiveTSServer {
         const component = new ComponentClass(props);
         const componentId = component.getComponentId();
         component._setJoinToken(createJoinToken(this.secret, componentId));
+        this.attachHookPushSink(component);
 
         // Mount the component
         await component._mount();
@@ -172,6 +181,7 @@ export class LiveTSServer {
     this.componentConnection.clear();
     this.connectionComponents.clear();
     this.eventQueues.clear();
+    this.hookPushBuffers.clear();
   }
 
   /**
@@ -241,7 +251,9 @@ export class LiveTSServer {
 
     const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
     const run = previous.then(() =>
-      this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
+      this.withHookPushBuffer(componentId, () =>
+        this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
+      )
     );
     const tail = run.catch(e => {
       console.error(`Error processing event '${eventName}' for component ${componentId}:`, e);
@@ -253,6 +265,71 @@ export class LiveTSServer {
       }
     });
     return tail;
+  }
+
+  // ===== Client hooks (JS interop) =====
+
+  /**
+   * Handles a client hook event (`["h", componentId, eventName, payload]`,
+   * sent by `this.pushEvent()` inside a client hook). It takes exactly the
+   * same path as a DOM event: the connection must have joined the component,
+   * `eventName` must be an allowlisted handler (`@Event()`, `static events`
+   * or `this.on()`), and it runs in the component's event queue followed by
+   * a re-render and patch. The handler receives the hook's payload as-is
+   * (any JSON value; `null` arrives as `{}`).
+   */
+  handleHookEvent(
+    connectionId: string,
+    componentId: string,
+    eventName: string,
+    payload: unknown
+  ): Promise<void> {
+    return this.handleClientEvent(connectionId, componentId, eventName, payload as EventPayload);
+  }
+
+  /** Wires `LiveView.pushEvent()` of a component to this server. */
+  private attachHookPushSink(component: LiveView): void {
+    const componentId = component.getComponentId();
+    component._setHookPushSink((name, payload) => this.pushHookEvent(componentId, name, payload));
+  }
+
+  /**
+   * Sends `["h", componentId, name, payload]` to the connection that joined
+   * the component. While one of the component's events is being handled the
+   * push is held back and sent right after that event's patch frame. A push
+   * for a component that is not joined (before the first join, or while its
+   * client is reconnecting) is dropped: render initial widget data into the
+   * HTML instead.
+   */
+  private pushHookEvent(componentId: string, name: string, payload: unknown): void {
+    if (typeof name !== 'string' || name === '') {
+      throw new Error('pushEvent: event name must be a non-empty string');
+    }
+    const frame = encodeHookFrame(componentId, name, payload);
+    const buffer = this.hookPushBuffers.get(componentId);
+    if (buffer) {
+      buffer.push(frame);
+      return;
+    }
+    const connectionId = this.componentConnection.get(componentId);
+    if (connectionId !== undefined) this.send(connectionId, frame);
+  }
+
+  /** Runs one queued event, then flushes the hook pushes it made. */
+  private async withHookPushBuffer(componentId: string, run: () => Promise<void>): Promise<void> {
+    const buffer: string[] = [];
+    this.hookPushBuffers.set(componentId, buffer);
+    try {
+      await run();
+    } finally {
+      if (this.hookPushBuffers.get(componentId) === buffer) {
+        this.hookPushBuffers.delete(componentId);
+      }
+      const connectionId = this.componentConnection.get(componentId);
+      if (connectionId !== undefined) {
+        for (const frame of buffer) this.send(connectionId, frame);
+      }
+    }
   }
 
   /**
@@ -407,6 +484,9 @@ export class LiveTSServer {
           }
         });
         return;
+      case 'h':
+        await this.handleHookEvent(connectionId, frame.componentId, frame.eventName, frame.payload);
+        return;
     }
   }
 
@@ -477,6 +557,7 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     this.activeComponents.delete(componentId);
     this.eventQueues.delete(componentId);
+    this.hookPushBuffers.delete(componentId);
     try {
       this.deleteCachedHtml(componentId);
     } catch {

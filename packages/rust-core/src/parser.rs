@@ -3,6 +3,7 @@
 //! Every frame is a JSON array decoded with `serde_json`:
 //! - `["e", componentId, eventName, value, checked, tagName]`
 //! - `["j", componentId, joinToken]`
+//! - `["h", componentId, eventName, payload]` (client hook event)
 //! - `["p"]`
 
 use crate::types::*;
@@ -49,6 +50,11 @@ impl EventParser {
             ("j", 3) => Ok(ClientFrame::Join {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 token: str_field(&parts[2], "token")?,
+            }),
+            ("h", 4) => Ok(ClientFrame::Hook {
+                component_id: non_empty_str(&parts[1], "componentId")?,
+                event_name: non_empty_str(&parts[2], "eventName")?,
+                payload: parts[3].clone(),
             }),
             (kind, len) => Err(LiveTSError::InvalidInput(format!(
                 "Unknown frame kind '{}' with {} elements",
@@ -144,6 +150,40 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_hook_frame() {
+        let parser = EventParser::new();
+        let payload = serde_json::json!({"x": [1, 2.5, null], "s": "a|\"b\"", "ok": true});
+        let frame = serde_json::json!(["h", ID, "point", payload]).to_string();
+        assert_eq!(
+            parser.parse_frame(&frame).unwrap(),
+            ClientFrame::Hook {
+                component_id: ID.to_string(),
+                event_name: "point".to_string(),
+                payload: payload.clone(),
+            }
+        );
+        let json = serde_json::to_value(parser.parse_frame(&frame).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "h",
+                "componentId": ID,
+                "eventName": "point",
+                "payload": payload
+            })
+        );
+        // Any JSON value is a valid payload, including null and scalars.
+        for p in ["null", "1", "\"s\"", "[]"] {
+            let frame = format!(r#"["h","{}","evt",{}]"#, ID, p);
+            assert!(
+                parser.parse_frame(&frame).is_ok(),
+                "should accept {}",
+                frame
+            );
+        }
+    }
+
+    #[test]
     fn test_ping_message() {
         let parser = EventParser::new();
         assert!(parser.is_ping(r#"["p"]"#));
@@ -168,6 +208,11 @@ mod tests {
             r#"["e","id","click","","1","button"]"#,
             r#"["j","id"]"#,
             r#"["j","",""]"#,
+            r#"["h","id","evt"]"#,
+            r#"["h","","evt",1]"#,
+            r#"["h","id","",1]"#,
+            r#"["h","id",5,1]"#,
+            r#"["h","id","evt",1,2]"#,
         ];
         for frame in invalid {
             assert!(

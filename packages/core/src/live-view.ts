@@ -30,6 +30,7 @@ export abstract class LiveView {
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
   private joinToken?: string;
+  private hookPushSink?: (name: string, payload: unknown) => void;
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -181,6 +182,26 @@ export abstract class LiveView {
    */
   protected off(event: string): void {
     this.eventHandlers.delete(event);
+  }
+
+  // ===== Client hooks (JS interop) =====
+
+  /**
+   * Pushes an event to this component's client hooks: every hook instance in
+   * the component that called `this.handleEvent(name, cb)` gets `cb(payload)`.
+   * Sent as `["h", componentId, name, payload]`; `payload` must be
+   * JSON-serializable. A push made while an event handler runs is delivered
+   * after that event's patches. If the component is not currently joined by
+   * a client (e.g. during `mount()` or while reconnecting) the push is
+   * dropped.
+   */
+  protected pushEvent(name: string, payload?: unknown): void {
+    this.hookPushSink?.(name, payload);
+  }
+
+  /** Sets where `pushEvent` sends to (internal use, set by the server). */
+  _setHookPushSink(sink: (name: string, payload: unknown) => void): void {
+    this.hookPushSink = sink;
   }
 
   // ===== Component Lifecycle Management =====

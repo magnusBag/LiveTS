@@ -3,6 +3,7 @@ import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
+import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -24,6 +25,14 @@ server.registerComponent('/', CounterComponent, {
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+server.registerComponent('/fixtures/hooks', HooksFixture, {
+  title: 'Hooks fixture',
+  scripts: ['/fixtures/hooks.js']
+});
+app.get('/fixtures/hooks.js', c => {
+  c.header('Content-Type', 'application/javascript');
+  return c.body(HOOKS_FIXTURE_SCRIPT);
+});
 
 // Start the Hono server
 serve({

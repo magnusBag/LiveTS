@@ -60,6 +60,18 @@
 //! parent gets one `h`. Elements that mix non-whitespace text with element
 //! children are diffed child by child when their text and shape are
 //! unchanged, otherwise they get one `h`.
+//!
+//! # Ignore regions
+//!
+//! An element rendered with `ts-update="ignore"` on both sides owns its
+//! children: no patch is ever emitted inside it, so DOM that client-side
+//! code (a hook, a chart library) created there survives every re-render.
+//! The element's own attributes are still diffed and patched. It still takes
+//! part in its parent's child matching like any other element, so give it a
+//! stable `id` or `ts-key`; sibling paths are unaffected. If the element
+//! gains or loses `ts-update="ignore"` between renders, or its tag changes,
+//! it is replaced whole (`e`). A replacement of an *ancestor* (`e`, or `h`
+//! when the ancestor's shape changed) re-creates it from the new render too.
 
 use crate::types::*;
 use scraper::{ElementRef, Html, Node};
@@ -67,6 +79,16 @@ use std::collections::HashMap;
 
 /// Attribute that gives a list item a stable identity across renders.
 pub const KEY_ATTR: &str = "ts-key";
+
+/// Attribute that controls how an element's children are updated.
+pub const UPDATE_ATTR: &str = "ts-update";
+
+/// Whether `el` is an ignore region (`ts-update="ignore"`).
+fn is_ignored(el: ElementRef) -> bool {
+    el.value()
+        .attr(UPDATE_ATTR)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("ignore"))
+}
 
 /// HTML differ that produces path-addressed [`DomPatch`]es.
 pub struct HtmlDiffer;
@@ -185,7 +207,8 @@ fn child_path(parent: &str, index: usize) -> String {
 }
 
 fn diff_element(old: ElementRef, new: ElementRef, path: String, out: &mut Vec<DomPatch>) {
-    if old.value().name() != new.value().name() {
+    let ignored = is_ignored(new);
+    if old.value().name() != new.value().name() || is_ignored(old) != ignored {
         out.push(DomPatch::ReplaceElement {
             target: path,
             html: new.html(),
@@ -193,7 +216,9 @@ fn diff_element(old: ElementRef, new: ElementRef, path: String, out: &mut Vec<Do
         return;
     }
     diff_attributes(old, new, &path, out);
-    diff_children(old, new, path, out);
+    if !ignored {
+        diff_children(old, new, path, out);
+    }
 }
 
 fn diff_attributes(old: ElementRef, new: ElementRef, path: &str, out: &mut Vec<DomPatch>) {
@@ -1050,6 +1075,213 @@ mod tests {
         );
     }
 
+    // ----- Ignore regions (ts-update="ignore") ------------------------------
+
+    /// Like `check_roundtrip`, but ignore regions keep their old children:
+    /// compares against `new` with each ignore region's children taken from
+    /// the patched tree, and checks that no patch addresses a node inside one.
+    fn check_roundtrip_ignoring(old: &str, new: &str) -> Vec<DomPatch> {
+        let patches = diff(old, new);
+        let mut tree = parse_root(old, "body");
+        for p in &patches {
+            apply(&mut tree, p);
+        }
+        fn strip(n: &mut VNode) {
+            if let VNode::El { attrs, kids, .. } = n {
+                if attrs
+                    .get(UPDATE_ATTR)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("ignore"))
+                {
+                    kids.clear();
+                } else {
+                    kids.iter_mut().for_each(strip);
+                }
+            }
+        }
+        let mut expected = parse_root(new, "body");
+        strip(&mut tree);
+        strip(&mut expected);
+        assert_eq!(
+            tree, expected,
+            "patches {:#?} did not turn\n{}\ninto\n{}",
+            patches, old, new
+        );
+        patches
+    }
+
+    #[test]
+    fn ignore_region_children_are_never_patched() {
+        let old = wrap(
+            r#"<h1>1</h1><div id="chart" ts-update="ignore"><canvas></canvas><p>old</p></div><p>a</p>"#,
+        );
+        let new = wrap(
+            r#"<h1>2</h1><div id="chart" ts-update="ignore"><span>server</span></div><p>b</p>"#,
+        );
+        let p = check_roundtrip_ignoring(&old, &new);
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::SetText {
+                    target: "0".into(),
+                    text: "2".into()
+                },
+                DomPatch::SetText {
+                    target: "2".into(),
+                    text: "b".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignore_region_text_content_is_not_patched() {
+        let p = diff(
+            &wrap(r#"<div id="w" ts-update="ignore">old</div>"#),
+            &wrap(r#"<div id="w" ts-update="ignore">new</div>"#),
+        );
+        assert!(p.is_empty(), "{:?}", p);
+        // Root-level ignore: nothing inside the component is patched.
+        let p = diff(
+            r#"<div data-livets-id="c1" ts-update="ignore"><p>a</p></div>"#,
+            r#"<div data-livets-id="c1" ts-update="ignore"><p>b</p><p>c</p></div>"#,
+        );
+        assert!(p.is_empty(), "{:?}", p);
+    }
+
+    #[test]
+    fn ignore_region_attributes_are_patched() {
+        let p = diff(
+            &wrap(r#"<div id="w" ts-update="ignore" data-n="1"><i>x</i></div>"#),
+            &wrap(r#"<div id="w" ts-update="ignore" data-n="2"><b>y</b></div>"#),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetAttribute {
+                target: "0".into(),
+                attr: "data-n".into(),
+                value: "2".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn ignore_region_sibling_paths_stay_correct() {
+        // Siblings before the region are inserted/removed/moved; the region
+        // itself is kept, and later siblings are addressed by new index.
+        let old = wrap(
+            r#"<ul><li ts-key="a">a</li><li ts-key="b">b</li></ul><div id="w" ts-update="ignore"><p>1</p><p>2</p></div><section><b>x</b><i>y</i></section>"#,
+        );
+        let new = wrap(
+            r#"<p class="note">hi</p><ul><li ts-key="b">b</li><li ts-key="c">c</li><li ts-key="a">A</li></ul><div id="w" ts-update="ignore"><p>3</p></div><section><b>z</b><i>y</i></section>"#,
+        );
+        let p = check_roundtrip_ignoring(&old, &new);
+        assert!(p.contains(&DomPatch::InsertChild {
+            parent: "".into(),
+            index: 0,
+            html: r#"<p class="note">hi</p>"#.into()
+        }));
+        assert!(p.contains(&DomPatch::SetText {
+            target: "3.0".into(),
+            text: "z".into()
+        }));
+        for patch in &p {
+            let target = match patch {
+                DomPatch::SetText { target, .. }
+                | DomPatch::SetAttribute { target, .. }
+                | DomPatch::RemoveAttribute { target, .. }
+                | DomPatch::SetInnerHtml { target, .. }
+                | DomPatch::ReplaceElement { target, .. }
+                | DomPatch::RemoveElement { target } => target,
+                DomPatch::InsertChild { parent, .. } | DomPatch::MoveChild { parent, .. } => parent,
+            };
+            assert!(
+                target != "2" && !target.starts_with("2."),
+                "patch inside ignore region: {:?}",
+                patch
+            );
+        }
+
+        // The region moves within a keyed list: one move, nothing inside.
+        let old = wrap(
+            r#"<div ts-key="x">x</div><div ts-key="w" ts-update="ignore"><p>1</p></div><div ts-key="y">y</div>"#,
+        );
+        let new = wrap(
+            r#"<div ts-key="w" ts-update="ignore"><p>2</p></div><div ts-key="y">Y</div><div ts-key="x">x</div>"#,
+        );
+        let p = check_roundtrip_ignoring(&old, &new);
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::MoveChild {
+                    parent: "".into(),
+                    from: 1,
+                    to: 0
+                },
+                DomPatch::MoveChild {
+                    parent: "".into(),
+                    from: 2,
+                    to: 1
+                },
+                DomPatch::SetText {
+                    target: "1".into(),
+                    text: "Y".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ignore_region_nested_inside_patched_parent() {
+        let old = wrap(
+            r#"<section class="a"><h2>t</h2><div id="w" ts-update="ignore"><canvas></canvas></div><p>1</p></section>"#,
+        );
+        let new = wrap(
+            r#"<section class="b"><h2>T</h2><div id="w" ts-update="ignore"></div><p>2</p></section>"#,
+        );
+        let p = check_roundtrip_ignoring(&old, &new);
+        assert_eq!(p.len(), 3, "{:?}", p);
+    }
+
+    #[test]
+    fn toggling_ignore_replaces_the_element() {
+        let plain = wrap(r#"<p>a</p><div id="w"><i>server</i></div>"#);
+        let ignored = wrap(r#"<p>a</p><div id="w" ts-update="ignore"><i>server</i></div>"#);
+        let p = check_roundtrip(&plain, &ignored);
+        assert_eq!(
+            p,
+            vec![DomPatch::ReplaceElement {
+                target: "1".into(),
+                html: r#"<div id="w" ts-update="ignore"><i>server</i></div>"#.into()
+            }]
+        );
+        let p = check_roundtrip(&ignored, &plain);
+        assert!(matches!(&p[..], [DomPatch::ReplaceElement { target, .. }] if target == "1"));
+    }
+
+    #[test]
+    fn ignore_value_is_case_and_space_insensitive_and_other_values_diff() {
+        let p = diff(
+            &wrap(r#"<div id="w" ts-update=" Ignore "><i>1</i></div>"#),
+            &wrap(r#"<div id="w" ts-update=" Ignore "><i>2</i></div>"#),
+        );
+        assert!(p.is_empty());
+        let p = check_roundtrip(
+            &wrap(r#"<div id="w" ts-update="replace"><i>1</i></div>"#),
+            &wrap(r#"<div id="w" ts-update="replace"><i>2</i></div>"#),
+        );
+        assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn randomized_roundtrips_with_ignore_regions() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2000 {
+            let old = wrap(&random_tree_with(&mut rng, 3, true, true));
+            let new = wrap(&random_tree_with(&mut rng, 3, true, true));
+            check_roundtrip_ignoring(&old, &new);
+        }
+    }
+
     // ----- Randomized round trips ----------------------------------------------
 
     struct Rng(u64);
@@ -1066,6 +1298,10 @@ mod tests {
     }
 
     fn random_tree(rng: &mut Rng, depth: usize, keyed: bool) -> String {
+        random_tree_with(rng, depth, keyed, false)
+    }
+
+    fn random_tree_with(rng: &mut Rng, depth: usize, keyed: bool, ignore: bool) -> String {
         const TAGS: [&str; 4] = ["div", "span", "p", "li"];
         const TEXTS: [&str; 5] = ["a", "b & c", "<x>", "1", ""];
         let n = rng.below(5);
@@ -1082,8 +1318,11 @@ mod tests {
             if rng.below(4) == 0 {
                 attrs.push_str(" disabled");
             }
+            if ignore && rng.below(4) == 0 {
+                attrs.push_str(r#" ts-update="ignore""#);
+            }
             let body = if depth > 0 && rng.below(2) == 0 {
-                random_tree(rng, depth - 1, keyed)
+                random_tree_with(rng, depth - 1, keyed, ignore)
             } else {
                 TEXTS[rng.below(TEXTS.len())]
                     .replace('&', "&amp;")
