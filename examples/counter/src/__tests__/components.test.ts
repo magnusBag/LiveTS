@@ -71,9 +71,14 @@ describe('CounterComponent', () => {
     await view.event('decrement');
     assert.equal(view.state.count, -5);
 
-    // Invalid steps are ignored
-    await view.event('setStep', { target: { value: 'abc' } });
-    await view.event('setStep', { target: { value: '0' } });
+    // Steps outside the slider's 1..10 are rejected at the boundary by the
+    // payload schema; the handler does not run
+    for (const value of ['abc', '0', '11']) {
+      await assert.rejects(
+        view.event('setStep', { target: { value } }),
+        /CounterComponent: payload of event 'setStep' does not match its schema/
+      );
+    }
     assert.equal(view.state.step, 5);
   });
 

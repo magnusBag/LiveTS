@@ -66,8 +66,11 @@ know the payload's shape. It reads it from the companion
 `schema['~standard'].jsonSchema.input()`, which zod ≥ 4.2 and arktype provide
 (valibot through `@valibot/to-json-schema`). It turns that JSON Schema into
 a fast-check arbitrary. The subset covers `type`, `enum`, `const`, `anyOf`,
-`oneOf`, number bounds, string length, `pattern`, arrays, objects with
-`required` and nullable. A schema without the hook, or one outside the
+`oneOf`, local `$ref`, number bounds and `multipleOf`, string length,
+`pattern` and common formats, arrays and tuples, objects with `required` and
+nullable. Plain strings also draw from a list of edge cases (blank, padded,
+markup, non-ASCII, numeric such as `"11"`), because uniformly random strings
+rarely hit the bugs that matter. A schema without the hook, or one outside the
 subset, gets a clear error that suggests the fix: pass
 `payloads: { setStep: fc.record(...) }` to `explore()`. That override is
 always available.
@@ -94,8 +97,8 @@ caused the problem. Renders whose state object is unchanged are not
 checked again, because `setState` always makes a new object.
 
 Errors are `LiveTSCheckError`s with `kind` set to `payload`, `state`,
-`invariant` or `impure-render`, and with `component`, `event`, `path` and
-`issues` fields. Each message names the component, the event, the failing
+`invariant` or `impure-render`, and with `component`, `event`, `invariant`
+and `issues` (`{ path, message }[]`) fields. Each message names the component, the event, the failing
 path and a one-line fix. The error-codes PR can map each `kind` to an
 `LTS` code without changing call sites.
 
@@ -125,15 +128,19 @@ if (!result.ok) console.log(result.report());   // or: await assertExplore(Count
 
 Each run mounts the component through the real `mount()` path of
 `@magnusbag/livets-testing`, with a fake clock and the real differ. It then
-sends 0..`maxSteps` events, picking among the declared `@Event()` handlers.
+sends 1..`maxSteps` events, picking among the declared `@Event()` handlers.
 Payloads are drawn from each handler's payload schema. A handler without a
 schema gets a `LiveEvent` with an empty value. With `time: { maxMs }`, the
 explorer also mixes in `advanceTime` steps. Any `LiveTSCheckError`, or any
 error a handler throws, counts as a failure. A payload the schema rejects is
 skipped and does not count, because generated payloads can miss
 refinements that JSON Schema cannot express. fast-check then shrinks the
-sequence and its payloads, and the explorer runs the shrunk sequence once
-more to record:
+sequence and its payloads. Shrinking can stop at a local minimum: `deposit 19,
+withdraw 4, withdraw 16` is stuck, because no single removal or smaller value
+keeps it failing, even though `withdraw 1` alone fails too. So the explorer
+then searches for sequences shorter than the best one that break the same
+rule (same check kind and invariant), up to 10 rounds, until it finds none.
+Last, it replays the result once more to record:
 
 ```json
 {
