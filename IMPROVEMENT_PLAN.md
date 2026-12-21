@@ -1,658 +1,170 @@
-# LiveTS Future Improvement Plan
+# LiveTS Improvement Plan
 
-> A comprehensive roadmap for enhancing the LiveTS framework
+What LiveTS can do today, what is left, and in which order. Keep this file in
+step with the code: tick an item only when it is merged on `main`, and link the
+PR.
 
-## 🎯 **Event Handlers We Are Missing**
+_Last reviewed: December 2026 (after PR #5)_
 
-### Currently Supported Events
+---
 
-- ✅ `click`, `input`, `change`, `submit` (basic coverage in connector.ts)
+## Where we are
 
-### Missing Critical Event Handlers
+### Shipped
 
-#### **Form Events**
+| Area                     | What exists                                                                                                                                  | Where                                                    |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Rendering and diffing    | html5ever tree diff in Rust; keyed children via `ts-key`, else `id`, else tag position                                                       | `packages/rust-core/src/differ.rs`                       |
+| Transport                | Rust WebSocket broker, frame parsing in Rust, v2 array protocol, HTML cache in Rust (TS `Map` fallback)                                      | `broker.rs`, `parser.rs`, `cache.rs`, `core/protocol.ts` |
+| Events                   | `click`, `input`, `change`, `submit` delegated on `document`                                                                                 | `client/src/connector.ts`                                |
+| Event modifiers          | `.prevent`, `.stop`, `.once`                                                                                                                 | `connector.ts`                                           |
+| Rate control             | `ts-debounce="ms"`, `ts-throttle="ms"` (leading + trailing)                                                                                  | `connector.ts`                                           |
+| Security                 | Signed join tokens, handler allowlist (`@Event`, static `events`, `this.on()`), one connection per component                                 | `join-token.ts`, `decorators.ts`, `server.ts`            |
+| Server-initiated updates | `setState` pushes, managed timers, pub/sub (`InMemoryPubSub`, pluggable `PubSubAdapter`)                                                     | `live-view.ts`, `pubsub.ts`                              |
+| JS interop               | Client hooks (mounted/updated/destroyed, `pushEvent`, server → hook pushes), `ts-update="ignore"` regions                                    | `connector.ts`                                           |
+| Navigation               | `ts-nav` links swap views over the open socket; server-side `navigate`                                                                       | `connector.ts`, `server.ts`                              |
+| Loading states           | Event refs and acks, `ts-loading` class, `ts-disable-with`                                                                                   | `connector.ts`, `server.ts`                              |
+| File uploads             | Streamed HTTP uploads tied to a component                                                                                                    | `core/src/uploads.ts`                                    |
+| Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub               | `server.ts`, `state-store.ts`                            |
+| Type safety              | `strict` TypeScript in core                                                                                                                  | `packages/core/tsconfig.json`                            |
+| Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI | `.github/workflows/ci.yml`                               |
+| Benchmarks               | Reproducible suite: round trip, throughput, diff, render                                                                                     | `bench/`, `bench/RESULTS.md`                             |
 
-- `focus` - Element gains focus
-- `blur` - Element loses focus
-- `reset` - Form is reset
-- `invalid` - Form validation fails
+Current numbers (Ryzen 7 5800H, loopback, see `bench/RESULTS.md`): event round
+trip p50 0.15 ms, ~13,800 events/s per Node process, 1000-row list diff 1.6 ms,
+counter patch frame 65 B.
 
-#### **Keyboard Events**
+### Known gaps in what is shipped
 
-- `keydown` - Key is pressed down
-- `keyup` - Key is released
-- `keypress` - Key produces a character (deprecated but still used)
+- **`.stop` is likely a no-op.** Every listener sits on `document`, and only the
+  closest `ts-on:` binding fires, so stopping propagation at `document` changes
+  nothing. Either define what it should mean (stop the search for outer
+  bindings? stop the native event before page scripts see it?) or remove it.
+- **No `.capture`.** It needs the listener registered in the capture phase.
+- **The client has no unit tests.** It is covered only through e2e.
+- **Error reporting is `console.error`.** Handler, render and recovery errors are
+  logged on the server; the browser gets nothing it can show.
 
-#### **Mouse Events**
+---
 
-- `mouseenter` - Mouse enters element
-- `mouseleave` - Mouse leaves element
-- `mousedown` - Mouse button pressed
-- `mouseup` - Mouse button released
-- `mouseover` - Mouse moves over element
-- `mouseout` - Mouse moves away from element
-- `contextmenu` - Right-click context menu
+## Next up
 
-#### **Touch Events** (Mobile Support)
+Ordered by value for the effort. Each item should be one PR with tests.
 
-- `touchstart` - Touch begins
-- `touchend` - Touch ends
-- `touchmove` - Touch moves
-- `touchcancel` - Touch is interrupted
+### 1. More events
 
-#### **Drag & Drop**
+Today only four event types are delegated (`DELEGATED_EVENTS` in
+`connector.ts`). Add, in this order:
 
-- `dragstart` - Drag operation begins
-- `dragend` - Drag operation ends
-- `dragover` - Element is being dragged over
-- `drop` - Element is dropped
-- `dragenter` - Dragged element enters drop zone
-- `dragleave` - Dragged element leaves drop zone
+1. **Keyboard:** `keydown`, `keyup`. These bubble, so add them to the
+   delegated list. Send `key` (and modifier state) with the event.
+2. **Focus:** `focus` and `blur` don't bubble. Listen for `focusin` / `focusout`
+   (or `focus`/`blur` in the capture phase) and map them back to
+   `ts-on:focus` / `ts-on:blur`.
+3. **Pointer, as needed:** `mouseenter`/`mouseleave` don't bubble and fire
+   often. Only add them with throttling by default, or leave them to client
+   hooks.
 
-#### **Window/Document Events**
+Leave touch, drag-and-drop, clipboard, media and window events to client hooks
+unless a real app needs them. Every delegated event costs a listener and,
+if bound, a round trip.
 
-- `resize` - Window is resized
-- `scroll` - Element is scrolled
-- `load` - Resource has loaded
-- `unload` - Page is unloading
+**Done when:** e2e covers a keyboard and a focus binding; the README event table
+lists every supported type.
 
-#### **Clipboard Events**
-
-- `copy` - Content is copied
-- `paste` - Content is pasted
-- `cut` - Content is cut
-
-#### **Media Events**
-
-- `play` - Media starts playing
-- `pause` - Media is paused
-- `ended` - Media playback ends
-- `volumechange` - Volume changes
-
-### Event Handler Enhancements Needed
-
-#### **Event Modifiers** (Vue.js inspired)
+### 2. Key and capture modifiers
 
 ```html
-<!-- Prevent default behavior -->
-<form ts-on:submit.prevent="handleSubmit">
-  <!-- Stop event propagation -->
-  <button ts-on:click.stop="handleClick">
-    <!-- Execute only once -->
-    <button ts-on:click.once="handleOneTime">
-      <!-- Capture phase -->
-      <div ts-on:click.capture="handleCapture"></div>
-    </button>
-  </button>
-</form>
+<input ts-on:keydown.enter="search" />
+<input ts-on:keydown.escape="clear" />
+<input ts-on:keydown.ctrl.enter="submit" />
+<div ts-on:click.capture="track"></div>
 ```
 
-#### **Key Modifiers**
+- Key filters: `.enter`, `.escape`, `.space`, `.tab`, arrow keys; system
+  modifiers `.ctrl`, `.shift`, `.alt`, `.meta`. Filter on the client so
+  non-matching keys never reach the server.
+- `.capture` (see gaps above), and settle what `.stop` means.
 
-```html
-<!-- Key combinations -->
-<input ts-on:keydown.ctrl.enter="handleSubmit" />
-<input ts-on:keydown.shift.tab="handleShiftTab" />
-<input ts-on:keydown.alt.f4="handleClose" />
-<input ts-on:keydown.meta.s="handleSave" />
+### 3. Errors you can see in development
 
-<!-- Specific keys -->
-<input ts-on:keydown.enter="handleEnter" />
-<input ts-on:keydown.escape="handleEscape" />
-<input ts-on:keydown.space="handleSpace" />
+- A `dev` option on `LiveTSServer` (default from `NODE_ENV`).
+- In dev, send handler and render errors to the browser (component, event,
+  message, server stack) and show them in an overlay. In production, send
+  nothing beyond a generic failure.
+- Clear errors for the common mistakes: a `ts-on:` handler that isn't
+  allowlisted, an unknown component on join, a render that throws.
+
+### 4. Client unit tests
+
+Add a DOM test runner (e.g. `happy-dom` with `node --test`) for patch
+application, binding lookup, modifiers, debounce/throttle and hooks. Run it in
+CI next to the core tests.
+
+### 5. Component testing helpers
+
+A small `@magnusbag/livets-testing` package so apps can test components without
+a browser:
+
+```typescript
+const view = await mount(Counter, { count: 0 });
+await view.event('increment');
+expect(view.html()).toContain('1');
 ```
 
-#### **Debouncing/Throttling**
+It drives the real `LiveView` lifecycle and diff, so tests see the same output
+the client would.
 
-```html
-<!-- Debounce input events -->
-<input ts-on:input.debounce="500" ts-on:input="handleSearch" />
+### 6. Project scaffolding
 
-<!-- Throttle scroll events -->
-<div ts-on:scroll.throttle="100" ts-on:scroll="handleScroll"></div>
-```
+`npm create livets` with one or two templates (the counter, and a page with
+navigation and pub/sub). Skip `generate component` until people ask for it.
 
 ---
 
-## 🚀 **Developer Experience Improvements**
+## Later
 
-### Current State Analysis
+Worth doing, but not before the items above. Start each with a short design
+note in an issue.
 
-- ✅ Basic TypeScript support
-- ✅ Minimal build tooling (tsc, cargo)
-- ❌ Limited debugging capabilities
-- ❌ No hot reload for components
-- ❌ No development tools
-- ❌ Basic error messages
+**Developer experience**
 
-### Priority DX Improvements
+- Dev server that restarts on change and reconnects clients (the drain and
+  recovery path already makes this cheap). Full HMR with state kept is a
+  bigger step and depends on state persistence.
+- VS Code support for `ts-on:` and other `ts-*` attributes (completion,
+  go to handler).
+- DevTools panel: component list, state, WebSocket frames.
 
-#### **1. Development Tools**
+**Performance**
 
-- **LiveTS DevTools Browser Extension**
-  - Component tree inspector
-  - Real-time state viewer
-  - Event flow visualization
-  - WebSocket message inspector
-  - Performance profiler for renders
-  - Time-travel debugging capabilities
+- Skip render when state is unchanged (shallow compare on `setState`).
+- Batch several patches for one component in the same tick into one frame.
+- Move diffing off the main JS thread for large components (worker or async
+  napi task). The README already notes diffs block the event loop.
 
-#### **2. Hot Module Replacement (HMR)**
+**Components and state**
 
-- Live component updates without losing state
-- CSS hot-reloading for styling changes
-- Template hot-reloading for markup changes
-- Rust core hot-reloading (challenging but valuable)
+- Child components / composition (slots).
+- Shared stores across components on one connection.
+- Presence on top of pub/sub.
 
-#### **3. Enhanced Error Handling & Debugging**
+**Production**
 
-- Detailed error messages with component stack traces
-- Source maps for Rust core debugging
-- Development vs production error modes
-- Better TypeScript integration with IDE
-- Runtime type checking in development
+- Rate limiting per connection and per handler.
+- Input validation helpers for event payloads (schema in, typed payload out).
+- Metrics hooks: event latency, render time, diff size, connection count.
 
-#### **4. CLI & Scaffolding Tools**
+## Not planned
 
-```bash
-# Project initialization
-livets create my-app --template=basic|chat|dashboard
+Dropped from the earlier plan because they don't fit a server-rendered
+framework or are better left to the app:
 
-# Component generation
-livets generate component MyComponent
-livets generate component Chat --with-state --with-pubsub
-
-# Development utilities
-livets dev --port=3000 --hot-reload
-livets build --optimize --target=production
-livets test --coverage --watch
-```
-
-#### **5. IDE Integration**
-
-- **VS Code Extension** with:
-  - Syntax highlighting for `ts-on:` attributes
-  - Autocomplete for event handlers and component methods
-  - Template string highlighting and validation
-  - Go-to-definition for component methods
-  - Snippets for common patterns
-  - Integrated debugging experience
-
-#### **6. Improved Development Server**
-
-- File watching with intelligent rebuilds
-- Better error overlay in browser
-- Development middleware for debugging
-- Mock WebSocket server for testing
-
----
-
-## ⚡ **Performance Optimizations**
-
-### Current Performance State
-
-- ✅ Rust-powered HTML diffing
-- ✅ Compact WebSocket message format
-- ✅ Basic event delegation
-- ✅ **NEW: Rust-native event parsing (Phase 1)**
-- ✅ **NEW: Rust component HTML cache (Phase 2)**
-- ✅ **NEW: Optimized FFI crossings (reduced from 4 to 1 per event)**
-- ❌ Limited advanced caching strategies
-- ❌ No memoization
-- ❌ No component-level optimizations
-
-### 🚀 **IMPLEMENTED: Major Performance Optimizations**
-
-#### **Phase 1: Rust-Native Event Parsing**
-
-- **✅ Implemented**: Event parsing moved from Node.js to Rust core
-- **Impact**: Eliminates 2 FFI crossings per event
-- **Benefits**:
-  - Ultra-fast compact event format parsing: `"e|shortId|eventName|value|checked|tagName"`
-  - Optimized JSON event parsing with regex fast-path
-  - Automatic ping message detection without parsing overhead
-
-#### **Phase 2: Rust Component HTML Cache**
-
-- **✅ Implemented**: Component HTML cache moved to Rust
-- **Impact**: Reduces FFI crossings from 4 to 1 per event
-- **Benefits**:
-  - Component state cached in Rust with LRU eviction
-  - HTML diffing happens entirely in Rust
-  - Only business logic requires TypeScript callback
-  - Massive reduction in data serialization overhead
-
-#### **Current Optimized Event Flow**
-
-```
-Event → Rust Parse → Rust Cache Lookup → 1 FFI (TypeScript logic) → Rust Diff → Rust Response
-```
-
-**Previous**: 4 FFI crossings per event  
-**Current**: 1 FFI crossing per event  
-**Performance Gain**: ~75% reduction in cross-language overhead
-
-### Performance Enhancement Opportunities
-
-#### **1. Advanced Diffing Optimizations**
-
-- **Virtual DOM-like Keying System**
-  ```html
-  <!-- Enable efficient list updates -->
-  <div ts-key="user.id" ts-for="user in users">{{user.name}}</div>
-  ```
-- **Memoization of Expensive Computations**
-  ```typescript
-  class MyComponent extends LiveView {
-    @Memoized(['users', 'filter'])
-    getFilteredUsers() {
-      return this.expensiveFilter(this.state.users, this.state.filter);
-    }
-  }
-  ```
-- **Component-level Render Skipping**
-  - Skip renders when state hasn't meaningfully changed
-  - Smart dependency tracking
-  - shouldComponentUpdate equivalent
-
-#### **2. Network & Transmission Optimizations**
-
-- **Binary Protocol** instead of JSON for WebSocket messages
-- **Message Batching** for multiple rapid updates within same frame
-- **Advanced Compression** algorithms optimized for HTML patches
-- **WebSocket Connection Pooling** for multi-tab scenarios
-- **Adaptive Quality** - reduce update frequency under high load
-
-#### **3. Memory Management**
-
-- **Component Instance Pooling** and reuse
-- **Automatic Cleanup** of disconnected components
-- **Memory Leak Detection** in development mode
-- **Smart Garbage Collection** hints
-- **Weak References** for large objects
-
-#### **4. Caching Strategies**
-
-- **Server-side Component Render Caching**
-  ```typescript
-  class ExpensiveComponent extends LiveView {
-    @Cache({ ttl: 60000, key: 'userId' })
-    render() {
-      return this.expensiveRender();
-    }
-  }
-  ```
-- **Client-side Template Caching**
-- **Intelligent Cache Invalidation**
-- **CDN Integration** for static assets
-
-#### **5. Bundle Optimization**
-
-- **Tree-shaking** for unused event handlers
-- **Dynamic Imports** for large components
-- **Code Splitting** at component level
-- **Runtime Bundle Analysis**
-
----
-
-## 🧪 **Testing Framework & Quality Assurance**
-
-### Current Testing State
-
-- ✅ Rust unit tests only
-- ❌ No component testing utilities
-- ❌ No integration test framework
-- ❌ No end-to-end testing
-
-### Comprehensive Testing Strategy
-
-#### **1. Component Testing Framework**
-
-```typescript
-import { render, fireEvent, waitFor } from '@livets/testing';
-import { CounterComponent } from './counter-component';
-
-describe('CounterComponent', () => {
-  test('increments count on button click', async () => {
-    const component = render(CounterComponent, { count: 0 });
-
-    await fireEvent.click(component.getByText('+1'));
-
-    expect(component.getByTestId('count')).toHaveTextContent('1');
-  });
-
-  test('handles async state updates', async () => {
-    const component = render(CounterComponent);
-
-    fireEvent.click(component.getByText('Async Increment'));
-
-    await waitFor(() => {
-      expect(component.getByTestId('count')).toHaveTextContent('1');
-    });
-  });
-
-  test('maintains state across re-renders', () => {
-    const component = render(CounterComponent, { count: 5 });
-
-    component.rerender({ step: 2 });
-
-    expect(component.getByTestId('count')).toHaveTextContent('5');
-  });
-});
-```
-
-#### **2. Integration Testing Tools**
-
-- **End-to-end WebSocket Testing**
-- **Multi-component Interaction Testing**
-- **Real Browser Testing** with Playwright/Puppeteer
-- **Performance Regression Testing**
-- **Load Testing Utilities**
-
-#### **3. Development Testing Features**
-
-- **Component Snapshot Testing**
-- **State Mutation Testing**
-- **Event Handler Coverage Analysis**
-- **Memory Leak Testing**
-- **Visual Regression Testing**
-
----
-
-## 📚 **Other Critical Improvements**
-
-### **1. Framework Ecosystem Integration**
-
-#### **CSS Framework Integrations**
-
-```typescript
-// First-class Tailwind utilities
-import { tw } from '@livets/tailwind';
-
-class MyComponent extends LiveView {
-  render() {
-    return html`
-      <div class="${tw('bg-blue-500 hover:bg-blue-600 transition-colors')}">
-        Styled with Tailwind
-      </div>
-    `;
-  }
-}
-```
-
-#### **Authentication Patterns**
-
-```typescript
-import { withAuth } from '@livets/auth';
-
-@withAuth({ roles: ['admin', 'user'] })
-class ProtectedComponent extends LiveView {
-  // Only authenticated users can access
-}
-```
-
-### **2. Advanced Component Features**
-
-#### **Slots & Composition**
-
-```typescript
-class LayoutComponent extends LiveView {
-  render() {
-    return html`
-      <div class="layout">
-        <header>${this.slot('header')}</header>
-        <main>${this.slot('default')}</main>
-        <footer>${this.slot('footer')}</footer>
-      </div>
-    `;
-  }
-}
-```
-
-#### **Refs for Direct DOM Access**
-
-```typescript
-class FocusableComponent extends LiveView {
-  @Ref inputRef!: HTMLInputElement;
-
-  mount() {
-    this.inputRef.focus();
-  }
-
-  render() {
-    return html`<input ref="inputRef" type="text" />`;
-  }
-}
-```
-
-#### **Portals for Rendering Outside Tree**
-
-```typescript
-class ModalComponent extends LiveView {
-  render() {
-    return html`
-      <portal target="body">
-        <div class="modal-overlay">
-          <div class="modal-content">${this.props.children}</div>
-        </div>
-      </portal>
-    `;
-  }
-}
-```
-
-### **3. State Management Enhancements**
-
-#### **Global State Management**
-
-```typescript
-// Store definition
-const userStore = createStore({
-  currentUser: null,
-  preferences: {}
-});
-
-// Component usage
-class HeaderComponent extends LiveView {
-  @UseStore(userStore) userState!: UserState;
-
-  render() {
-    return html` <header>Welcome, ${this.userState.currentUser?.name}!</header> `;
-  }
-}
-```
-
-#### **State Persistence**
-
-```typescript
-class PersistentComponent extends LiveView {
-  @Persistent('localStorage') count = 0;
-  @Persistent('sessionStorage') sessionData = {};
-}
-```
-
-### **4. Routing & Navigation**
-
-#### **Server-Side Routing Integration**
-
-```typescript
-// Route definition
-app.get('/dashboard/:id', c => {
-  return renderLiveView(DashboardComponent, {
-    userId: c.req.param('id')
-  });
-});
-
-// Component with route awareness
-class DashboardComponent extends LiveView {
-  @RouteParam userId!: string;
-  @QueryParam tab?: string;
-}
-```
-
-#### **Client-Side Navigation**
-
-```typescript
-class NavigationComponent extends LiveView {
-  navigateTo(path: string) {
-    this.push('/users/' + this.state.selectedUserId);
-  }
-
-  render() {
-    return html` <button ts-on:click="navigateToProfile">View Profile</button> `;
-  }
-}
-```
-
-### **5. Real-time Features Enhancement**
-
-#### **Presence System**
-
-```typescript
-class ChatComponent extends LiveView {
-  mount() {
-    this.trackPresence('chat-room-1', {
-      name: this.props.userName,
-      avatar: this.props.avatar
-    });
-  }
-
-  render() {
-    const onlineUsers = this.getPresence('chat-room-1');
-    return html`
-      <div class="online-users">
-        ${onlineUsers.map(user => html` <div class="user">${user.name}</div> `)}
-      </div>
-    `;
-  }
-}
-```
-
-#### **Collaborative Editing Primitives**
-
-```typescript
-class CollaborativeEditor extends LiveView {
-  @Collaborative('document-123') content!: string;
-
-  handleTextChange(payload: any) {
-    this.updateCollaborative('content', payload.value, {
-      operation: 'replace',
-      range: [payload.start, payload.end]
-    });
-  }
-}
-```
-
-### **6. Security & Production Readiness**
-
-#### **Built-in Security Features**
-
-```typescript
-class SecureForm extends LiveView {
-  @CSRFProtected
-  handleSubmit(payload: any) {
-    // Automatically validated CSRF token
-  }
-
-  @RateLimit({ requests: 5, window: 60000 })
-  handleAPICall(payload: any) {
-    // Rate limited to 5 requests per minute
-  }
-
-  @ValidateInput(UserSchema)
-  handleUserUpdate(payload: UserInput) {
-    // Input automatically validated and sanitized
-  }
-}
-```
-
-### **7. Monitoring & Observability**
-
-#### **Built-in Metrics Collection**
-
-```typescript
-class MonitoredComponent extends LiveView {
-  @Metric('component.render.time')
-  render() {
-    // Render time automatically tracked
-  }
-
-  @Metric('user.action', { tags: ['button', 'click'] })
-  handleClick() {
-    // Custom metrics collection
-  }
-}
-```
-
----
-
-## 🎯 **Implementation Priority Matrix**
-
-### **Phase 1: Quick Wins (High Impact, Low Effort)**
-
-1. ✅ **Missing Event Handlers** - Add keyboard, mouse, touch events
-2. ✅ **Event Modifiers** - `.prevent`, `.stop`, `.once`, `.capture`
-3. ✅ **Better Error Messages** - Detailed stack traces and debugging info
-4. ✅ **Basic CLI Tools** - Project scaffolding and component generation
-
-### **Phase 2: Major Features (High Impact, High Effort)**
-
-1. 🔄 **LiveTS DevTools Extension** - Component inspection and debugging
-2. 🔄 **Hot Module Replacement** - Live updates without state loss
-3. 🔄 **Component Testing Framework** - Comprehensive testing utilities
-4. 🔄 **Advanced Performance Optimizations** - Memoization, caching, bundling
-
-### **Phase 3: Polish & Ecosystem (Medium Impact, Low Effort)**
-
-1. 📋 **VS Code Extension** - Enhanced IDE integration
-2. 📋 **Documentation & Guides** - Comprehensive developer resources
-3. 📋 **Example Applications** - Real-world use case demonstrations
-4. 📋 **TypeScript Strict Mode** - Enhanced type safety
-
-### **Phase 4: Platform Features (Medium Impact, High Effort)**
-
-1. 📋 **Framework Integrations** - Tailwind, Auth, Database ORMs
-2. 📋 **Routing System** - Client and server-side navigation
-3. 📋 **Global State Management** - Application-level state
-4. 📋 **Security & Production Features** - CSRF, rate limiting, monitoring
-
----
-
-## 📈 **Success Metrics**
-
-### **Developer Experience**
-
-- Time to create first component: < 5 minutes
-- Build time improvement: 50% faster
-- Error resolution time: 75% reduction
-- Learning curve: New developers productive in < 1 day
-
-### **Performance**
-
-- Bundle size: < 50KB gzipped for client
-- Initial render: < 100ms for complex components
-- Update latency: < 16ms for real-time updates
-- Memory usage: < 10MB for typical applications
-
-### **Community & Adoption**
-
-- GitHub stars: 1000+ in first year
-- NPM downloads: 10,000+/month
-- Community contributions: 50+ contributors
-- Production usage: 100+ companies
-
----
-
-## 🤝 **Contributing**
-
-This improvement plan is a living document. Contributions are welcome for:
-
-- **Feature Specifications** - Detailed RFCs for major features
-- **Performance Benchmarks** - Identifying bottlenecks and improvements
-- **Developer Experience** - Usability testing and feedback
-- **Implementation** - Code contributions for planned features
-
----
-
-_Last Updated: December 2024_
-_Next Review: Q1 2025_
+- Binary wire protocol: frames are already small (65 B for a counter); revisit
+  only if benchmarks show JSON parsing as a bottleneck.
+- Client-side template caching, portals, refs (use client hooks), client-side
+  `localStorage` state persistence.
+- `@Memoized` / `@Cache` decorators on `render()`: plain memoization in user
+  code does the same.
+- Tailwind and auth wrappers: LiveTS works with any CSS and sits on Hono, whose
+  middleware already covers auth.
