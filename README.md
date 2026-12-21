@@ -133,23 +133,30 @@ Server-initiated updates (timers, pub/sub) take the same path from
 Every WebSocket frame is a JSON array. You only need this when debugging in the
 browser's network tab; `packages/core/src/protocol.ts` is the reference.
 
-| Direction       | Frame                                         | Meaning                                             |
-| --------------- | --------------------------------------------- | --------------------------------------------------- |
-| client → server | `["j", id, token]`                            | join a rendered component (signed token)            |
-| client → server | `["e", id, event, value, checked, tag, ref?]` | DOM event; `ref` drives loading states              |
-| client → server | `["h", id, event, payload]`                   | event from a client hook                            |
-| client → server | `["l", id]`                                   | leave (navigated away)                              |
-| client → server | `["p"]`                                       | ping                                                |
-| server → client | `["p", id, patches, ref?]`                    | patches, with the ref of the event that caused them |
-| server → client | `["a", id, ref]`                              | event done, nothing to patch                        |
-| server → client | `["h", id, event, payload]`                   | push to client hooks                                |
-| server → client | `["n", {to, kind, replace?}]`                 | navigate (`live` or `full`)                         |
-| server → client | `["d", reconnectWindowMs]`                    | server draining: reconnect, no reload               |
-| server → client | `["r"]`                                       | reload (component unknown and not recoverable)      |
-| server → client | `["x", {kind, componentId, component, ...}]`  | dev only: error for the browser overlay             |
+| Direction       | Frame                                                | Meaning                                                                          |
+| --------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| client → server | `["j", id, token]`                                   | join a rendered component (signed token)                                         |
+| client → server | `["e", id, event, value, checked, tag, ref?, meta?]` | DOM event; `ref` drives loading states, `meta` (keyboard events) carries the key |
+| client → server | `["h", id, event, payload]`                          | event from a client hook                                                         |
+| client → server | `["l", id]`                                          | leave (navigated away)                                                           |
+| client → server | `["p"]`                                              | ping                                                                             |
+| server → client | `["p", id, patches, ref?]`                           | patches, with the ref of the event that caused them                              |
+| server → client | `["a", id, ref]`                                     | event done, nothing to patch                                                     |
+| server → client | `["h", id, event, payload]`                          | push to client hooks                                                             |
+| server → client | `["n", {to, kind, replace?}]`                        | navigate (`live` or `full`)                                                      |
+| server → client | `["d", reconnectWindowMs]`                           | server draining: reconnect, no reload                                            |
+| server → client | `["r"]`                                              | reload (component unknown and not recoverable)                                   |
+| server → client | `["x", {kind, componentId, component, ...}]`         | dev only: error for the browser overlay                                          |
+
+`meta` is optional and only valid after a `ref`: an object
+`{key, ctrlKey?, shiftKey?, altKey?, metaKey?}` (missing modifiers mean
+`false`, unknown fields are ignored). The client sends it for `keydown` and
+`keyup` only, so frames for other events keep the 7-element shape older
+servers accept.
 
 A patch is `[op, target, ...args]`, where `target` is the path of element-child
-indices from the component root (`""` is the root): `t` text, `a` set
+indices from the component root (`""` is the root; see [Templates](#one-root-element-or-a-wrapper)
+for what the root is): `t` text, `a` set
 attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
 `i` `[parent, index, html]` insert, `x` remove, `m` `[parent, from, to]` move.
 
@@ -217,6 +224,37 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 `classNames` accepts strings, `{ className: condition }` objects and nested arrays, and skips falsy values.
 
+#### One root element, or a wrapper
+
+Patches address elements by path from the component root, so every component
+has exactly one root element:
+
+- When `render()` returns **one element** (whitespace and comments around it
+  are fine), that element is the root: it gets `data-livets-id` and nothing
+  is added to your markup.
+- Otherwise (**several top-level elements**, text only, text next to an
+  element, or nothing), LiveTS wraps the output in
+  `<div data-livets-id="…" data-livets-root style="display:contents">`. The
+  wrapper takes no box of its own, so `<nav>…</nav><main>…</main>` lays out
+  as if both were direct children of the parent, and both update.
+
+```typescript
+render(): string {
+  // Two roots: wrapped, both <nav> and <main> are patched.
+  return html`<nav>${this.state.page}</nav><main>${this.state.count}</main>`;
+}
+```
+
+A component can switch between one root and several from render to render;
+the root is then replaced (`["e", "", html]`), so client state inside it
+(focus, hook-created DOM) starts over. Things to know about the wrapper:
+
+- CSS that relies on the exact parent, such as `body > nav` or `.grid > *`,
+  sees the wrapper as the parent. Render one element when that matters.
+- Use one root element where a `<div>` is not allowed, for example a
+  component that renders table rows: put the `<tr>`s in a `<tbody>`.
+- `ts-update="ignore"` and hooks go on your own elements, never the wrapper.
+
 ### State Management
 
 - Components manage their own state with `setState()`
@@ -234,7 +272,92 @@ Use `ts-on:` attributes to bind events:
 <a href="/x" ts-on:click.prevent="open">Open</a>
 ```
 
-Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+Supported events:
+
+| Binding         | Fires on                                  | Extra payload fields                              |
+| --------------- | ----------------------------------------- | ------------------------------------------------- |
+| `ts-on:click`   | `click`                                   |                                                   |
+| `ts-on:input`   | `input` (every change of a field's value) |                                                   |
+| `ts-on:change`  | `change` (committed value)                |                                                   |
+| `ts-on:submit`  | `submit` (always prevents the default)    |                                                   |
+| `ts-on:keydown` | `keydown`                                 | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:keyup`   | `keyup`                                   | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:focus`   | the element itself gaining focus          |                                                   |
+| `ts-on:blur`    | the element itself losing focus           |                                                   |
+
+Every handler gets `payload.type` (the handler name) and `payload.target`
+(`tagName`, `value`, `checked` of the bound element). Keyboard handlers also
+get the pressed `key` (as in `KeyboardEvent.key`, e.g. `"a"`, `"Enter"`,
+`"Escape"`) and the modifier state:
+
+```typescript
+// <input ts-on:keydown="keydown" />
+@Event() keydown(payload: any) {
+  if (payload.key === 'Enter' && !payload.shiftKey) this.search(payload.target.value);
+}
+```
+
+`keydown` fires before the key changes the field, so `payload.target.value`
+is the value before that key. Like the other events, keyboard bindings are
+found from the event target upwards, so a binding on a container hears keys
+typed in any field inside it. `focus` and `blur` don't bubble in the DOM, and
+their bindings only match the element that gained or lost focus (the client
+listens for `focusin`/`focusout` to delegate them).
+
+#### Event modifiers
+
+Modifiers follow the event name, dot-separated, in any order:
+
+```html
+<input ts-on:keydown.enter="search" ts-on:keydown.escape="clear" />
+<textarea ts-on:keydown.ctrl.enter="submit"></textarea>
+<input ts-on:keydown.shift.s.exact="saveAs" />
+<div ts-on:click.capture="track">...</div>
+<a href="/x" ts-on:click.prevent.once="open">Open</a>
+```
+
+| Modifier                             | Effect                                                                                       |
+| ------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `.prevent`                           | `preventDefault()` (`submit` always prevents the default)                                    |
+| `.once`                              | fire once, then the binding is removed until the server renders it again                     |
+| `.ctrl`, `.shift`, `.alt`, `.meta`   | only while that key is held (keyboard and mouse events)                                      |
+| `.exact`                             | no system modifier other than the listed ones may be held (`.enter.exact`: Enter on its own) |
+| key filters (`keydown`/`keyup` only) | only for that key; see below                                                                 |
+| `.capture`                           | fire in the capture phase: before any binding on elements inside, outermost first            |
+| `.stop`                              | after this binding, no other LiveTS binding fires for the event; see below                   |
+
+**Key filters** compare with `KeyboardEvent.key`, ignoring case: `.enter`,
+`.escape`, `.tab`, `.backspace`, `.delete`, `.f1`, `.pageup`, a single letter
+or digit (`.s`, `.k`, `.1`; `.s` also matches `S` with Shift held), plus the
+aliases `.space`, `.up`, `.down`, `.left`, `.right`, `.esc`, `.del`. Several
+key filters on one binding match any of them (`.enter.tab`). Filtering happens
+in the browser: a key that matches no binding is never sent to the server.
+
+System modifiers are a minimum, as in Vue: `ts-on:keydown.ctrl.enter` also
+fires for Ctrl+Shift+Enter, and `ts-on:keydown.enter` also fires for
+Ctrl+Enter. Add `.exact` to rule out other held modifiers.
+
+**Which bindings fire.** An element may carry several bindings for the same
+event (`ts-on:keydown.enter` and `ts-on:keydown.escape`); each one whose
+filters match fires, in attribute order. For one DOM event, LiveTS fires:
+
+1. `.capture` bindings on the target and its ancestors, outermost first;
+2. then the bindings of the _closest_ element, from the target upwards, that
+   has a matching (non-capture) binding. Outer elements' bindings don't fire
+   too, so a button inside a clickable row only triggers the button. A
+   filtered-out binding doesn't count: with `ts-on:keydown.enter` on a field
+   and `ts-on:keydown` on its form, Enter goes to the field and other keys to
+   the form.
+
+`.stop` ends this list after its binding, and calls `stopPropagation()` on the
+DOM event in the phase the binding fired in. On a `.capture` binding that
+means the event never reaches the elements inside: no bubble binding fires and
+the page's own listeners in there don't see it (nor do `ts-nav` links or
+`ts-upload` inputs inside). On a normal binding, which is already the last to
+fire, it only keeps the event from listeners on `window`.
+
+Mouse movement, touch, drag, clipboard and media events are not delegated;
+use a [client hook](#client-hooks-js-interop) for those.
 
 ### Server-initiated updates
 

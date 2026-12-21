@@ -992,7 +992,9 @@ export class LiveTSServer {
               value: frame.value,
               checked: frame.checked,
               dataset: {}
-            }
+            },
+            // Keyboard events: key and modifier state, as on a DOM KeyboardEvent
+            ...frame.meta
           },
           frame.ref
         );

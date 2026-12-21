@@ -5,6 +5,7 @@
 import { randomUUID } from 'crypto';
 import { escapeHtml } from './utils';
 import { getDecoratedEventMethod } from './decorators';
+import { singleRootTagEnd } from './root-shape';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import {
   resolveUploadConfig,
@@ -37,6 +38,12 @@ const RESERVED_EVENT_NAMES = new Set([
 ]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
+
+/**
+ * Attributes of the container that wraps a render which is not exactly one
+ * element. `display:contents` keeps the wrapper out of layout.
+ */
+export const ROOT_WRAPPER_ATTRS = 'data-livets-root style="display:contents"';
 
 /**
  * What a component needs from the server that renders it (internal; set by
@@ -620,26 +627,31 @@ export abstract class LiveView {
   }
 
   /**
-   * Wraps the rendered HTML with component identification
+   * Marks the rendered HTML as this component's root.
+   *
+   * Patches address elements by path from one root element, so a component
+   * must have exactly one. When render() returns a single element, the id
+   * goes on that element. Otherwise (several top-level elements, text, or
+   * nothing) the output is wrapped in a framework-owned
+   * `<div data-livets-root style="display:contents">`, which takes no box of
+   * its own, so its children lay out as if they were direct children of the
+   * component's parent.
    */
   private wrapWithComponentId(html: string): string {
-    // Add data attributes to identify this component (values are always escaped)
+    // Values are always escaped.
     let attrs = ` data-livets-id="${escapeHtml(this.componentId)}"`;
     if (this.joinToken) {
       attrs += ` data-livets-token="${escapeHtml(this.joinToken)}"`;
     }
 
-    // Handle leading whitespace by finding the first tag
-    const rootTag = /^(\s*)<(\w+)([^>]*)>/;
-    if (!rootTag.test(html)) {
-      return `<div${attrs}>${html}</div>`;
+    const tagEnd = singleRootTagEnd(html);
+    if (tagEnd === -1) {
+      return `<div${attrs} ${ROOT_WRAPPER_ATTRS}>${html}</div>`;
     }
-    // Function replacer so '$' sequences in values are never interpreted
-    return html.replace(rootTag, (_m, ws, tag, rest: string) =>
-      rest.endsWith('/')
-        ? `${ws}<${tag}${rest.slice(0, -1)}${attrs} />`
-        : `${ws}<${tag}${rest}${attrs}>`
-    );
+    const selfClosing = html[tagEnd - 1] === '/';
+    return selfClosing
+      ? `${html.slice(0, tagEnd - 1).trimEnd()}${attrs} />${html.slice(tagEnd + 1)}`
+      : `${html.slice(0, tagEnd)}${attrs}>${html.slice(tagEnd + 1)}`;
   }
 }
 
