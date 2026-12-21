@@ -6,10 +6,12 @@
  */
 
 export { LiveView } from './live-view';
-export type { TimerHandle, LiveViewMember } from './live-view';
+export type { TimerHandle, LiveViewMember, LiveViewHost, LiveViewClock } from './live-view';
 export * from './pubsub';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';
+export { ComponentTaskQueue } from './component-queue';
+export { buildPatchFrame, createRustEngine } from './native';
 export * from './types';
 export * from './decorators';
 export * from './utils';

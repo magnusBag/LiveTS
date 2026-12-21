@@ -1,0 +1,333 @@
+/**
+ * @magnusbag/livets-testing - test LiveTS components without a browser.
+ *
+ *   const view = await mount(Counter, { start: 0 });
+ *   await view.event('increment');
+ *   assert.match(view.html(), />1</);
+ *
+ * A TestView drives the real LiveView lifecycle the way LiveTSServer does:
+ * mount → render, client events through the same allowlist and the same
+ * per-component queue (handler → render → diff), renders requested by
+ * setState outside an event (timers, pub/sub), hook pushes, navigation and
+ * unmount. Patches come from the same differ the server uses (the Rust core
+ * when it is installed). It is test-runner agnostic: failures are thrown as
+ * ordinary errors.
+ */
+
+import {
+  ComponentTaskQueue,
+  InMemoryPubSub,
+  buildPatchFrame,
+  createRustEngine,
+  type ComponentProps,
+  type EventPayload,
+  type LiveView,
+  type LiveViewHost,
+  type LiveViewState,
+  type NavigateFrame,
+  type PubSubAdapter,
+  type WirePatch
+} from '@magnusbag/livets-core';
+import { FakeClock } from './fake-clock';
+
+export { FakeClock } from './fake-clock';
+
+/** A `this.pushEvent(name, payload)` that reached the client. */
+export interface HookPush {
+  name: string;
+  payload: unknown;
+}
+
+export interface MountOptions {
+  /**
+   * Pub/sub adapter for `subscribe`/`broadcast`. Defaults to a new
+   * InMemoryPubSub per view; pass one instance to several views to let them
+   * talk to each other.
+   */
+  pubsub?: PubSubAdapter;
+  /**
+   * 'fake' (default): managed timers (`this.setTimeout`/`this.setInterval`)
+   * only run on `view.advanceTime(ms)`. 'real': they use the global timers.
+   */
+  timers?: 'fake' | 'real';
+}
+
+type ComponentClass<T extends LiveView> = new (props?: ComponentProps) => T;
+
+// The Rust engine's diff is stateless, so one instance serves every view
+let sharedEngine: ReturnType<typeof createRustEngine> | null = null;
+function engine(): ReturnType<typeof createRustEngine> {
+  if (sharedEngine === null) sharedEngine = createRustEngine();
+  return sharedEngine;
+}
+
+/**
+ * Constructs `Component` with `props`, mounts and renders it, and returns a
+ * TestView joined as if a client had connected. Throws whatever `mount()` or
+ * the first `render()` throws.
+ */
+export async function mount<T extends LiveView>(
+  Component: ComponentClass<T>,
+  props: ComponentProps = {},
+  options: MountOptions = {}
+): Promise<TestView<T>> {
+  const view = new TestView(new Component(props), options);
+  await view._mountAndRender();
+  return view;
+}
+
+export class TestView<T extends LiveView = LiveView> {
+  /** The component instance under test. */
+  readonly component: T;
+  /** The fake clock, or undefined with `timers: 'real'`. */
+  readonly clock?: FakeClock;
+  readonly pubsub: PubSubAdapter;
+
+  private readonly componentId: string;
+  private readonly queue = new ComponentTaskQueue();
+  private currentHtml = '';
+  private lastPatches: WirePatch[] = [];
+  private readonly pushes: HookPush[] = [];
+  private readonly navigations: NavigateFrame[] = [];
+  /** Hook pushes made during the running event (sent after its patches). */
+  private pushBuffer?: HookPush[];
+  private joined = false;
+  private inEvent = false;
+  private renderPending = false;
+  private backgroundErrors: unknown[] = [];
+
+  constructor(component: T, options: MountOptions = {}) {
+    this.component = component;
+    this.componentId = component.getComponentId();
+    this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    if ((options.timers ?? 'fake') === 'fake') this.clock = new FakeClock();
+    const host: LiveViewHost = {
+      requestRender: () => this.requestRender(),
+      pubsub: this.pubsub,
+      clock: this.clock
+    };
+    component._attachHost(host);
+    component._setHookPushSink((name, payload) => this.onHookPush(name, payload));
+  }
+
+  /** @internal Used by mount(). */
+  async _mountAndRender(): Promise<void> {
+    await this.component._mount();
+    try {
+      this.currentHtml = this.component._render();
+    } catch (e) {
+      await this.component._unmount().catch(() => {});
+      throw e;
+    }
+    // A navigate()/redirect() from mount() is not sent by the server either
+    this.component._takeNavigation();
+    this.joined = true;
+  }
+
+  // ===== Inspecting =====
+
+  /**
+   * The component's HTML as the client has it now: the root element carries
+   * `data-livets-id`, like the server-rendered page.
+   */
+  html(): string {
+    return this.currentHtml;
+  }
+
+  /** The component's current state (read-only snapshot). */
+  get state(): Readonly<LiveViewState> {
+    return Object.freeze({ ...(this.component as unknown as { state: LiveViewState }).state });
+  }
+
+  /**
+   * Patches sent by the last render (event or server-initiated), as
+   * `[op, target, ...args]` tuples of wire protocol v2. Empty if that render
+   * changed nothing.
+   */
+  patches(): WirePatch[] {
+    return this.lastPatches.map(p => [...p] as WirePatch);
+  }
+
+  /** Every hook push (`this.pushEvent`) the client received, oldest first. */
+  pushed(): HookPush[] {
+    return this.pushes.map(p => ({ ...p }));
+  }
+
+  /** Target of the last `navigate()`/`redirect()`, if any. */
+  navigatedTo(): string | undefined {
+    return this.navigation()?.to;
+  }
+
+  /** The last navigation frame: `{ to, kind: 'live' | 'full', replace? }`. */
+  navigation(): NavigateFrame | undefined {
+    const last = this.navigations[this.navigations.length - 1];
+    return last && { ...last };
+  }
+
+  /** True if `event` is an allowed (declared) event handler of the component. */
+  canHandle(event: string): boolean {
+    return this.component.canHandleEvent(event);
+  }
+
+  isMounted(): boolean {
+    return this.component.isMounted();
+  }
+
+  // ===== Driving =====
+
+  /**
+   * Sends a client event, like a `ts-on:*` binding or a hook's pushEvent:
+   * queued behind earlier work of this component, then handler → render →
+   * diff. Resolves once it and any renders it triggered have finished.
+   *
+   * Unlike the server, which logs and ignores, this throws when `name` is
+   * not a declared event handler, and rethrows errors from the handler.
+   */
+  async event(name: string, payload?: unknown): Promise<void> {
+    if (!this.joined) {
+      throw new Error(`Cannot send event '${name}': the component is unmounted`);
+    }
+    if (!this.component.canHandleEvent(name)) {
+      throw new Error(
+        `Event '${name}' is not a declared event handler of ${this.component.constructor.name} ` +
+          `(use @Event(), static events or this.on())`
+      );
+    }
+    let failure: { error: unknown } | undefined;
+    await this.queue.enqueue(this.componentId, `event '${name}'`, async () => {
+      try {
+        await this.runEvent(name, (payload ?? {}) as EventPayload);
+      } catch (error) {
+        failure = { error };
+      }
+    });
+    if (failure) throw failure.error;
+    await this.settle();
+  }
+
+  /** Publishes on this view's pub/sub, then waits for the renders it caused. */
+  async broadcast(topic: string, payload: unknown): Promise<void> {
+    await this.pubsub.publish(topic, payload);
+    await this.settle();
+  }
+
+  /**
+   * Moves the fake clock forward by `ms`, running every managed timer that
+   * falls due in order, and waits for the renders they cause after each one.
+   */
+  async advanceTime(ms: number): Promise<void> {
+    const clock = this.clock;
+    if (!clock) throw new Error("advanceTime() needs fake timers (mount option timers: 'fake')");
+    const until = clock.now() + Math.max(0, ms);
+    for (let fn = clock.takeNextDue(until); fn; fn = clock.takeNextDue(until)) {
+      fn();
+      await this.settle();
+    }
+    await this.settle();
+  }
+
+  /**
+   * Waits until no render or hook push is pending for the component (e.g.
+   * after an async callback that calls setState). Throws the first error a
+   * server-initiated render hit since the last call.
+   */
+  async settle(): Promise<void> {
+    do {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await this.queue.idle(this.componentId);
+    } while (this.renderPending || this.queue.isBusy(this.componentId));
+    const [first] = this.backgroundErrors;
+    this.backgroundErrors = [];
+    if (first !== undefined) throw first;
+  }
+
+  /** Unmounts the component like the server does when a client leaves. */
+  async unmount(): Promise<void> {
+    if (!this.joined && !this.component.isMounted()) return;
+    this.joined = false;
+    await this.queue.idle(this.componentId);
+    try {
+      await this.component._unmount();
+    } finally {
+      this.component._disposeResources();
+    }
+  }
+
+  // ===== Server behaviour (mirrors LiveTSServer) =====
+
+  private async runEvent(name: string, payload: EventPayload): Promise<void> {
+    if (!this.joined) return;
+    const buffer: HookPush[] = [];
+    this.pushBuffer = buffer;
+    this.inEvent = true;
+    try {
+      await Promise.resolve(this.component.handleEvent(name, payload));
+      this.applyRender(this.component._render());
+    } catch (error) {
+      this.component._takeNavigation(); // a failed handler does not navigate
+      throw error;
+    } finally {
+      this.inEvent = false;
+      this.pushBuffer = undefined;
+      // Hook pushes are delivered after the event's patches
+      if (this.joined) this.pushes.push(...buffer);
+    }
+    this.flushNavigation();
+  }
+
+  private requestRender(): void {
+    if (this.inEvent || !this.joined || this.renderPending) return;
+    this.renderPending = true;
+    queueMicrotask(() => {
+      void this.queue.enqueue(
+        this.componentId,
+        'server render',
+        async () => {
+          this.renderPending = false;
+          if (!this.joined || !this.component.isMounted()) return;
+          this.applyRender(this.component._render());
+          this.flushNavigation();
+        },
+        error => {
+          this.renderPending = false;
+          this.backgroundErrors.push(error);
+        }
+      );
+    });
+  }
+
+  private onHookPush(name: string, payload: unknown): void {
+    if (typeof name !== 'string' || name === '') {
+      throw new Error('pushEvent: event name must be a non-empty string');
+    }
+    // JSON round-trip: the client only ever sees what survives the wire
+    const push: HookPush = { name, payload: toWire(payload) };
+    if (this.pushBuffer) {
+      this.pushBuffer.push(push);
+      return;
+    }
+    // Not joined (during mount, after unmount): the server drops it too
+    if (!this.joined) return;
+    queueMicrotask(() => {
+      void this.queue.enqueue(this.componentId, 'hook push', async () => {
+        if (this.joined) this.pushes.push(push);
+      });
+    });
+  }
+
+  private applyRender(newHtml: string): void {
+    const frame = buildPatchFrame(engine(), this.componentId, this.currentHtml, newHtml);
+    this.currentHtml = newHtml;
+    this.lastPatches = frame ? (JSON.parse(frame) as [string, string, WirePatch[]])[2] : [];
+  }
+
+  private flushNavigation(): void {
+    const nav = this.component._takeNavigation();
+    if (nav) this.navigations.push(nav);
+  }
+}
+
+function toWire(payload: unknown): unknown {
+  if (payload === undefined) return null;
+  return JSON.parse(JSON.stringify(payload)) as unknown;
+}

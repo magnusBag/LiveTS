@@ -51,10 +51,32 @@ export interface LiveViewHost {
   /** Schedules a re-render + patch push for a component (batched, queued). */
   requestRender(componentId: string): void;
   readonly pubsub: PubSubAdapter;
+  /**
+   * Clock behind LiveView#setTimeout / #setInterval. Defaults to the global
+   * timers; @magnusbag/livets-testing passes a fake one.
+   */
+  readonly clock?: LiveViewClock;
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
 export type TimerHandle = ReturnType<typeof setTimeout>;
+
+/** Timer functions used by a component's managed timers (see LiveViewHost.clock). */
+export interface LiveViewClock {
+  setTimeout(fn: () => void, ms: number): TimerHandle;
+  setInterval(fn: () => void, ms: number): TimerHandle;
+  /** Cancels a handle from either function. */
+  clear(handle: TimerHandle): void;
+}
+
+const GLOBAL_CLOCK: LiveViewClock = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clear: handle => {
+    clearTimeout(handle);
+    clearInterval(handle);
+  }
+};
 
 /** Public members of LiveView itself, which are never event handlers. */
 export type LiveViewMember = keyof LiveView<any, any>;
@@ -397,7 +419,7 @@ export abstract class LiveView<
    */
   protected setTimeout(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
     if (!this.canAcquireResource('setTimeout')) return undefined;
-    const handle: TimerHandle = setTimeout(() => {
+    const handle: TimerHandle = this.clock.setTimeout(() => {
       this._timers.delete(handle);
       this.runGuarded('setTimeout callback', fn);
     }, ms);
@@ -413,7 +435,7 @@ export abstract class LiveView<
    */
   protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
     if (!this.canAcquireResource('setInterval')) return undefined;
-    const handle: TimerHandle = setInterval(() => {
+    const handle: TimerHandle = this.clock.setInterval(() => {
       this.runGuarded('setInterval callback', fn);
     }, ms);
     handle.unref?.();
@@ -424,8 +446,7 @@ export abstract class LiveView<
   /** Cancels a timer created with this.setTimeout / this.setInterval. */
   protected clearTimer(handle: TimerHandle | undefined): void {
     if (handle === undefined) return;
-    clearTimeout(handle);
-    clearInterval(handle);
+    this.clock.clear(handle);
     this._timers.delete(handle);
   }
 
@@ -498,8 +519,7 @@ export abstract class LiveView<
   _disposeResources(): void {
     this._disposed = true;
     for (const handle of this._timers) {
-      clearTimeout(handle);
-      clearInterval(handle);
+      this.clock.clear(handle);
     }
     this._timers.clear();
     const subscriptions = [...this._subscriptions];
@@ -518,6 +538,10 @@ export abstract class LiveView<
     } catch (error) {
       console.error('Error unsubscribing:', error);
     }
+  }
+
+  private get clock(): LiveViewClock {
+    return this._host?.clock ?? GLOBAL_CLOCK;
   }
 
   private canAcquireResource(what: string): boolean {
