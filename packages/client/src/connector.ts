@@ -2,7 +2,8 @@
  * LiveTS Client Connector - minimal browser runtime for LiveTS applications
  *
  * Speaks wire protocol v2: every WebSocket frame is a JSON array.
- *   client → server: ["e", componentId, eventName, value, checked, tagName, ref]
+ *   client → server: ["e", componentId, eventName, value, checked, tagName, ref, meta?]
+ *                    (meta = {key, ctrlKey, shiftKey, altKey, metaKey}, keyboard events only)
  *                    ["j", componentId, joinToken]
  *                    ["h", componentId, eventName, payload]  (hook pushEvent)
  *                    ["p"]
@@ -427,8 +428,44 @@ function startHooks(transport: (json: string) => void): void {
   document.querySelectorAll('[data-livets-id]').forEach(root => mountHooksIn(root));
 }
 
-/** Events handled via event delegation. */
-const DELEGATED_EVENTS = ['click', 'input', 'change', 'submit'];
+/**
+ * Events handled via event delegation on `document`: DOM event listened for →
+ * the `ts-on:` binding it triggers. `focus` and `blur` don't bubble, so their
+ * bubbling twins `focusin`/`focusout` stand in for them.
+ */
+const DELEGATED_EVENTS: Record<string, string> = {
+  click: 'click',
+  input: 'input',
+  change: 'change',
+  submit: 'submit',
+  keydown: 'keydown',
+  keyup: 'keyup',
+  focusin: 'focus',
+  focusout: 'blur'
+};
+
+/** Bindings that only match on the event target itself, like the DOM events. */
+const TARGET_ONLY_EVENTS = new Set(['focus', 'blur']);
+
+/** Event details sent as the 8th element of an event frame (keyboard events). */
+interface EventMeta {
+  key: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
+
+function eventMeta(event: Event): EventMeta | undefined {
+  if (!(event instanceof KeyboardEvent)) return undefined;
+  return {
+    key: event.key,
+    ctrlKey: event.ctrlKey,
+    shiftKey: event.shiftKey,
+    altKey: event.altKey,
+    metaKey: event.metaKey
+  };
+}
 
 /** Matches ts-on:<type> with optional modifiers, e.g. ts-on:click.prevent.stop */
 const EVENT_ATTR = /^ts-on:([a-z]+)((?:\.[a-z]+)*)$/;
@@ -824,14 +861,21 @@ class LiveTSConnector {
   // ----- Outgoing events -----
 
   private setupEventDelegation(): void {
-    for (const type of DELEGATED_EVENTS) {
-      document.addEventListener(type, e => this.handleEvent(e));
+    for (const domType of Object.keys(DELEGATED_EVENTS)) {
+      document.addEventListener(domType, e => this.handleEvent(e));
     }
   }
 
-  /** Finds the closest element (from the event target up) bound to this event type. */
-  private findBinding(start: Element | null, type: string): [Element, Binding] | null {
-    for (let el = start; el; el = el.parentElement) {
+  /**
+   * Finds the closest element (from the event target up) bound to this event
+   * type; with `targetOnly`, only the target itself.
+   */
+  private findBinding(
+    start: Element | null,
+    type: string,
+    targetOnly = false
+  ): [Element, Binding] | null {
+    for (let el = start; el; el = targetOnly ? null : el.parentElement) {
       for (const attr of Array.from(el.attributes)) {
         const match = EVENT_ATTR.exec(attr.name);
         if (match && match[1] === type) {
@@ -852,7 +896,10 @@ class LiveTSConnector {
   private handleEvent(event: Event): void {
     if (event.type === 'change') this.maybeUpload(event.target);
 
-    const found = this.findBinding(event.target as Element | null, event.type);
+    const type = DELEGATED_EVENTS[event.type];
+    if (!type) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const found = this.findBinding(target, type, TARGET_ONLY_EVENTS.has(type));
     if (!found) return;
     const [element, binding] = found;
 
@@ -860,15 +907,16 @@ class LiveTSConnector {
     const componentId = componentElement?.dataset.livetsId;
     if (!binding.handler || !componentId) return;
 
-    if (event.type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
+    if (type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
     if (binding.modifiers.has('stop')) event.stopPropagation();
     if (binding.modifiers.has('once')) element.removeAttribute(binding.attrName);
 
-    const submitter = event.type === 'submit' ? ((event as SubmitEvent).submitter ?? null) : null;
+    const submitter = type === 'submit' ? ((event as SubmitEvent).submitter ?? null) : null;
     const root = componentElement as HTMLElement;
-    const fire = () => this.sendEvent(element, root, binding.handler, submitter);
+    const meta = eventMeta(event);
+    const fire = () => this.sendEvent(element, root, binding.handler, submitter, meta);
 
-    if (event.type === 'input') {
+    if (type === 'input') {
       const debounce = msAttr(element, 'ts-debounce');
       if (debounce !== null) {
         window.clearTimeout(this.debounceTimers.get(element));
@@ -914,7 +962,8 @@ class LiveTSConnector {
     element: Element,
     root: HTMLElement,
     handler: string,
-    submitter: HTMLElement | null
+    submitter: HTMLElement | null,
+    meta?: EventMeta
   ): void {
     const componentId = root.dataset.livetsId;
     if (!componentId || !root.isConnected) return;
@@ -927,7 +976,9 @@ class LiveTSConnector {
       typeof input.value === 'string' ? input.value : '',
       input.checked === true,
       element.tagName.toLowerCase(),
-      ref
+      ref,
+      // Only keyboard events carry meta, so other frames stay readable by older servers.
+      ...(meta ? [meta] : [])
     ]);
     if (sent) this.beginEvent(ref, element, root, submitter);
   }

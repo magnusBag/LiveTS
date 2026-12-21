@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { KeysFixture } from './fixtures/keys-component';
 import { MultiRootFixture } from './fixtures/multi-root-component';
 import { serve } from '@hono/node-server';
 
@@ -76,6 +77,7 @@ server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart 
 // Loading states and uploads (see e2e/loading-uploads.spec.ts)
 server.registerComponent('/fixtures/slow', SlowFixture, { title: 'Slow fixture' });
 server.registerComponent('/fixtures/upload', UploadFixture, { title: 'Upload fixture' });
+server.registerComponent('/fixtures/keys', KeysFixture, { title: 'Keys fixture' });
 app.get('/fixtures/upload/preview/:key', c => {
   const preview = getPreview(c.req.param('key'));
   if (!preview) return c.notFound();
