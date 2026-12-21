@@ -22,6 +22,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - 🛒 **Shared stores**: one value per browser session, user or app, shown by every component that uses it
 - ⏪ **Session replay**: every session is a replayable trace; a bug report becomes a failing test
 - ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
+- 🔎 **Dev tools for agents and humans**: an MCP endpoint for coding agents and an in-page panel, both showing live component state, events, timings and patches
 - 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
 ## Quick Start
@@ -1661,6 +1662,126 @@ default, `'full'` adds the HTML), `maxBytes` per trace (5 MB) and `maxFiles`
 (500). `record: false` or `LIVETS_RECORD=0` turns recording off; in production
 it is off unless you set `record` or `LIVETS_RECORD=1`. Recording costs about
 10 µs of server CPU per event (see the pull request's bench numbers).
+
+## Dev tools: introspection for agents and humans
+
+In development a LiveTS server records what each live component does and
+exposes it twice: as an **MCP server** that coding agents (Claude Code, Codex)
+call, and as an **in-page DevTools panel** for people. Both read the same
+in-memory record, so an agent and a human looking at the same page see the same
+thing.
+
+What is recorded, per component, in a bounded ring buffer (100 entries per
+component, 200 components, 200 errors server-wide; payloads and patch lists
+over 2 KB are kept as a truncated preview):
+
+- mounts (route, props, first render time) and joins/leaves/disconnects
+- every event: name, payload, source (`client`, `hook`, `devtools`), handler,
+  render and diff time in ms, patch count, patch frame bytes and the patch ops
+- server-initiated renders (timers, pub/sub, `setState` outside events),
+  hook pushes, navigation, uploads, unmounts
+- errors: thrown handlers, `render()`, `mount()`, timers, pub/sub handlers,
+  uploads, state-store failures, and **rejected events** (an event name the
+  component does not declare), with the list of valid handlers
+
+Live queries read the server's own maps: connections, mounted components,
+current state, last rendered HTML.
+
+### On in dev, off in production
+
+Dev tools are on by default unless `NODE_ENV=production`. In production they are
+always off: the introspector is never constructed, no route is registered, no
+script is added to pages, and the hot path only checks one `undefined` field.
+
+```ts
+new LiveTSServer({ app, devtools: false });                    // off in dev too
+new LiveTSServer({ app, devtools: { panel: false } });         // MCP only, no badge
+new LiveTSServer({ app, devtools: { activityLimit: 500 } });   // bigger buffers
+// LIVETS_DEVTOOLS=0 turns the default off without code changes
+```
+
+All dev routes answer **local requests only**: the peer address must be
+loopback, the `Host` header must be `localhost`, `127.0.0.1` or `[::1]`
+(blocks DNS rebinding), an `Origin` header must be a loopback origin (blocks
+other sites open in your browser), and POSTs must be `application/json`.
+
+### MCP endpoint for agents: `/_livets/mcp`
+
+A Streamable HTTP MCP server on the app's own port (stateless JSON-RPC: every
+POST gets one JSON response; it is a small dependency-free implementation of
+the tools subset of MCP, checked against the official TypeScript SDK client).
+
+| Tool                  | What it returns                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `list_components`     | Mounted components (id, class, route, props, joined or not, event/error counts) and the WebSocket connections |
+| `get_component_state` | Current `this.state`, props, and `eventHandlers`: the exact event names the component accepts                 |
+| `get_component_html`  | The last rendered HTML, i.e. what the browser's DOM was patched to                                            |
+| `get_recent_activity` | The activity log (filter by component, `kinds`, `sinceSeq` cursor, `limit`)                                   |
+| `get_errors`          | Recent errors with the failing step, message and a short stack                                                |
+| `list_routes`         | Registered routes and their component classes                                                                 |
+| `dispatch_event`      | Runs an event on a live component as if the browser sent it, then returns its activity, new state and HTML    |
+
+`dispatch_event` goes through the same queue, handler, render and diff as a
+browser event, and a joined browser gets the patches, so you can watch an agent
+reproduce a bug. Component ids accept a unique prefix of 4+ characters. Bad
+input (unknown id, misspelled handler) comes back as a tool error that lists
+the valid choices.
+
+Add it to **Claude Code** (with the dev server running; replace 3000 with your port):
+
+```bash
+claude mcp add --transport http livets http://localhost:3000/_livets/mcp
+```
+
+Add it to **Codex** (`codex mcp add livets --url http://localhost:3000/_livets/mcp`,
+or in `~/.codex/config.toml`):
+
+```toml
+[mcp_servers.livets]
+url = "http://localhost:3000/_livets/mcp"
+```
+
+A typical agent loop: `list_routes` → open the route (or ask the user to) →
+`list_components` → `get_component_state` → `dispatch_event` → `get_errors` /
+`get_recent_activity` to see what the handler, render and diff did.
+
+### DevTools panel for humans
+
+Dev pages get a small **LiveTS** badge in the bottom-right corner. Click it or
+press **Alt+Shift+L** to open the panel; the panel script
+(`/_livets/devtools.js`) is only fetched then. It shows:
+
+- the component tree: this page's components first, then other connections
+  (hover one to outline it in the page)
+- the selected component's state (JSON) and valid event handlers
+- recent activity with handler, render and diff time, patch count and bytes
+- the payload and patch ops of the selected activity row
+
+It is plain DOM in a shadow root (page CSS does not affect it), polls the dev
+endpoints twice a second while open, and stays open across reloads in the same
+tab. A browser extension (a DevTools tab instead of an in-page panel) is a
+possible follow-up.
+
+### Overhead
+
+`node bench/devtools.mjs` runs the round-trip and throughput benchmarks
+against three server modes, interleaved: `production` (`NODE_ENV=production`),
+`off` (`devtools: false`) and `on`. Results on a
+shared, busy 16-core laptop (load average 6–16 from other jobs), raw JSON in
+[`bench/results/devtools-026445f/`](bench/results/devtools-026445f/):
+
+| Mode                      | Introspector constructed | In-process event (handler + render + Rust diff) | WS round trip p50 / p99 | Throughput, 10 clients |
+| ------------------------- | ------------------------ | ----------------------------------------------- | ----------------------- | ---------------------- |
+| `production`              | no                       | 70.8 µs                                         | 0.191 / 0.327 ms        | 11,560 events/s        |
+| `off` (`devtools: false`) | no                       | 70.2 µs                                         | 0.169 / 0.270 ms        | 12,408 events/s        |
+| `on`                      | yes                      | 79.6 µs (+9.4 µs, +13%)                         | 0.176 / 0.314 ms        | 11,195 events/s        |
+
+Recording costs about 9 µs per event (timestamps plus one ring-buffer write;
+payloads and patch frames are converted only when someone reads them). Over the
+wire that is within noise: `production` and `off` run identical code, and they
+differ by up to 13% between runs here. In production the introspector is never
+constructed, so the cost there is zero by construction (a unit test checks
+that nothing is constructed, routed or injected).
 
 ## Performance
 

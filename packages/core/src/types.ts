@@ -198,6 +198,30 @@ export interface ServerOptions {
    * `false` turns it off; `LIVETS_RECORD=0|1` changes the default.
    */
   record?: false | RecordOptions;
+
+  // ----- Dev tools -----
+
+  /**
+   * Dev introspection: records recent activity per component and serves the
+   * MCP endpoint for coding agents (`/_livets/mcp`) and the in-page DevTools
+   * panel (badge + Alt+Shift+L). Local requests only. Default: on unless
+   * `NODE_ENV=production`; `LIVETS_DEVTOOLS=0` / `=1` changes the default.
+   * Always off when `NODE_ENV=production`: nothing is constructed or recorded.
+   */
+  devtools?: boolean | DevtoolsOptions;
+}
+
+export interface DevtoolsOptions {
+  /** Serve the MCP endpoint at `/_livets/mcp` (default true). */
+  mcp?: boolean;
+  /** Add the DevTools badge/panel loader to rendered pages (default true). */
+  panel?: boolean;
+  /** Activity entries kept per component (default 100). */
+  activityLimit?: number;
+  /** Errors kept server-wide (default 200). */
+  errorLimit?: number;
+  /** Components (live or recently unmounted) tracked at most (default 200). */
+  maxComponents?: number;
 }
 
 export interface DrainOptions {

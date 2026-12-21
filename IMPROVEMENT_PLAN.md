@@ -137,7 +137,10 @@ note in an issue.
   bigger step and depends on state persistence.
 - VS Code support for `ts-on:` and other `ts-*` attributes (completion,
   go to handler).
-- DevTools panel: component list, state, WebSocket frames.
+- DevTools: done as dev introspection (MCP endpoint `/_livets/mcp` plus an
+  in-page panel; see the README). Follow-ups: a browser extension (a
+  DevTools tab instead of the in-page panel), raw WebSocket frame capture, and
+  JSONL activity logs on disk for agents that read files.
 
 **Performance**
 

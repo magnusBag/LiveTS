@@ -148,6 +148,8 @@ export interface LiveViewHost {
   readonly reporter?: ErrorReporter;
   /** Dev-only: inspects each render (look-alike attribute warnings). */
   inspectRender?(component: LiveView, html: string): void;
+  /** Dev tools only: errors caught in timers, pub/sub handlers and `updated()`. */
+  reportError?(componentId: string, what: string, error: unknown): void;
   readonly stores: StoreHub;
   readonly presence: Presence;
 }
@@ -330,6 +332,7 @@ export abstract class LiveView<
             message: `${this._className()}.updated() threw: ${errorMessage(error)}`,
             error
           });
+          this._host?.reportError?.(this.componentId, 'updated()', error);
         }
       );
     }
@@ -1135,6 +1138,27 @@ export abstract class LiveView<
     return { timers, subscriptions, presences };
   }
 
+  // ===== Dev introspection (read by the dev tools; internal use) =====
+
+  /** The live state object (dev tools only; do not mutate). */
+  _inspectState(): Readonly<LiveViewState> {
+    return this.state;
+  }
+
+  /**
+   * Every event name a client may send to this component: `this.on()`
+   * handlers, `@Event()` methods and the static `events` list.
+   */
+  _listEventHandlers(): string[] {
+    const names = new Set<string>(this.eventHandlers.keys());
+    for (const name of getDecoratedEventNames(this)) names.add(name);
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    return [...names].filter(name => this.canHandleEvent(name)).sort();
+  }
+
   /** Connects the component to the server that renders it (internal use). */
   _attachHost(host: LiveViewHost): void {
     this._host = host;
@@ -1223,12 +1247,14 @@ export abstract class LiveView<
     fn: () => void | Promise<void>
   ): void {
     if (this._disposed) return;
-    const fail = (error: unknown) =>
+    const fail = (error: unknown) => {
       this._report({
         code,
         message: `Error in ${what} of ${this._className()}: ${errorMessage(error)}`,
         error
       });
+      this._host?.reportError?.(this.componentId, what, error);
+    };
     try {
       const result = runInComponentScope(this, what, undefined, fn);
       if (result && typeof (result as Promise<void>).catch === 'function') {

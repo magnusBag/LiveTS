@@ -6,10 +6,21 @@ import http from 'node:http';
 import { BENCH_DIR, findPortPair } from './common.mjs';
 
 /** Forks bench/lib/server-proc.mjs. Resolves once it is listening. */
-export async function startServer(root, { joinTimeoutMs, exposeGc = true } = {}) {
+// `devtools`: LiveTSServer's devtools option (default false, so the numbers
+// stay comparable with runs from before dev tools existed). `nodeEnv` sets
+// NODE_ENV for the server process (e.g. 'production').
+export async function startServer(
+  root,
+  { joinTimeoutMs, exposeGc = true, devtools = false, nodeEnv } = {}
+) {
   const port = await findPortPair();
+  const env = {
+    ...process.env,
+    BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs, devtools })
+  };
+  if (nodeEnv !== undefined) env.NODE_ENV = nodeEnv;
   const child = fork(path.join(BENCH_DIR, 'lib/server-proc.mjs'), [], {
-    env: { ...process.env, BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs }) },
+    env,
     // BENCH_SERVER_NODE_ARGS: extra Node flags for the server, e.g. "--cpu-prof --cpu-prof-dir=/tmp/prof"
     execArgv: [
       ...(exposeGc ? ['--expose-gc'] : []),
