@@ -58,6 +58,19 @@ export interface ServerOptions {
    * matches the request's Host header.
    */
   allowedOrigins?: string[];
+  /**
+   * Secret used to sign component join tokens (HMAC-SHA256). Defaults to a
+   * random value generated at startup; set it explicitly when running several
+   * server processes behind a load balancer without sticky sessions.
+   */
+  secret?: string | Buffer;
+  /** Unmount components that no WebSocket joined within this time. Default 30000 ms. */
+  joinTimeoutMs?: number;
+  /**
+   * When a connection closes, its components stay alive this long so a
+   * reconnecting client can re-join them. 0 = unmount immediately. Default 10000 ms.
+   */
+  reconnectGraceMs?: number;
 }
 
 export interface RenderOptions {

@@ -329,6 +329,8 @@ impl LiveTSWebSocketBroker {
     /// connections have closed or a short grace period elapsed. Idempotent.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn stop(&mut self) -> AsyncTask<StopTask> {
+        // Drop the JS callback so it no longer keeps the Node event loop alive.
+        self.event_handler.remove("handler");
         AsyncTask::new(StopTask {
             rt: self.rt.clone(),
             server: self.server.take(),

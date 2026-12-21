@@ -5,8 +5,13 @@
 import { Hono } from 'hono';
 import { readFileSync } from 'fs';
 import { LiveView } from './live-view';
+import { escapeHtml } from './utils';
+import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
 import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
 import { parseClientFrame, encodePatchFrame, RELOAD_FRAME, type ClientFrame } from './protocol';
+
+const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
+const DEFAULT_RECONNECT_GRACE_MS = 10_000;
 
 // Import the Rust core engine types
 import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust-core';
@@ -33,6 +38,15 @@ export class LiveTSServer {
   // Rust WS broker and mapping of connection->components
   private rustBroker?: LiveTsWebSocketBroker;
   private brokerConnComponents: Map<string, Set<string>> = new Map();
+  // componentId -> connectionId that joined it (with a valid join token)
+  private componentConnection: Map<string, string> = new Map();
+  // componentId -> timer that reaps it if it isn't (re)joined in time
+  private reapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  // componentId -> tail of the per-component event queue (serializes events)
+  private eventQueues: Map<string, Promise<void>> = new Map();
+  private readonly secret: string | Buffer;
+  private readonly joinTimeoutMs: number;
+  private readonly reconnectGraceMs: number;
   private port: number;
   private host: string;
   private app: Hono;
@@ -47,6 +61,9 @@ export class LiveTSServer {
     this.wsPort = options.wsPort ?? this.port + 1;
     this.wsPublicUrl = options.wsPublicUrl;
     this.allowedOrigins = options.allowedOrigins;
+    this.secret = options.secret ?? generateServerSecret();
+    this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
+    this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
 
     // Initialize Rust engine/broker if available
     if (LiveTSEngine) {
@@ -98,18 +115,27 @@ export class LiveTSServer {
       try {
         const props = this.extractPropsFromContext(c);
         const component = new ComponentClass(props);
+        const componentId = component.getComponentId();
+        component._setJoinToken(createJoinToken(this.secret, componentId));
 
         // Mount the component
         await component._mount();
 
-        // Store active component
-        this.activeComponents.set(component.getComponentId(), component);
-
         // Render the component
-        const html = component._render();
+        let html: string;
+        try {
+          html = component._render();
+        } catch (e) {
+          await component._unmount().catch(() => {});
+          throw e;
+        }
+
+        // Store active component; reap it if no client joins it in time
+        this.activeComponents.set(componentId, component);
+        this.scheduleReap(componentId, this.joinTimeoutMs);
 
         // Cache the initial HTML for diffing
-        this.setCachedHtml(component.getComponentId(), html);
+        this.setCachedHtml(componentId, html);
 
         const fullHtml = this.wrapInLayout(html, options);
 
@@ -122,6 +148,11 @@ export class LiveTSServer {
   }
 
   async close(): Promise<void> {
+    for (const timer of this.reapTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reapTimers.clear();
+
     if (this.rustBroker) {
       try {
         await this.rustBroker.stop();
@@ -131,12 +162,98 @@ export class LiveTSServer {
     }
 
     // Clean up active components
-    for (const [componentId, component] of this.activeComponents) {
-      await component._unmount();
-      this.deleteCachedHtml(componentId);
+    for (const componentId of [...this.activeComponents.keys()]) {
+      await this.destroyComponent(componentId);
     }
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
+    this.componentConnection.clear();
+    this.brokerConnComponents.clear();
+    this.eventQueues.clear();
+  }
+
+  /**
+   * Binds a rendered component to a WebSocket connection.
+   * Called for join frames: ["j", componentId, joinToken].
+   * Returns true if the token is valid for the component and it was bound.
+   * An unknown component (e.g. after a server restart) makes the client reload.
+   */
+  async handleJoin(connectionId: string, componentId: string, token: string): Promise<boolean> {
+    if (typeof connectionId !== 'string' || typeof componentId !== 'string') {
+      return false;
+    }
+    if (!this.activeComponents.has(componentId)) {
+      this.send(connectionId, RELOAD_FRAME);
+      return false;
+    }
+    if (!verifyJoinToken(this.secret, componentId, token)) {
+      console.warn(`Rejected join for component ${componentId.slice(0, 64)}: invalid token`);
+      return false;
+    }
+    const boundTo = this.componentConnection.get(componentId);
+    if (boundTo !== undefined && boundTo !== connectionId) {
+      // Already driven by another live connection
+      console.warn(`Rejected join for component ${componentId}: already joined by another connection`);
+      return false;
+    }
+
+    this.clearReap(componentId);
+    this.componentConnection.set(componentId, connectionId);
+    let set = this.brokerConnComponents.get(connectionId);
+    if (!set) {
+      set = new Set();
+      this.brokerConnComponents.set(connectionId, set);
+    }
+    if (!set.has(componentId)) {
+      set.add(componentId);
+      try {
+        this.rustBroker?.registerComponent(componentId, connectionId);
+      } catch {}
+    }
+    return true;
+  }
+
+  /**
+   * Handles a client event for a component. The component must have been joined
+   * on this connection (see handleJoin); otherwise the event is dropped.
+   * Events for the same component are processed strictly one at a time.
+   * The resulting patch frame is sent to the connection via the broker.
+   */
+  handleClientEvent(
+    connectionId: string,
+    componentId: string,
+    eventName: string,
+    payload: EventPayload
+  ): Promise<void> {
+    if (typeof componentId === 'string' && !this.activeComponents.has(componentId)) {
+      this.send(connectionId, RELOAD_FRAME);
+      return Promise.resolve();
+    }
+    if (
+      typeof componentId !== 'string' ||
+      typeof eventName !== 'string' ||
+      this.componentConnection.get(componentId) !== connectionId
+    ) {
+      console.warn(
+        `Rejected event for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}`
+      );
+      return Promise.resolve();
+    }
+
+    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
+    const run = previous.then(() =>
+      this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
+    );
+    const tail = run.catch(e => {
+      console.error(`Error processing event '${eventName}' for component ${componentId}:`, e);
+    });
+    this.eventQueues.set(componentId, tail);
+    void tail.then(() => {
+      if (this.eventQueues.get(componentId) === tail) {
+        this.eventQueues.delete(componentId);
+      }
+    });
+    return tail;
   }
 
   /**
@@ -178,20 +295,6 @@ export class LiveTSServer {
   }
 
   private setupMiddleware(): void {
-    // CORS middleware
-    this.app.use('*', async (c, next) => {
-      c.header('Access-Control-Allow-Origin', '*');
-      c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-      if (c.req.method === 'OPTIONS') {
-        return c.text('', 204 as any);
-      }
-
-      await next();
-      return;
-    });
-
     // LiveTS connector script - serve the built client
     this.app.get('/livets/connector.js', c => {
       c.header('Content-Type', 'application/javascript');
@@ -264,20 +367,10 @@ export class LiveTSServer {
         case 'Message':
           await this.handleClientFrame(evt.connection_id as string, evt.data as string);
           break;
-        case 'Closed': {
-          // Cleanup component registrations for this connection
-          const connection_id = evt.connection_id as string;
-          const set = this.brokerConnComponents.get(connection_id);
-          if (set && this.rustBroker) {
-            for (const componentId of set) {
-              try {
-                this.rustBroker.unregisterComponent(componentId, connection_id);
-              } catch {}
-            }
-          }
-          this.brokerConnComponents.delete(connection_id);
+        case 'Closed':
+          // Unbind (and later reap) components joined on this connection
+          this.handleConnectionClosed(evt.connection_id as string);
           break;
-        }
       }
     } catch (e) {
       console.error('Error in broker event handler:', e);
@@ -324,46 +417,19 @@ export class LiveTSServer {
     return parseClientFrame(raw);
   }
 
-  /**
-   * Associates a connection with a component. Returns false (and tells the
-   * client to reload) if the component is unknown, e.g. after a server restart.
-   */
-  private async handleJoin(
-    connectionId: string,
-    componentId: string,
-    _token: string
-  ): Promise<boolean> {
-    if (!this.activeComponents.has(componentId)) {
-      this.send(connectionId, RELOAD_FRAME);
-      return false;
-    }
-
-    let set = this.brokerConnComponents.get(connectionId);
-    if (!set) {
-      set = new Set();
-      this.brokerConnComponents.set(connectionId, set);
-    }
-    if (!set.has(componentId)) {
-      try {
-        this.rustBroker?.registerComponent(componentId, connectionId);
-      } catch {}
-      set.add(componentId);
-    }
-    return true;
-  }
-
-  /** Runs an event handler, re-renders, diffs and sends the patches. */
-  private async handleClientEvent(
+  /** Runs one queued event: handler → render → diff → send. */
+  private async runClientEvent(
     connectionId: string,
     componentId: string,
     eventName: string,
     payload: EventPayload
   ): Promise<void> {
-    const component = this.activeComponents.get(componentId);
-    if (!component) {
-      this.send(connectionId, RELOAD_FRAME);
+    // Re-check: the component may have been destroyed/unbound while queued
+    if (this.componentConnection.get(componentId) !== connectionId) {
       return;
     }
+    const component = this.activeComponents.get(componentId);
+    if (!component) return;
 
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
@@ -381,6 +447,76 @@ export class LiveTSServer {
     const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
     if (message) {
       this.send(connectionId, message);
+    }
+  }
+
+  private scheduleReap(componentId: string, delayMs: number): void {
+    this.clearReap(componentId);
+    const timer = setTimeout(() => {
+      this.reapTimers.delete(componentId);
+      if (!this.componentConnection.has(componentId)) {
+        void this.destroyComponent(componentId);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.reapTimers.set(componentId, timer);
+  }
+
+  private clearReap(componentId: string): void {
+    const timer = this.reapTimers.get(componentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.reapTimers.delete(componentId);
+    }
+  }
+
+  /** Unmounts a component and drops every reference the server holds to it. */
+  private async destroyComponent(componentId: string): Promise<void> {
+    this.clearReap(componentId);
+    const component = this.activeComponents.get(componentId);
+    this.activeComponents.delete(componentId);
+    this.eventQueues.delete(componentId);
+    try {
+      this.deleteCachedHtml(componentId);
+    } catch {}
+
+    const connectionId = this.componentConnection.get(componentId);
+    if (connectionId !== undefined) {
+      this.componentConnection.delete(componentId);
+      this.brokerConnComponents.get(connectionId)?.delete(componentId);
+      try {
+        this.rustBroker?.unregisterComponent(componentId, connectionId);
+      } catch {}
+    }
+
+    if (component) {
+      try {
+        await component._unmount();
+      } catch (e) {
+        console.error(`Error unmounting component ${componentId}:`, e);
+      }
+    }
+  }
+
+  /**
+   * Unbinds all components of a closed connection. They are destroyed after
+   * reconnectGraceMs unless a reconnecting client joins them again.
+   */
+  private handleConnectionClosed(connectionId: string): void {
+    const set = this.brokerConnComponents.get(connectionId);
+    this.brokerConnComponents.delete(connectionId);
+    if (!set) return;
+    for (const componentId of set) {
+      try {
+        this.rustBroker?.unregisterComponent(componentId, connectionId);
+      } catch {}
+      if (this.componentConnection.get(componentId) !== connectionId) continue;
+      this.componentConnection.delete(componentId);
+      if (this.reconnectGraceMs > 0) {
+        this.scheduleReap(componentId, this.reconnectGraceMs);
+      } else {
+        void this.destroyComponent(componentId);
+      }
     }
   }
 
@@ -427,12 +563,16 @@ export class LiveTSServer {
     const styles = options?.styles ?? [];
 
     const metaTags = Object.entries(meta)
-      .map(([key, value]) => `<meta name="${key}" content="${value}">`)
+      .map(([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`)
       .join('\n    ');
 
-    const styleTags = styles.map(href => `<link rel="stylesheet" href="${href}">`).join('\n    ');
+    const styleTags = styles
+      .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
+      .join('\n    ');
 
-    const scriptTags = scripts.map(src => `<script src="${src}"></script>`).join('\n    ');
+    const scriptTags = scripts
+      .map(src => `<script src="${escapeHtml(src)}"></script>`)
+      .join('\n    ');
 
     // If broker is active, inject a global override for the client to use
     const wsOverrideScript = this.rustBroker
@@ -444,7 +584,7 @@ export class LiveTSServer {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${escapeHtml(title)}</title>
     ${metaTags}
     ${styleTags}
 </head>

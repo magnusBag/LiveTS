@@ -31,13 +31,12 @@
   ],
   "scripts": {
     "build": "tsc",
-    "test": "node --test test/",
     "build:watch": "tsc --watch",
     "dev": "tsc --watch",
     "clean": "rm -rf dist",
     "lint": "eslint src --ext .ts",
     "lint:fix": "eslint src --ext .ts --fix",
-    "test": "tsx --test src/__tests__/*.test.ts"
+    "test": "tsx --test src/__tests__/*.test.ts && node --test test/"
   },
   "dependencies": {
     "@hono/node-server": "^1.18.2",
