@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { MultiRootFixture } from './fixtures/multi-root-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -34,6 +35,7 @@ server.registerComponent('/', CounterComponent, {
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+server.registerComponent('/fixtures/multi-root', MultiRootFixture, { title: 'Multi-root fixture' });
 server.registerComponent('/fixtures/hooks', HooksFixture, {
   title: 'Hooks fixture',
   scripts: ['/fixtures/hooks.js']
