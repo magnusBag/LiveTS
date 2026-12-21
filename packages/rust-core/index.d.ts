@@ -58,8 +58,18 @@ export declare class LiveTsEngine {
    */
   renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string | null
   /**
+   * Same as `renderComponentMessage`, but parses and diffs on a libuv
+   * worker thread and returns a Promise, so a large diff does not block the
+   * Node event loop. The strings are copied into Rust on the calling thread;
+   * everything else runs off it. Diff errors reject the Promise.
+   *
+   * The hop to the thread pool and back costs more than diffing a small
+   * component, so callers should only use this above a size threshold.
+   */
+  renderComponentMessageAsync(componentId: string, oldHtml: string, newHtml: string): Promise<string | null>
+  /**
    * Parses a raw client→server frame (wire protocol v2) and returns it
-   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?,meta?}`,
    * `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
    * `{"kind":"l",componentId}` or `{"kind":"p"}`.
    */

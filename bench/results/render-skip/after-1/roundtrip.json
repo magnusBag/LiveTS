@@ -1,0 +1,56 @@
+{
+  "bench": "roundtrip",
+  "version": "v2",
+  "root": "livets-nobatch",
+  "rev": "e7b39fb",
+  "n": 5000,
+  "warmup": 1000,
+  "latencyMs": {
+    "mean": 0.177,
+    "p50": 0.174,
+    "p95": 0.222,
+    "p99": 0.266,
+    "max": 0.41
+  },
+  "eventsPerSec": 5344,
+  "noop": {
+    "latencyMs": {
+      "mean": 0.083,
+      "p50": 0.082,
+      "p95": 0.112,
+      "p99": 0.151,
+      "max": 0.465
+    },
+    "eventsPerSec": 10992
+  },
+  "wire": {
+    "clientFrameBytes": 74,
+    "serverFrameBytesAvg": 65,
+    "serverFrameBytesMin": 65,
+    "serverFrameBytesMax": 65,
+    "exampleClientFrame": "[\"e\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",\"increment\",\"\",false,\"BUTTON\"]",
+    "exampleServerFrames": [
+      {
+        "i": 0,
+        "frame": "[\"p\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",[[\"t\",\"1.0\",\"1001\"]]]"
+      },
+      {
+        "i": 1,
+        "frame": "[\"p\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",[[\"t\",\"1.0\",\"1002\"]]]"
+      },
+      {
+        "i": 2,
+        "frame": "[\"p\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",[[\"t\",\"1.0\",\"1003\"]]]"
+      },
+      {
+        "i": 8,
+        "frame": "[\"p\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",[[\"t\",\"1.0\",\"1009\"]]]"
+      },
+      {
+        "i": 9,
+        "frame": "[\"p\",\"4f09bcf2-3feb-4c17-a518-bc7e8ed0943d\",[[\"t\",\"1.0\",\"1010\"]]]"
+      }
+    ]
+  },
+  "unexpectedFrames": 0
+}

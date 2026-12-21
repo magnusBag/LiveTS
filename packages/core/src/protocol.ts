@@ -4,7 +4,7 @@
  * Every frame is a JSON array, always encoded/decoded with real JSON.
  *
  * Client → server:
- *   ["e", componentId, eventName, value, checked, tagName, ref?]   event
+ *   ["e", componentId, eventName, value, checked, tagName, ref?, meta?]   event
  *   ["j", componentId, joinToken]                                  join
  *   ["h", componentId, eventName, payload]                         hook event (payload: any JSON)
  *   ["p"]                                                          ping
@@ -24,12 +24,20 @@
  *                                            event (if any) is acked separately; a
  *                                            dropped join (join: true) should be retried
  *                                            after retryAfterMs
+ *   ["x", DevError]                          development only (`dev: true`): an error
+ *                                            to show in the browser's error overlay
  *
  * Event refs (loading states): a client may append an integer `ref` to an
  * event frame. The server acknowledges every ref exactly once after the event
  * has been processed (also when the handler threw or the event was rejected):
  * as the 4th element of the patch frame it caused, or with an "a" frame.
  * Patch frames the server pushes on its own carry no ref.
+ *
+ * Event meta: an event frame may carry an 8th element (only after a ref)
+ * with event details, an object `{key, ctrlKey?, shiftKey?, altKey?,
+ * metaKey?}`. Clients send it for keyboard events only, so frames for other
+ * events stay readable by older servers. Missing modifiers decode as false,
+ * unknown fields are ignored (room for more details later).
  *
  * Patch target is a path of element-child indices from the component root
  * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
@@ -38,6 +46,15 @@
  * The Rust engine (parser.rs / types.rs) implements the same contract; the
  * decoded shape below matches what `LiveTsEngine.parseClientFrame` returns.
  */
+
+/** Details of a keyboard event, the optional 8th element of an event frame. */
+export interface EventMeta {
+  key: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
 
 export type ClientFrame =
   | {
@@ -49,6 +66,8 @@ export type ClientFrame =
       tagName: string;
       /** Optional client event ref, acknowledged after processing. */
       ref?: number;
+      /** Optional event details (keyboard events). */
+      meta?: EventMeta;
     }
   | { kind: 'j'; componentId: string; token: string }
   | { kind: 'h'; componentId: string; eventName: string; payload: unknown }
@@ -78,6 +97,27 @@ function refField(value: unknown): number {
   return value;
 }
 
+function metaField(value: unknown): EventMeta {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error("Field 'meta' must be an object");
+  }
+  const obj = value as Record<string, unknown>;
+  const flag = (name: string): boolean => {
+    const v = obj[name];
+    if (v === undefined) return false;
+    if (typeof v !== 'boolean') throw new Error(`Field 'meta.${name}' must be a boolean`);
+    return v;
+  };
+  if (typeof obj.key !== 'string') throw new Error("Field 'meta.key' must be a string");
+  return {
+    key: obj.key,
+    ctrlKey: flag('ctrlKey'),
+    shiftKey: flag('shiftKey'),
+    altKey: flag('altKey'),
+    metaKey: flag('metaKey')
+  };
+}
+
 /** True if `value` is a valid event ref (non-negative safe integer). */
 export function isEventRef(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -94,7 +134,7 @@ export function parseClientFrame(raw: string): ClientFrame {
   if (kind === 'p' && parts.length === 1) {
     return { kind: 'p' };
   }
-  if (kind === 'e' && (parts.length === 6 || parts.length === 7)) {
+  if (kind === 'e' && parts.length >= 6 && parts.length <= 8) {
     if (typeof parts[4] !== 'boolean') {
       throw new Error("Field 'checked' must be a boolean");
     }
@@ -106,8 +146,11 @@ export function parseClientFrame(raw: string): ClientFrame {
       checked: parts[4],
       tagName: stringField(parts[5], 'tagName')
     };
-    if (parts.length === 7) {
+    if (parts.length >= 7) {
       frame.ref = refField(parts[6]);
+    }
+    if (parts.length === 8) {
+      frame.meta = metaField(parts[7]);
     }
     return frame;
   }
@@ -215,4 +258,66 @@ export function encodeNavigateFrame(nav: NavigateFrame): string {
  */
 export function encodeDrainFrame(reconnectWindowMs: number): string {
   return JSON.stringify(['d', Math.max(0, Math.floor(reconnectWindowMs))]);
+}
+
+// ===== Development errors =====
+
+/** What failed, for a development error frame. */
+export type DevErrorKind = 'handler' | 'render' | 'event-not-allowed' | 'upload';
+
+/**
+ * Body of a server→client development error frame. Only ever sent when the
+ * server runs with `dev: true`; production servers never send message or stack.
+ * The coded fields match a line of the JSONL error log (see errors.ts).
+ */
+export interface DevError {
+  kind: DevErrorKind;
+  componentId: string;
+  /** Component class name. */
+  component: string;
+  /** Event (or upload) name, when the error happened while handling one. */
+  event?: string;
+  /** What happened, naming the component and event. */
+  message: string;
+  /** Server-side stack trace. */
+  stack?: string;
+  /** Error code, e.g. `LTS0001`; its section in the docs is `docs`. */
+  code?: string;
+  title?: string;
+  /** How to fix it. */
+  fix?: string;
+  docs?: string;
+  /** Where it happened in user code (`path:line:column`), when known. */
+  file?: string;
+  /** The valid choices (e.g. allowlisted handlers) and what they are. */
+  options?: string[];
+  optionsLabel?: string;
+  didYouMean?: string;
+}
+
+const DEV_ERROR_OPTIONAL = [
+  'event',
+  'stack',
+  'code',
+  'title',
+  'fix',
+  'docs',
+  'file',
+  'options',
+  'optionsLabel',
+  'didYouMean'
+] as const;
+
+/** Encodes a server→client development error frame: `["x", DevError]`. */
+export function encodeDevErrorFrame(error: DevError): string {
+  const body: Record<string, unknown> = {
+    kind: error.kind,
+    componentId: error.componentId,
+    component: error.component,
+    message: error.message
+  };
+  for (const key of DEV_ERROR_OPTIONAL) {
+    if (error[key] !== undefined) body[key] = error[key];
+  }
+  return JSON.stringify(['x', body]);
 }

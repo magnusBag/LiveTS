@@ -16,11 +16,12 @@ _Last reviewed: December 2026 (after PR #5)_
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | Rendering and diffing    | html5ever tree diff in Rust; keyed children via `ts-key`, else `id`, else tag position                                                       | `packages/rust-core/src/differ.rs`                       |
 | Transport                | Rust WebSocket broker, frame parsing in Rust, v2 array protocol, HTML cache in Rust (TS `Map` fallback)                                      | `broker.rs`, `parser.rs`, `cache.rs`, `core/protocol.ts` |
-| Events                   | `click`, `input`, `change`, `submit` delegated on `document`                                                                                 | `client/src/connector.ts`                                |
-| Event modifiers          | `.prevent`, `.stop`, `.once`                                                                                                                 | `connector.ts`                                           |
+| Events                   | `click`, `input`, `change`, `submit`, `keydown`, `keyup` (+ key/modifiers), `focus`, `blur` delegated on `document`                          | `client/src/connector.ts`                                |
+| Event modifiers          | `.prevent`, `.stop`, `.once`, `.capture`, key filters, `.ctrl`/`.shift`/`.alt`/`.meta`, `.exact`                                             | `client/src/bindings.ts`                                 |
 | Rate control             | `ts-debounce="ms"`, `ts-throttle="ms"` (leading + trailing)                                                                                  | `connector.ts`                                           |
 | Security                 | Signed join tokens, handler allowlist (`@Event`, static `events`, `this.on()`), one connection per component                                 | `join-token.ts`, `decorators.ts`, `server.ts`            |
 | Server-initiated updates | `setState` pushes, managed timers, pub/sub (`InMemoryPubSub`, pluggable `PubSubAdapter`)                                                     | `live-view.ts`, `pubsub.ts`                              |
+| Render skipping          | No render/diff when state is unchanged (`forceRender()`, `static alwaysRender`), updates coalesced per tick or `renderBatchMs` window        | `live-view.ts`, `server.ts`                              |
 | JS interop               | Client hooks (mounted/updated/destroyed, `pushEvent`, server → hook pushes), `ts-update="ignore"` regions                                    | `connector.ts`                                           |
 | Navigation               | `ts-nav` links swap views over the open socket; server-side `navigate`                                                                       | `connector.ts`, `server.ts`                              |
 | Loading states           | Event refs and acks, `ts-loading` class, `ts-disable-with`                                                                                   | `connector.ts`, `server.ts`                              |
@@ -28,7 +29,7 @@ _Last reviewed: December 2026 (after PR #5)_
 | Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub               | `server.ts`, `state-store.ts`                            |
 | Type safety              | `strict` TypeScript in core                                                                                                                  | `packages/core/tsconfig.json`                            |
 | Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI | `.github/workflows/ci.yml`                               |
-| Benchmarks               | Reproducible suite: round trip, throughput, diff, render                                                                                     | `bench/`, `bench/RESULTS.md`                             |
+| Benchmarks               | Reproducible suite: round trip, throughput, diff, render, server pushes                                                                      | `bench/`, `bench/RESULTS.md`                             |
 
 Current numbers (Ryzen 7 5800H, loopback, see `bench/RESULTS.md`): event round
 trip p50 0.15 ms, ~13,800 events/s per Node process, 1000-row list diff 1.6 ms,
@@ -36,12 +37,8 @@ counter patch frame 65 B.
 
 ### Known gaps in what is shipped
 
-- **`.stop` is likely a no-op.** Every listener sits on `document`, and only the
-  closest `ts-on:` binding fires, so stopping propagation at `document` changes
-  nothing. Either define what it should mean (stop the search for outer
-  bindings? stop the native event before page scripts see it?) or remove it.
-- **No `.capture`.** It needs the listener registered in the capture phase.
-- **The client has no unit tests.** It is covered only through e2e.
+- **The client has almost no unit tests.** Only binding matching and dispatch
+  order (`client/src/__tests__/bindings.test.ts`); the rest is covered through e2e.
 - **Error reporting is `console.error`.** Handler, render and recovery errors are
   logged on the server; the browser gets nothing it can show.
 
@@ -81,10 +78,15 @@ lists every supported type.
 <div ts-on:click.capture="track"></div>
 ```
 
+_In review, stacked on PR #7: key filters, `.ctrl`/`.shift`/`.alt`/`.meta`,
+`.exact`, `.capture`, and `.stop` defined as "end the dispatch" (README, Event
+modifiers). Tick when merged._
+
 - Key filters: `.enter`, `.escape`, `.space`, `.tab`, arrow keys; system
   modifiers `.ctrl`, `.shift`, `.alt`, `.meta`. Filter on the client so
   non-matching keys never reach the server.
-- `.capture` (see gaps above), and settle what `.stop` means.
+- `.capture`: fires before bindings on descendants. `.stop`: no LiveTS binding
+  after it fires for that event (and `stopPropagation()` in its phase).
 
 ### 3. Errors you can see in development
 
@@ -97,9 +99,9 @@ lists every supported type.
 
 ### 4. Client unit tests
 
-Add a DOM test runner (e.g. `happy-dom` with `node --test`) for patch
-application, binding lookup, modifiers, debounce/throttle and hooks. Run it in
-CI next to the core tests.
+Binding matching and dispatch order already have `tsx --test` unit tests
+(`packages/client/src/__tests__/`, run by `npm test`). Add a DOM test runner
+(e.g. `happy-dom`) for patch application, debounce/throttle and hooks.
 
 ### 5. Component testing helpers
 
@@ -114,6 +116,8 @@ expect(view.html()).toContain('1');
 
 It drives the real `LiveView` lifecycle and diff, so tests see the same output
 the client would.
+
+Done: `packages/testing` (see "Testing components" in the README).
 
 ### 6. Project scaffolding
 
@@ -134,14 +138,21 @@ note in an issue.
   bigger step and depends on state persistence.
 - VS Code support for `ts-on:` and other `ts-*` attributes (completion,
   go to handler).
-- DevTools panel: component list, state, WebSocket frames.
+- DevTools: done as dev introspection (MCP endpoint `/_livets/mcp` plus an
+  in-page panel; see the README). Follow-ups: a browser extension (a
+  DevTools tab instead of the in-page panel), raw WebSocket frame capture, and
+  JSONL activity logs on disk for agents that read files.
 
 **Performance**
 
 - Skip render when state is unchanged (shallow compare on `setState`).
 - Batch several patches for one component in the same tick into one frame.
-- Move diffing off the main JS thread for large components (worker or async
-  napi task). The README already notes diffs block the event loop.
+- ~~Move diffing off the main JS thread for large components.~~ Done:
+  `renderComponentMessageAsync` (napi `AsyncTask`) above `asyncDiffThreshold`
+  (default 4096 chars); see bench/RESULTS.md section 6.
+- Deliver broker events to JS in smaller batches. Node runs up to 1000
+  threadsafe-function calls per loop iteration, which stalls timers and HTTP
+  under sustained WebSocket load (RESULTS.md finding 12).
 
 **Components and state**
 

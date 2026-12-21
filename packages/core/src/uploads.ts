@@ -19,6 +19,7 @@ import { createWriteStream } from 'fs';
 import { join } from 'path';
 import { Readable, Transform, type TransformCallback } from 'stream';
 import { pipeline } from 'stream/promises';
+import { LiveTSError } from './errors';
 
 export interface UploadConfig {
   /**
@@ -78,25 +79,40 @@ export function isValidUploadName(name: unknown): name is string {
 
 export function resolveUploadConfig(name: string, config: UploadConfig): ResolvedUploadConfig {
   if (!isValidUploadName(name)) {
-    throw new Error(`allowUpload: invalid upload name '${String(name)}' (use [A-Za-z0-9_-])`);
+    throw new LiveTSError({
+      code: 'LTS0019',
+      message: `allowUpload: invalid upload name '${String(name)}' (use [A-Za-z0-9_-]).`
+    });
   }
   if (!config || !Array.isArray(config.accept) || config.accept.length === 0) {
-    throw new Error(`allowUpload('${name}'): 'accept' must be a non-empty array`);
+    throw new LiveTSError({
+      code: 'LTS0019',
+      message: `allowUpload('${name}'): 'accept' must be a non-empty array.`
+    });
   }
   const accept = config.accept.map(entry => {
     const a = String(entry).trim().toLowerCase();
     if (!/^\.[a-z0-9][a-z0-9._+-]*$/.test(a) && !/^[a-z0-9.+-]+\/(\*|[a-z0-9.+-]+)$/.test(a)) {
-      throw new Error(`allowUpload('${name}'): invalid accept entry '${String(entry)}'`);
+      throw new LiveTSError({
+        code: 'LTS0019',
+        message: `allowUpload('${name}'): invalid accept entry '${String(entry)}'.`
+      });
     }
     return a;
   });
   const maxFileSize = config.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
   const maxEntries = config.maxEntries ?? DEFAULT_MAX_ENTRIES;
   if (!Number.isSafeInteger(maxFileSize) || maxFileSize <= 0) {
-    throw new Error(`allowUpload('${name}'): maxFileSize must be a positive integer`);
+    throw new LiveTSError({
+      code: 'LTS0019',
+      message: `allowUpload('${name}'): maxFileSize must be a positive integer.`
+    });
   }
   if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0 || maxEntries > 100) {
-    throw new Error(`allowUpload('${name}'): maxEntries must be an integer in 1..100`);
+    throw new LiveTSError({
+      code: 'LTS0019',
+      message: `allowUpload('${name}'): maxEntries must be an integer in 1..100.`
+    });
   }
   return { accept, maxFileSize, maxEntries };
 }

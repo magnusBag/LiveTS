@@ -4,6 +4,9 @@
   "description": "TypeScript API layer for LiveTS framework",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "livets": "dist/cli/index.js"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/magnusbag/livets.git",
@@ -27,6 +30,7 @@
   },
   "files": [
     "dist",
+    "docs",
     "README.md"
   ],
   "scripts": {
@@ -36,7 +40,8 @@
     "clean": "rm -rf dist",
     "lint": "eslint src --ext .ts",
     "lint:fix": "eslint src --ext .ts --fix",
-    "test": "tsx --test src/__tests__/*.test.ts && node --test test/"
+    "test": "npm run test:types && tsx --test src/__tests__/*.test.ts && node --test test/",
+    "test:types": "tsc -p type-tests"
   },
   "dependencies": {
     "@hono/node-server": "^1.18.2",
@@ -50,7 +55,8 @@
     "@types/busboy": "^1.5.5",
     "@types/uuid": "^9.0.0",
     "@types/ws": "^8.5.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "typescript": ">=4.5.0",

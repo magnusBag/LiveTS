@@ -1,0 +1,1 @@
+{ "title": "Text file upload with progress and limits", "difficulty": 4, "features": ["uploads", "progress", "error handling", "client JS"] }

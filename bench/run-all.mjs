@@ -38,6 +38,27 @@ const benches = [
   [
     'render',
     quick ? ['--requests', '300', '--gets', '2000'] : ['--requests', '1000', '--gets', '10000']
+  ],
+  ['push', ['--duration', quick ? '2' : '5', '--clients', '20', '--batch', '0,16']],
+  ['effects', quick ? ['--rounds', '8'] : []],
+  // Opt-in (~10 min): run with --only async-diff
+  [
+    'async-diff',
+    quick
+      ? [
+          '--budget-ms',
+          '300',
+          '--duration',
+          '2',
+          '--warmup',
+          '0.5',
+          '--heavy',
+          'list1000',
+          '--clients',
+          '4'
+        ]
+      : ['--crossover-clients', '1,4,16'],
+    { optIn: true }
   ]
 ];
 
@@ -57,8 +78,9 @@ fs.writeFileSync(
 );
 
 let failed = 0;
-for (const [name, args] of benches) {
-  if (only && !only.has(name)) continue;
+for (const [name, args, { optIn = false } = {}] of benches) {
+  if (only ? !only.has(name) : optIn) continue;
+  if (name === 'push' && L.version !== 'v2') continue; // needs pub/sub
   const out = path.join(outDir, `${name}.json`);
   console.error(`▶ ${name} (${L.version} @ ${rev}) → ${path.relative(process.cwd(), out)}`);
   const t0 = Date.now();
