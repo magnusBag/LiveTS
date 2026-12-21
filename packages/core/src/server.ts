@@ -7,7 +7,7 @@ import { readFileSync } from 'fs';
 import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import type { LiveView, LiveViewHost } from './live-view';
+import { LiveView, type LiveViewHost } from './live-view';
 
 // Any component, whatever its State/Props type parameters
 type AnyLiveView = LiveView<any, any>;
