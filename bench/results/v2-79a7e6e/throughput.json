@@ -1,0 +1,87 @@
+{
+  "bench": "throughput",
+  "version": "v2",
+  "root": "t3-fe4ed9e1-7ddbf36162facd57",
+  "rev": "79a7e6e",
+  "durationS": 10,
+  "levels": [
+    {
+      "clients": 1,
+      "durationS": 10,
+      "events": 64351,
+      "eventsPerSec": 6435,
+      "latencyMs": {
+        "p50": 0.146,
+        "p95": 0.193,
+        "p99": 0.244,
+        "max": 1.664
+      },
+      "errors": 0,
+      "serverCpuPct": 97,
+      "loadgenCpuPct": 22,
+      "serverRssMB": {
+        "idleBefore": 72.6,
+        "afterConnect": 75,
+        "duringLoad": 100,
+        "afterLoadGc": 100
+      },
+      "serverHeapUsedMB": {
+        "idleBefore": 8.6,
+        "afterLoadGc": 9.1
+      },
+      "activeComponents": 1
+    },
+    {
+      "clients": 10,
+      "durationS": 10,
+      "events": 128056,
+      "eventsPerSec": 12807,
+      "latencyMs": {
+        "p50": 0.763,
+        "p95": 0.873,
+        "p99": 0.995,
+        "max": 2.272
+      },
+      "errors": 0,
+      "serverCpuPct": 167,
+      "loadgenCpuPct": 39,
+      "serverRssMB": {
+        "idleBefore": 72.6,
+        "afterConnect": 74.8,
+        "duringLoad": 112.3,
+        "afterLoadGc": 112.3
+      },
+      "serverHeapUsedMB": {
+        "idleBefore": 8.6,
+        "afterLoadGc": 9.4
+      },
+      "activeComponents": 10
+    },
+    {
+      "clients": 100,
+      "durationS": 10,
+      "events": 129324,
+      "eventsPerSec": 12932,
+      "latencyMs": {
+        "p50": 7.634,
+        "p95": 8.308,
+        "p99": 9.309,
+        "max": 11.37
+      },
+      "errors": 0,
+      "serverCpuPct": 168,
+      "loadgenCpuPct": 40,
+      "serverRssMB": {
+        "idleBefore": 73,
+        "afterConnect": 78.5,
+        "duringLoad": 106.2,
+        "afterLoadGc": 106.2
+      },
+      "serverHeapUsedMB": {
+        "idleBefore": 8.6,
+        "afterLoadGc": 9.6
+      },
+      "activeComponents": 100
+    }
+  ]
+}
