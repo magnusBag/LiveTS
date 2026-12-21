@@ -1,7 +1,7 @@
 //! Client→server WebSocket frame parsing (wire protocol v2)
 //!
 //! Every frame is a JSON array decoded with `serde_json`:
-//! - `["e", componentId, eventName, value, checked, tagName]`
+//! - `["e", componentId, eventName, value, checked, tagName, ref?]`
 //! - `["j", componentId, joinToken]`
 //! - `["h", componentId, eventName, payload]` (client hook event)
 //! - `["p"]`
@@ -39,7 +39,7 @@ impl EventParser {
 
         match (kind, parts.len()) {
             ("p", 1) => Ok(ClientFrame::Ping),
-            ("e", 6) => Ok(ClientFrame::Event {
+            ("e", 6 | 7) => Ok(ClientFrame::Event {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 event_name: non_empty_str(&parts[2], "eventName")?,
                 value: str_field(&parts[3], "value")?,
@@ -47,6 +47,10 @@ impl EventParser {
                     LiveTSError::InvalidInput("Field 'checked' must be a boolean".to_string())
                 })?,
                 tag_name: str_field(&parts[5], "tagName")?,
+                event_ref: match parts.get(6) {
+                    None => None,
+                    Some(v) => Some(ref_field(v)?),
+                },
             }),
             ("j", 3) => Ok(ClientFrame::Join {
                 component_id: non_empty_str(&parts[1], "componentId")?,
@@ -73,6 +77,18 @@ fn str_field(value: &Value, name: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| LiveTSError::InvalidInput(format!("Field '{}' must be a string", name)))
+}
+
+/// Largest integer a JS number represents exactly (2^53 - 1).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn ref_field(value: &Value) -> Result<u64> {
+    value
+        .as_u64()
+        .filter(|r| *r <= MAX_SAFE_INTEGER)
+        .ok_or_else(|| {
+            LiveTSError::InvalidInput("Field 'ref' must be a non-negative safe integer".to_string())
+        })
 }
 
 fn non_empty_str(value: &Value, name: &str) -> Result<String> {
@@ -112,8 +128,25 @@ mod tests {
                 value: String::new(),
                 checked: false,
                 tag_name: "button".to_string(),
+                event_ref: None,
             }
         );
+    }
+
+    #[test]
+    fn test_parse_event_frame_with_ref() {
+        let parser = EventParser::new();
+        let message = format!(r#"["e","{}","save","",false,"button",42]"#, ID);
+        match parser.parse_frame(&message).unwrap() {
+            ClientFrame::Event { event_ref, .. } => assert_eq!(event_ref, Some(42)),
+            other => panic!("unexpected frame: {:?}", other),
+        }
+        let json = serde_json::to_value(parser.parse_frame(&message).unwrap()).unwrap();
+        assert_eq!(json["ref"], serde_json::json!(42));
+        // Without a ref the key is omitted entirely (old clients).
+        let old = format!(r#"["e","{}","save","",false,"button"]"#, ID);
+        let json = serde_json::to_value(parser.parse_frame(&old).unwrap()).unwrap();
+        assert!(json.get("ref").is_none());
     }
 
     #[test]
@@ -129,7 +162,9 @@ mod tests {
                 value: parsed,
                 checked,
                 tag_name,
+                event_ref,
             } => {
+                assert_eq!(event_ref, None);
                 assert_eq!(component_id, ID);
                 assert_eq!(event_name, "input");
                 assert_eq!(parsed, value);
@@ -238,6 +273,12 @@ mod tests {
             r#"["l",""]"#,
             r#"["l",1]"#,
             r#"["l","id","extra"]"#,
+            r#"["e","id","click","",false,"button",-1]"#,
+            r#"["e","id","click","",false,"button",1.5]"#,
+            r#"["e","id","click","",false,"button","1"]"#,
+            r#"["e","id","click","",false,"button",null]"#,
+            r#"["e","id","click","",false,"button",9007199254740992]"#,
+            r#"["e","id","click","",false,"button",1,2]"#,
         ];
         for frame in invalid {
             assert!(

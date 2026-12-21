@@ -4,6 +4,9 @@
 
 import { Hono, type Context } from 'hono';
 import { readFileSync } from 'fs';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { LiveView, type LiveViewHost } from './live-view';
 import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
 import { renderLayout } from './renderer';
@@ -29,9 +32,13 @@ import {
   encodeHookFrame,
   encodeNavigateFrame,
   encodeDrainFrame,
+  encodeAckFrame,
+  withPatchRef,
+  isEventRef,
   RELOAD_FRAME,
   type ClientFrame
 } from './protocol';
+import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
@@ -78,6 +85,8 @@ export class LiveTSServer {
   private eventQueues: Map<string, Promise<void>> = new Map();
   // componentId -> hook pushes made while one of its events is running (sent after its patch)
   private hookPushBuffers: Map<string, string[]> = new Map();
+  // componentId -> temp dirs of uploads not yet handed to (or finished by) the component
+  private uploadDirs: Map<string, Set<string>> = new Map();
   private readonly secret: string | Buffer;
   private readonly joinTimeoutMs: number;
   private readonly reconnectGraceMs: number;
@@ -257,6 +266,7 @@ export class LiveTSServer {
     this.pendingRenders.clear();
     this.componentsInEvent.clear();
     this.everJoined.clear();
+    this.uploadDirs.clear();
   }
 
   /**
@@ -338,23 +348,30 @@ export class LiveTSServer {
    * on this connection (see handleJoin); otherwise the event is dropped.
    * Events for the same component are processed strictly one at a time.
    * The resulting patch frame is sent to the connection via the broker.
+   *
+   * `ref` (optional, from the 7th element of the event frame) is always
+   * acknowledged once the event is done, whatever the outcome: as the 4th
+   * element of the patch frame, or with an `["a", componentId, ref]` frame.
    */
   handleClientEvent(
     connectionId: string,
     componentId: string,
     eventName: string,
-    payload: EventPayload
+    payload: EventPayload,
+    ref?: number
   ): Promise<void> {
     const pending = typeof componentId === 'string' ? this.recovering.get(componentId) : undefined;
     if (pending) {
       // An event raced the join that is re-mounting this component
       return pending.then(
-        () => this.handleClientEvent(connectionId, componentId, eventName, payload),
+        () => this.handleClientEvent(connectionId, componentId, eventName, payload, ref),
         () => undefined
       );
     }
+    const eventRef = isEventRef(ref) ? ref : undefined;
     if (typeof componentId === 'string' && !this.activeComponents.has(componentId)) {
       this.send(connectionId, RELOAD_FRAME);
+      this.sendAck(connectionId, componentId, eventRef);
       return Promise.resolve();
     }
     if (
@@ -365,14 +382,27 @@ export class LiveTSServer {
       console.warn(
         `Rejected event for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}`
       );
+      if (typeof componentId === 'string') this.sendAck(connectionId, componentId, eventRef);
       return Promise.resolve();
     }
 
-    return this.enqueueComponentTask(componentId, `event '${eventName}'`, () =>
-      this.withHookPushBuffer(componentId, () =>
-        this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
-      )
-    );
+    let acked = false;
+    return this.enqueueComponentTask(componentId, `event '${eventName}'`, async () => {
+      try {
+        await this.withHookPushBuffer(componentId, async () => {
+          acked = await this.runClientEvent(
+            connectionId,
+            componentId,
+            eventName,
+            payload ?? {},
+            eventRef
+          );
+        });
+      } finally {
+        // Every event ref is acknowledged exactly once (patch frame or "a")
+        if (!acked) this.sendAck(connectionId, componentId, eventRef);
+      }
+    });
   }
 
   /**
@@ -494,6 +524,34 @@ export class LiveTSServer {
   /** The PubSubAdapter this server uses (the in-memory default unless `pubsub` was given). */
   getPubSub(): PubSubAdapter {
     return this.pubsub;
+  }
+
+  /** Acknowledges an event ref that was not carried by a patch frame. */
+  private sendAck(connectionId: string, componentId: string, ref: number | undefined): void {
+    if (ref !== undefined) {
+      this.send(connectionId, encodeAckFrame(componentId, ref));
+    }
+  }
+
+  /**
+   * Queue helper for uploads: runs `task` on the component's queue, reporting
+   * failures to `onError` and calling `onSettled` before the next task starts.
+   */
+  private enqueue(
+    componentId: string,
+    task: () => Promise<void>,
+    onError: (e: unknown) => void,
+    onSettled?: () => void
+  ): Promise<void> {
+    return this.enqueueComponentTask(componentId, 'upload', async () => {
+      try {
+        await task();
+      } catch (e) {
+        onError(e);
+      } finally {
+        onSettled?.();
+      }
+    });
   }
 
   /**
@@ -781,6 +839,14 @@ export class LiveTSServer {
   }
 
   private setupMiddleware(): void {
+    this.app.post(LiveTSServer.UPLOAD_PATH + '/:componentId/:name', c =>
+      this.handleUploadRequest(
+        c.req.raw,
+        c.req.param('componentId') ?? '',
+        c.req.param('name') ?? ''
+      )
+    );
+
     // LiveTS connector script - serve the built client
     this.app.get('/livets/connector.js', c => {
       c.header('Content-Type', 'application/javascript');
@@ -884,15 +950,21 @@ export class LiveTSServer {
         await this.handleJoin(connectionId, frame.componentId, frame.token);
         return;
       case 'e':
-        await this.handleClientEvent(connectionId, frame.componentId, frame.eventName, {
-          type: frame.eventName,
-          target: {
-            tagName: frame.tagName.toLowerCase(),
-            value: frame.value,
-            checked: frame.checked,
-            dataset: {}
-          }
-        });
+        await this.handleClientEvent(
+          connectionId,
+          frame.componentId,
+          frame.eventName,
+          {
+            type: frame.eventName,
+            target: {
+              tagName: frame.tagName.toLowerCase(),
+              value: frame.value,
+              checked: frame.checked,
+              dataset: {}
+            }
+          },
+          frame.ref
+        );
         return;
       case 'h':
         await this.handleHookEvent(connectionId, frame.componentId, frame.eventName, frame.payload);
@@ -911,19 +983,23 @@ export class LiveTSServer {
     return parseClientFrame(raw);
   }
 
-  /** Runs one queued event: handler → render → diff → send. */
+  /**
+   * Runs one queued event: handler → render → diff → send.
+   * Returns true if `ref` was acknowledged by the patch frame it sent.
+   */
   private async runClientEvent(
     connectionId: string,
     componentId: string,
     eventName: string,
-    payload: EventPayload
-  ): Promise<void> {
+    payload: EventPayload,
+    ref?: number
+  ): Promise<boolean> {
     // Re-check: the component may have been destroyed/unbound while queued
     if (this.componentConnection.get(componentId) !== connectionId) {
-      return;
+      return false;
     }
     const component = this.activeComponents.get(componentId);
-    if (!component) return;
+    if (!component) return false;
 
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
@@ -936,7 +1012,7 @@ export class LiveTSServer {
     } catch (e) {
       console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
       component._takeNavigation(); // a failed handler does not navigate
-      return;
+      return false;
     } finally {
       this.componentsInEvent.delete(componentId);
     }
@@ -944,11 +1020,154 @@ export class LiveTSServer {
     this.setCachedHtml(componentId, newHtml);
 
     const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
+    let acked = false;
     if (message) {
-      this.send(connectionId, message);
+      this.send(connectionId, ref === undefined ? message : withPatchRef(message, ref));
+      acked = ref !== undefined;
     }
     await this.persistState(component);
+    // Ack before a navigation, so the client clears its loading state first
+    if (!acked && ref !== undefined) {
+      this.sendAck(connectionId, componentId, ref);
+      acked = true;
+    }
     this.flushNavigation(connectionId, component);
+    return acked;
+  }
+
+  // ----- File uploads (see uploads.ts) -----
+
+  static readonly UPLOAD_PATH = '/livets/upload';
+  /** Per component; bounds temp disk use to this many × the upload's max body. */
+  private static readonly MAX_CONCURRENT_UPLOADS = 4;
+
+  /**
+   * POST /livets/upload/:componentId/:name (multipart/form-data).
+   *
+   * Auth: the component's join token in the `X-LiveTS-Token` header, and the
+   * component must currently be joined by a live WebSocket. Never a cookie,
+   * so a cross-site form cannot forge it (CSRF), and a custom header forces a
+   * CORS preflight that this server does not grant. Files are streamed to a
+   * fresh temp dir with limits enforced while streaming, then the component's
+   * `handleUpload(name, files)` runs on its event queue; the re-render is
+   * pushed as a patch frame (no ref) to the joined connection.
+   */
+  async handleUploadRequest(
+    request: Request,
+    componentId: string,
+    name: string
+  ): Promise<Response> {
+    const token = request.headers.get('x-livets-token');
+    const component = this.activeComponents.get(componentId);
+    if (
+      !component ||
+      !this.isValidComponentToken(componentId, token) ||
+      !this.componentConnection.has(componentId)
+    ) {
+      return uploadResponse(403, { error: 'Forbidden' });
+    }
+    if (!isValidUploadName(name)) {
+      return uploadResponse(400, { error: 'Unknown upload' });
+    }
+    const config = component._getUploadConfig(name);
+    if (!config || typeof component.handleUpload !== 'function') {
+      return uploadResponse(400, { error: 'Unknown upload' });
+    }
+
+    if ((this.uploadDirs.get(componentId)?.size ?? 0) >= LiveTSServer.MAX_CONCURRENT_UPLOADS) {
+      return uploadResponse(429, { error: 'Too many uploads in progress' });
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'livets-upload-'));
+    this.trackUploadDir(componentId, dir);
+    let files: UploadedFile[];
+    try {
+      files = await receiveUpload(request, config, dir);
+    } catch (e) {
+      await this.releaseUploadDir(componentId, dir);
+      if (e instanceof UploadError) {
+        return uploadResponse(e.status, { error: e.message });
+      }
+      console.error(`Upload '${name}' for component ${componentId} failed:`, e);
+      return uploadResponse(500, { error: 'Upload failed' });
+    }
+
+    let status = 200;
+    let body: Record<string, unknown> = {
+      ok: true,
+      files: files.map(f => ({ name: f.name, size: f.size, type: f.type }))
+    };
+    await this.enqueue(
+      componentId,
+      async () => {
+        const live = this.activeComponents.get(componentId);
+        const connectionId = this.componentConnection.get(componentId);
+        if (live !== component || connectionId === undefined) {
+          status = 403;
+          body = { error: 'Forbidden' };
+          return;
+        }
+        // Same steps as a client event: no extra push for setState inside the
+        // handler, hook pushes after the patch, persisted state, navigation.
+        await this.withHookPushBuffer(componentId, async () => {
+          const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+          let newHtml: string;
+          this.componentsInEvent.add(componentId);
+          try {
+            await Promise.resolve(component.handleUpload!(name, files));
+            newHtml = component._render();
+          } catch (e) {
+            component._takeNavigation(); // a failed handler does not navigate
+            throw e;
+          } finally {
+            this.componentsInEvent.delete(componentId);
+          }
+          this.setCachedHtml(componentId, newHtml);
+          const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
+          if (message) this.send(connectionId, message);
+          await this.persistState(component);
+          this.flushNavigation(connectionId, component);
+        });
+      },
+      e => {
+        console.error(`Error handling upload '${name}' for component ${componentId}:`, e);
+        status = 500;
+        body = { error: 'Upload handler failed' };
+      }
+    );
+    await this.releaseUploadDir(componentId, dir);
+    return uploadResponse(status, body);
+  }
+
+  /** Join-token check shared by everything that authenticates a component. */
+  private isValidComponentToken(componentId: string, token: unknown): boolean {
+    return verifyJoinToken(this.secret, componentId, token);
+  }
+
+  private trackUploadDir(componentId: string, dir: string): void {
+    let dirs = this.uploadDirs.get(componentId);
+    if (!dirs) {
+      dirs = new Set();
+      this.uploadDirs.set(componentId, dirs);
+    }
+    dirs.add(dir);
+  }
+
+  private async releaseUploadDir(componentId: string, dir: string): Promise<void> {
+    const dirs = this.uploadDirs.get(componentId);
+    dirs?.delete(dir);
+    if (dirs?.size === 0) this.uploadDirs.delete(componentId);
+    await rm(dir, { recursive: true, force: true }).catch(e =>
+      console.error(`Failed to remove upload temp dir ${dir}:`, e)
+    );
+  }
+
+  private removeUploadDirs(componentId: string): void {
+    const dirs = this.uploadDirs.get(componentId);
+    if (!dirs) return;
+    this.uploadDirs.delete(componentId);
+    for (const dir of dirs) {
+      void rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   // ----- Navigation -----
@@ -1076,6 +1295,7 @@ export class LiveTSServer {
     this.pendingRenders.delete(componentId);
     this.componentsInEvent.delete(componentId);
     this.everJoined.delete(componentId);
+    this.removeUploadDirs(componentId);
     try {
       this.deleteCachedHtml(componentId);
     } catch {
@@ -1186,4 +1406,11 @@ export class LiveTSServer {
       return {};
     }
   }
+}
+
+function uploadResponse(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+  });
 }

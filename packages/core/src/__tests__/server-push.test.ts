@@ -66,6 +66,10 @@ class Pushy extends LiveView {
     this.log.push('slow:end');
   }
   @Event()
+  go() {
+    this.navigate('/next');
+  }
+  @Event()
   bump() {
     this.setState({ n: this.state.n + 1 });
     this.setState({ n: this.state.n + 1 });
@@ -581,4 +585,27 @@ test('a component recovered on another node still pushes server updates and hook
       ['c9', 'h', r.id]
     ]
   );
+});
+
+// ----- Interplay with loading states (event refs) -----
+
+test('an event that navigates is acked before the navigation frame', async () => {
+  const { server, sent, id } = await joined();
+  await server.handleClientEvent('c1', id, 'go', {}, 5);
+  assert.deepEqual(
+    sent.map(([, f]) => f),
+    [
+      ['a', id, 5],
+      ['n', { to: '/next', kind: 'live' }]
+    ]
+  );
+});
+
+test('a patched event carries its ref and sends nothing else', async () => {
+  const { server, sent, id } = await joined();
+  await server.handleClientEvent('c1', id, 'bump', {}, 3);
+  await sleep(10);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]![1][0], 'p');
+  assert.equal(sent[0]![1][3], 3);
 });

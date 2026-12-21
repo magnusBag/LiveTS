@@ -6,6 +6,12 @@ import { randomUUID } from 'crypto';
 import { escapeHtml } from './utils';
 import { getDecoratedEventMethod } from './decorators';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
+import {
+  resolveUploadConfig,
+  type UploadConfig,
+  type ResolvedUploadConfig,
+  type UploadedFile
+} from './uploads';
 import type {
   LiveViewState,
   EventPayload,
@@ -21,7 +27,14 @@ import type { NavigateFrame } from './protocol';
  * declared. Anything defined on LiveView.prototype (and Object.prototype) is
  * rejected as well, see isAllowedEventName().
  */
-const RESERVED_EVENT_NAMES = new Set(['constructor', 'mount', 'render', 'updated', 'unmount']);
+const RESERVED_EVENT_NAMES = new Set([
+  'constructor',
+  'mount',
+  'render',
+  'updated',
+  'unmount',
+  'handleUpload'
+]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
 
@@ -53,6 +66,7 @@ export abstract class LiveView {
   private _timers: Set<TimerHandle> = new Set();
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
+  private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -436,6 +450,36 @@ export abstract class LiveView {
     } catch (error) {
       console.error(`Error in ${what} of component ${this.componentId}:`, error);
     }
+  }
+
+  // ===== File uploads =====
+
+  /**
+   * Declares a file upload this component accepts (call it in `mount`).
+   * Markup: `<input type="file" ts-upload="avatar">`. Received files are
+   * passed to `handleUpload(name, files)`; see packages/core/src/uploads.ts.
+   *
+   *   this.allowUpload('avatar', { accept: ['.png', '.jpg'], maxFileSize: 5_000_000 });
+   */
+  protected allowUpload(name: string, config: UploadConfig): void {
+    this.uploadConfigs.set(name, resolveUploadConfig(name, config));
+  }
+
+  /** Stops accepting an upload declared with `allowUpload`. */
+  protected disallowUpload(name: string): void {
+    this.uploadConfigs.delete(name);
+  }
+
+  /**
+   * Called (on the component's event queue) with the files of a completed
+   * upload. The temp files under `file.path` are deleted when this returns:
+   * move or copy them to keep them. The component is re-rendered afterwards.
+   */
+  handleUpload?(name: string, files: UploadedFile[]): void | Promise<void>;
+
+  /** Upload config for `name`, if declared (internal use, read by the server). */
+  _getUploadConfig(name: string): ResolvedUploadConfig | undefined {
+    return this.uploadConfigs.get(name);
   }
 
   // ===== Component Lifecycle Management =====

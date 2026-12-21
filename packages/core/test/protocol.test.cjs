@@ -28,7 +28,9 @@ const frames = [
   JSON.stringify(['h', ID, 'point', { x: [1, 2.5, null], s: NASTY, ok: true }]),
   JSON.stringify(['h', ID, 'n', null]),
   JSON.stringify(['h', ID, 'n', 42]),
-  JSON.stringify(['l', ID])
+  JSON.stringify(['l', ID]),
+  JSON.stringify(['e', ID, 'save', '', false, 'button', 7]),
+  JSON.stringify(['e', ID, 'save', '', false, 'button', 0])
 ];
 const invalid = [
   '"p"',
@@ -44,7 +46,13 @@ const invalid = [
   '["l"]',
   '["l",""]',
   '["l",1]',
-  '["l","id","x"]'
+  '["l","id","x"]',
+  '["e","id","x","",false,"b",-1]',
+  '["e","id","x","",false,"b",1.5]',
+  '["e","id","x","",false,"b","1"]',
+  '["e","id","x","",false,"b",null]',
+  '["e","id","x","",false,"b",9007199254740992]',
+  '["e","id","x","",false,"b",1,2]'
 ];
 
 test('TS parser decodes v2 frames losslessly', () => {
@@ -66,6 +74,9 @@ test('TS parser decodes v2 frames losslessly', () => {
   });
   assert.deepEqual(parseClientFrame(frames[5]).payload, null);
   assert.deepEqual(parseClientFrame(frames[7]), { kind: 'l', componentId: ID });
+  assert.equal(parseClientFrame(frames[8]).ref, 7);
+  assert.equal(parseClientFrame(frames[9]).ref, 0);
+  assert.equal('ref' in parseClientFrame(frames[1]), false, 'old clients: no ref key');
   for (const raw of invalid) assert.throws(() => parseClientFrame(raw), raw);
 });
 

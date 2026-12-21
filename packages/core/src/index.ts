@@ -18,3 +18,10 @@ export { MemoryStateStore } from './state-store';
 export type { StateStore } from './state-store';
 export { createJoinToken, decodeJoinToken, verifyJoinToken } from './join-token';
 export type { MountDescriptor } from './join-token';
+export {
+  type UploadConfig,
+  type UploadedFile,
+  sanitizeFilename,
+  DEFAULT_MAX_FILE_SIZE,
+  DEFAULT_MAX_ENTRIES
+} from './uploads';
