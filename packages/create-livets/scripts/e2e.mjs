@@ -244,5 +244,6 @@ try {
   log('all checks passed');
 } finally {
   if (keep) log(`kept ${tmp}`);
-  else fs.rmSync(tmp, { recursive: true, force: true });
+  // maxRetries: a just-stopped server may still be writing .livets/traces
+  else fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
