@@ -13,6 +13,7 @@ import type {
   LiveViewMetadata,
   ComponentId
 } from './types';
+import type { NavigateFrame } from './protocol';
 
 /**
  * Names that can never be invoked as client events, regardless of how they are
@@ -30,6 +31,7 @@ export abstract class LiveView {
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
   private joinToken?: string;
+  private pendingNavigation?: NavigateFrame;
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -183,6 +185,44 @@ export abstract class LiveView {
     this.eventHandlers.delete(event);
   }
 
+  // ===== Navigation =====
+
+  /**
+   * Navigates the browser to another LiveTS page without a full reload, e.g.
+   * `this.navigate('/items')` after saving. `to` must be a same-origin path
+   * starting with `/`. The navigation is sent after the current event has been
+   * rendered and patched; the client then leaves this component (which unmounts
+   * it) and joins the new page's component over the same WebSocket. If the
+   * target is not a LiveTS page the client falls back to a normal page load.
+   */
+  protected navigate(to: string, options: { replace?: boolean } = {}): void {
+    this.queueNavigation(to, 'live', options.replace);
+  }
+
+  /**
+   * Sends the browser to `to` with a full page load. `to` is a path starting
+   * with `/` or an absolute http(s) URL.
+   */
+  protected redirect(to: string, options: { replace?: boolean } = {}): void {
+    this.queueNavigation(to, 'full', options.replace);
+  }
+
+  /** Returns and clears the navigation requested by the last handler (internal use). */
+  _takeNavigation(): NavigateFrame | undefined {
+    const nav = this.pendingNavigation;
+    this.pendingNavigation = undefined;
+    return nav;
+  }
+
+  private queueNavigation(to: string, kind: NavigateFrame['kind'], replace?: boolean): void {
+    if (!isNavigationTarget(to, kind === 'full')) {
+      throw new Error(
+        `Invalid ${kind === 'live' ? 'navigate' : 'redirect'} target ${JSON.stringify(String(to).slice(0, 200))}`
+      );
+    }
+    this.pendingNavigation = replace ? { to, kind, replace: true } : { to, kind };
+  }
+
   // ===== Component Lifecycle Management =====
 
   /**
@@ -293,4 +333,16 @@ export abstract class LiveView {
         : `${ws}<${tag}${rest}${attrs}>`
     );
   }
+}
+
+/**
+ * A same-origin path ("/a?b#c", not protocol-relative "//host" or "/\\host"),
+ * or with `allowAbsolute` an absolute http(s) URL. No control characters.
+ */
+function isNavigationTarget(to: unknown, allowAbsolute: boolean): to is string {
+  if (typeof to !== 'string' || to.length === 0 || to.length > 2048) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(to)) return false;
+  if (/^\/(?![/\\])/.test(to)) return true;
+  return allowAbsolute && /^https?:\/\/[^/\\]/i.test(to);
 }

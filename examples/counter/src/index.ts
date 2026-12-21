@@ -3,6 +3,7 @@ import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
+import { NavAFixture, NavBFixture, liveNavComponents } from './fixtures/nav-components';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -24,6 +25,14 @@ server.registerComponent('/', CounterComponent, {
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+
+// Live navigation fixtures; nav-status tells the e2e suite whether a nav
+// fixture component is still mounted on the server.
+server.registerComponent('/fixtures/nav-a', NavAFixture, { title: 'Nav A' });
+server.registerComponent('/fixtures/nav-b', NavBFixture, { title: 'Nav B' });
+app.get('/fixtures/nav-status', c =>
+  c.json({ active: liveNavComponents.has(c.req.query('id') ?? '') })
+);
 
 // Start the Hono server
 serve({

@@ -5,8 +5,10 @@
  *   client → server: ["e", componentId, eventName, value, checked, tagName]
  *                    ["j", componentId, joinToken]
  *                    ["p"]
+ *                    ["l", componentId]  (leave: navigated away from it)
  *   server → client: ["p", componentId, [[op, target, ...args], ...]]
  *                    ["r"]  (reload the page)
+ *                    ["n", {to, kind: "live" | "full", replace?}]  (navigate)
  *
  * Patch targets are element-child index paths from the component root
  * ([data-livets-id=componentId]); "" is the root itself. See below.
@@ -163,6 +165,66 @@ interface Binding {
   modifiers: Set<string>;
 }
 
+// ===== Live navigation =====
+//
+// Links marked `ts-nav` are followed without a page reload: the client fetches
+// the page with `X-LiveTS-Nav: 1`, the server answers with just the rendered
+// component(s) as JSON (see LiveTSServer), and the client leaves the old
+// components, swaps the content of the layout container, updates title and
+// history, and joins the new components on the already open socket.
+
+/** Attribute that opts a link into live navigation. */
+const NAV_ATTR = 'ts-nav';
+/** The layout element whose content is swapped (see renderLayout). */
+const NAV_CONTAINER = '[data-livets-root]';
+/** Class on <html> while a navigation fetch is in flight. */
+const LOADING_CLASS = 'ts-loading';
+
+interface NavPayload {
+  livets: 1;
+  title: string;
+  html: string;
+  styles: string[];
+  scripts: string[];
+}
+
+type NavMode = 'push' | 'replace' | 'pop';
+
+function isNavPayload(body: unknown): body is NavPayload {
+  const value = body as Partial<NavPayload> | null;
+  return (
+    value != null &&
+    value.livets === 1 &&
+    typeof value.html === 'string' &&
+    typeof value.title === 'string' &&
+    Array.isArray(value.styles) &&
+    Array.isArray(value.scripts)
+  );
+}
+
+/** Same document, ignoring the hash. */
+function samePage(a: URL, b: URL): boolean {
+  return a.origin === b.origin && a.pathname === b.pathname && a.search === b.search;
+}
+
+/**
+ * A page whose stylesheets or scripts are not all on the current page needs a
+ * real load: swapped-in markup cannot bring them along.
+ */
+function assetsAlreadyLoaded(payload: NavPayload): boolean {
+  const have = (selector: string, attr: string, url: string): boolean => {
+    const wanted = new URL(url, location.href).href;
+    return Array.from(document.querySelectorAll(selector)).some(el => {
+      const value = el.getAttribute(attr);
+      return value != null && new URL(value, location.href).href === wanted;
+    });
+  };
+  return (
+    payload.styles.every(href => have('link[rel="stylesheet"][href]', 'href', String(href))) &&
+    payload.scripts.every(src => have('script[src]', 'src', String(src)))
+  );
+}
+
 const MAX_RECONNECT_DELAY = 30000;
 const BASE_RECONNECT_DELAY = 500;
 
@@ -170,10 +232,15 @@ class LiveTSConnector {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
   private pingInterval: number | null = null;
+  /** Incremented per navigation; a response for an older one is dropped. */
+  private navSeq = 0;
+  /** The page currently rendered (popstate to a mere hash change is ignored). */
+  private currentUrl = new URL(location.href);
 
   constructor() {
     this.connect();
     this.setupEventDelegation();
+    this.setupNavigation();
   }
 
   // ----- Connection -----
@@ -214,7 +281,12 @@ class LiveTSConnector {
 
   /** (Re-)join every component on the page; done on every (re)connect. */
   private joinAll(): void {
-    document.querySelectorAll<HTMLElement>('[data-livets-id]').forEach(el => {
+    this.joinIn(document);
+  }
+
+  /** Joins every component inside `root`. */
+  private joinIn(root: ParentNode): void {
+    root.querySelectorAll<HTMLElement>('[data-livets-id]').forEach(el => {
       const id = el.dataset.livetsId;
       if (id) this.send(['j', id, el.getAttribute('data-livets-token') ?? '']);
     });
@@ -256,6 +328,9 @@ class LiveTSConnector {
         break;
       case 'r':
         window.location.reload();
+        break;
+      case 'n':
+        this.onNavigateFrame(frame[1]);
         break;
       default:
         console.warn('LiveTS: unknown server frame', frame[0]);
@@ -312,6 +387,171 @@ class LiveTSConnector {
       input.checked === true,
       element.tagName.toLowerCase()
     ]);
+  }
+
+  // ----- Live navigation -----
+
+  private setupNavigation(): void {
+    document.addEventListener('click', e => this.onNavClick(e));
+    window.addEventListener('popstate', () => this.onPopState());
+  }
+
+  /** Intercepts plain left clicks on same-origin `a[ts-nav]` links. */
+  private onNavClick(event: MouseEvent): void {
+    const plainClick =
+      event.button === 0 && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+    if (event.defaultPrevented || !plainClick) return;
+    const url = this.liveLinkTarget(event.target as Element | null);
+    if (!url) return;
+    event.preventDefault();
+    void this.navigate(url.href, 'push');
+  }
+
+  /** The URL of the `a[ts-nav]` around `el`, if the client should follow it live. */
+  private liveLinkTarget(el: Element | null): URL | null {
+    const link = el?.closest?.('a[href]') as HTMLAnchorElement | null | undefined;
+    if (!link || !link.hasAttribute(NAV_ATTR) || link.hasAttribute('download')) return null;
+    const target = link.getAttribute('target');
+    if (target && target !== '_self') return null;
+
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !/^https?:$/.test(url.protocol)) return null;
+    // Same page, only the hash differs: let the browser scroll.
+    if (url.hash && samePage(url, this.currentUrl)) return null;
+    return url;
+  }
+
+  private onPopState(): void {
+    const url = new URL(location.href);
+    if (samePage(url, this.currentUrl)) {
+      this.currentUrl = url;
+      return;
+    }
+    void this.navigate(url.href, 'pop');
+  }
+
+  /** `["n", {to, kind, replace?}]`: navigation requested by a server handler. */
+  private onNavigateFrame(frame: unknown): void {
+    const nav = frame as { to?: unknown; kind?: unknown; replace?: unknown } | null;
+    if (!nav || typeof nav.to !== 'string') return;
+    let url: URL;
+    try {
+      url = new URL(nav.to, location.href);
+    } catch {
+      return;
+    }
+    if (!/^https?:$/.test(url.protocol)) return;
+    if (nav.kind === 'live' && url.origin === location.origin) {
+      void this.navigate(url.href, nav.replace ? 'replace' : 'push');
+    } else if (nav.replace) {
+      location.replace(url.href);
+    } else {
+      location.assign(url.href);
+    }
+  }
+
+  /**
+   * Fetches `href` as a LiveTS page and swaps it in. Anything unexpected
+   * (network error, non-LiveTS response, missing container, new assets)
+   * falls back to a normal page load.
+   */
+  async navigate(href: string, mode: NavMode): Promise<void> {
+    const seq = ++this.navSeq;
+    const root = document.documentElement;
+    root.classList.add(LOADING_CLASS);
+    let page: { payload: NavPayload; url: URL } | null;
+    try {
+      page = await this.fetchPage(href, () => seq !== this.navSeq);
+    } catch (error) {
+      console.warn('LiveTS: navigation fetch failed, loading the page instead', error);
+      page = null;
+    }
+    if (seq !== this.navSeq) return; // superseded by a newer navigation
+    root.classList.remove(LOADING_CLASS);
+
+    const container = document.querySelector(NAV_CONTAINER);
+    if (page && container && assetsAlreadyLoaded(page.payload)) {
+      this.swap(container, page.payload, page.url, mode);
+    } else if (mode === 'pop') {
+      location.reload();
+    } else if (mode === 'replace') {
+      location.replace(href);
+    } else {
+      location.assign(href);
+    }
+  }
+
+  /**
+   * Fetches the nav payload for `href`; null if the response is not a
+   * same-origin LiveTS page. `stale()` cuts work short once superseded.
+   */
+  private async fetchPage(
+    href: string,
+    stale: () => boolean
+  ): Promise<{ payload: NavPayload; url: URL } | null> {
+    const response = await fetch(href, {
+      headers: { 'X-LiveTS-Nav': '1' },
+      credentials: 'same-origin'
+    });
+    const url = new URL(response.url || href);
+    const isJson = (response.headers.get('content-type') ?? '').includes('application/json');
+    if (stale() || !response.ok || !isJson || url.origin !== location.origin) return null;
+    const payload: unknown = await response.json();
+    if (!isNavPayload(payload)) return null;
+    // fetch() drops the fragment; keep it (unless the server redirected).
+    if (!response.redirected) url.hash = new URL(href).hash;
+    return { payload, url };
+  }
+
+  private swap(container: Element, payload: NavPayload, url: URL, mode: NavMode): void {
+    // Leave the old components so the server unmounts them now.
+    container.querySelectorAll<HTMLElement>('[data-livets-id]').forEach(el => {
+      const id = el.dataset.livetsId;
+      if (id) this.send(['l', id]);
+    });
+
+    this.onBeforeSwap(container);
+    if (mode !== 'pop') {
+      // Remember where we were, so going back restores the scroll position.
+      const state = typeof history.state === 'object' && history.state ? history.state : {};
+      history.replaceState({ ...state, livetsScroll: window.scrollY }, '');
+      if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+    }
+    container.innerHTML = payload.html;
+    document.title = payload.title;
+    if (mode === 'push') history.pushState({}, '', url.href);
+    else if (mode === 'replace') history.replaceState({}, '', url.href);
+    this.currentUrl = new URL(location.href);
+    this.onAfterSwap(container);
+
+    this.joinIn(container);
+    this.scrollAfterNavigation(url, mode);
+  }
+
+  /**
+   * Called right before the old content is removed. Integration point for
+   * per-element teardown (e.g. client hooks' destroy).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  private onBeforeSwap(_oldRoot: Element): void {}
+
+  /**
+   * Called right after the new content is in the DOM, before its components
+   * are joined. Integration point for per-element setup (e.g. client hooks' mount).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  private onAfterSwap(_newRoot: Element): void {}
+
+  private scrollAfterNavigation(url: URL, mode: NavMode): void {
+    if (mode === 'pop') {
+      const saved = history.state?.livetsScroll;
+      window.scrollTo(0, typeof saved === 'number' ? saved : 0);
+      return;
+    }
+    const id = url.hash ? decodeURIComponent(url.hash.slice(1)) : '';
+    const anchor = id ? document.getElementById(id) : null;
+    if (anchor) anchor.scrollIntoView();
+    else window.scrollTo(0, 0);
   }
 
   private getWebSocketUrl(): string {

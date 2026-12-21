@@ -14,9 +14,10 @@ pub type ComponentId = String;
 /// - `["e", componentId, eventName, value, checked, tagName]`
 /// - `["j", componentId, joinToken]`
 /// - `["p"]`
+/// - `["l", componentId]` (leave: the client navigated away from it)
 ///
 /// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
-/// TypeScript (serialized as `{"kind": "e" | "j" | "p", ...}`).
+/// TypeScript (serialized as `{"kind": "e" | "j" | "p" | "l", ...}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ClientFrame {
@@ -32,6 +33,8 @@ pub enum ClientFrame {
     Join { component_id: String, token: String },
     #[serde(rename = "p")]
     Ping,
+    #[serde(rename = "l", rename_all = "camelCase")]
+    Leave { component_id: String },
 }
 
 /// Component HTML cache entry

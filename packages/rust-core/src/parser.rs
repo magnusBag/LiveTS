@@ -4,6 +4,7 @@
 //! - `["e", componentId, eventName, value, checked, tagName]`
 //! - `["j", componentId, joinToken]`
 //! - `["p"]`
+//! - `["l", componentId]`
 
 use crate::types::*;
 use serde_json::Value;
@@ -49,6 +50,9 @@ impl EventParser {
             ("j", 3) => Ok(ClientFrame::Join {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 token: str_field(&parts[2], "token")?,
+            }),
+            ("l", 2) => Ok(ClientFrame::Leave {
+                component_id: non_empty_str(&parts[1], "componentId")?,
             }),
             (kind, len) => Err(LiveTSError::InvalidInput(format!(
                 "Unknown frame kind '{}' with {} elements",
@@ -144,6 +148,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_leave_frame() {
+        let parser = EventParser::new();
+        let frame = format!(r#"["l","{}"]"#, ID);
+        let parsed = parser.parse_frame(&frame).unwrap();
+        assert_eq!(
+            parsed,
+            ClientFrame::Leave {
+                component_id: ID.to_string()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!({ "kind": "l", "componentId": ID })
+        );
+    }
+
+    #[test]
     fn test_ping_message() {
         let parser = EventParser::new();
         assert!(parser.is_ping(r#"["p"]"#));
@@ -168,6 +189,10 @@ mod tests {
             r#"["e","id","click","","1","button"]"#,
             r#"["j","id"]"#,
             r#"["j","",""]"#,
+            r#"["l"]"#,
+            r#"["l",""]"#,
+            r#"["l",1]"#,
+            r#"["l","id","extra"]"#,
         ];
         for frame in invalid {
             assert!(
