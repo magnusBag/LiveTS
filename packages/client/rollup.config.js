@@ -1,7 +1,7 @@
 import typescript from '@rollup/plugin-typescript';
 import terser from '@rollup/plugin-terser';
 
-export default {
+const connector = {
   input: 'src/connector.ts',
   output: [
     {
@@ -41,3 +41,19 @@ export default {
     })
   ]
 };
+
+// Dev-only DevTools panel, served by the core at /_livets/devtools.js and
+// fetched on first use (never part of the connector bundle).
+const devtools = {
+  input: 'src/devtools.ts',
+  output: { file: 'dist/devtools.js', format: 'iife' },
+  plugins: [
+    typescript({
+      tsconfig: './tsconfig.json',
+      sourceMap: false,
+      declaration: false
+    })
+  ]
+};
+
+export default [connector, devtools];

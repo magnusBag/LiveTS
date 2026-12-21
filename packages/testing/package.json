@@ -1,0 +1,49 @@
+{
+  "name": "@magnusbag/livets-testing",
+  "version": "0.1.4",
+  "description": "Test LiveTS components without a browser: mount, send events, inspect HTML, patches and hook pushes; replay recorded sessions",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/magnusbag/livets.git",
+    "directory": "packages/testing"
+  },
+  "keywords": [
+    "livets",
+    "testing",
+    "liveview",
+    "server-rendered"
+  ],
+  "author": "Magnus Bag <magnus@example.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/magnusbag/livets#readme",
+  "bugs": {
+    "url": "https://github.com/magnusbag/livets/issues"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "build:watch": "tsc --watch",
+    "clean": "rm -rf dist",
+    "test": "tsx --test src/__tests__/*.test.ts"
+  },
+  "peerDependencies": {
+    "@magnusbag/livets-core": "^0.1.4"
+  },
+  "devDependencies": {
+    "@magnusbag/livets-core": "*",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0",
+    "zod": "^4.6.7"
+  },
+  "dependencies": {
+    "fast-check": "^4.11.0"
+  },
+  "bin": {
+    "livets": "dist/cli.js"
+  }
+}

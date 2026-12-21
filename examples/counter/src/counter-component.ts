@@ -2,19 +2,44 @@
  * Counter Component - A simple LiveView example
  */
 
-import { LiveView, Event, html, classNames } from '@magnusbag/livets-core';
+import {
+  LiveView,
+  Event,
+  html,
+  classNames,
+  type InferOutput,
+  type Invariants
+} from '@magnusbag/livets-core';
+import { z } from 'zod';
 
-interface CounterState {
-  count: number;
-  step: number;
-  isPositive: boolean;
-}
+// The state schema: checked after every handler in dev and in tests
+const CounterState = z.object({
+  count: z.number().int(),
+  step: z.number().int().positive()
+});
+type CounterState = InferOutput<typeof CounterState>;
 
-export class CounterComponent extends LiveView {
+// What the step slider sends. The browser enforces min/max only on the
+// slider itself; the schema enforces them at the server boundary.
+const SetStep = z.object({
+  target: z.object({
+    value: z
+      .string()
+      .regex(/^(10|[1-9])$/)
+      .transform(Number)
+  })
+});
+
+export class CounterComponent extends LiveView<CounterState> {
+  static stateSchema = CounterState;
+  // Rules that hold after every event, whatever the order
+  static invariants: Invariants<CounterState> = {
+    stepWithinSlider: s => s.step <= 10
+  };
+
   protected state: CounterState = {
     count: 0,
-    step: 1,
-    isPositive: true
+    step: 1
   };
 
   async mount(): Promise<void> {
@@ -48,14 +73,14 @@ export class CounterComponent extends LiveView {
 
         <div class="flex gap-3 justify-center mb-6">
           <button
-            ts-on:click="decrement"
+            ts-on:click=${this.handler('decrement')}
             class="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600 transition-colors"
           >
             -${step}
           </button>
 
           <button
-            ts-on:click="increment"
+            ts-on:click=${this.handler('increment')}
             class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors"
           >
             +${step}
@@ -71,21 +96,21 @@ export class CounterComponent extends LiveView {
             min="1"
             max="10"
             value="${step}"
-            ts-on:input="setStep"
+            ts-on:input=${this.handler('setStep')}
             class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer"
           />
         </div>
 
         <div class="flex gap-3 justify-center">
           <button
-            ts-on:click="reset"
+            ts-on:click=${this.handler('reset')}
             class="px-4 py-2 bg-gray-500 text-white rounded hover:bg-gray-600 transition-colors"
           >
             Reset
           </button>
 
           <button
-            ts-on:click="random"
+            ts-on:click=${this.handler('random')}
             class="px-4 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 transition-colors"
           >
             Random
@@ -99,7 +124,8 @@ export class CounterComponent extends LiveView {
     `;
   }
 
-  // Event handlers: only @Event()-decorated methods are callable from the client
+  // Event handlers: only @Event()-decorated methods are callable from the client.
+  // Templates bind them with ${this.handler('name')}, so a typo fails to compile.
   @Event()
   increment(): void {
     this.setState({
@@ -123,18 +149,19 @@ export class CounterComponent extends LiveView {
 
   @Event()
   random(): void {
-    const newCount = Math.floor(Math.random() * 201) - 100; // Random between -100 and 100
+    // this.ctx.random() instead of Math.random(): recorded in the session trace,
+    // so replaying a session reproduces the same "random" count
+    const newCount = this.ctx.randomInt(-100, 100);
     this.setState({
       count: newCount
     });
   }
 
-  @Event()
-  setStep(payload: any): void {
-    const step = parseInt(payload.target.value, 10);
-    if (!isNaN(step) && step > 0) {
-      this.setState({ step });
-    }
+  // The payload is validated against SetStep before this runs; `value` is
+  // already a number between 1 and 10
+  @Event({ payload: SetStep })
+  setStep(event: InferOutput<typeof SetStep>): void {
+    this.setState({ step: event.target.value });
   }
 
   updated(): void {

@@ -1,0 +1,85 @@
+{
+  "name": "livets-vscode",
+  "displayName": "LiveTS",
+  "description": "LiveTS templates in VS Code: HTML highlighting in html`` templates, ts-* attribute completion, handler checks and go-to-definition, snippets.",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "magnusbag",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/magnusbag/livets.git",
+    "directory": "packages/vscode"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "livets",
+    "liveview",
+    "html",
+    "tagged template"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/stage-plugin.mjs",
+    "clean": "rm -rf dist node_modules/livets-ts-plugin *.vsix",
+    "test": "tsx --test src/__tests__/*.test.ts",
+    "package": "npm run build && node scripts/package.mjs"
+  },
+  "contributes": {
+    "grammars": [
+      {
+        "injectTo": [
+          "source.ts",
+          "source.tsx",
+          "source.js",
+          "source.js.jsx"
+        ],
+        "scopeName": "inline.livets-html",
+        "path": "./syntaxes/livets-html.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.html": "html",
+          "meta.template.expression.ts": "typescript"
+        }
+      },
+      {
+        "injectTo": [
+          "source.ts",
+          "source.tsx",
+          "source.js",
+          "source.js.jsx"
+        ],
+        "scopeName": "inline.livets-attributes",
+        "path": "./syntaxes/livets-attributes.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "typescript",
+        "path": "./snippets/livets.code-snippets"
+      },
+      {
+        "language": "javascript",
+        "path": "./snippets/livets-hooks.code-snippets"
+      },
+      {
+        "language": "typescript",
+        "path": "./snippets/livets-hooks.code-snippets"
+      }
+    ],
+    "typescriptServerPlugins": [
+      {
+        "name": "livets-ts-plugin",
+        "enableForWorkspaceTypeScriptVersions": true
+      }
+    ]
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}

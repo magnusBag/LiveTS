@@ -172,6 +172,42 @@ original (3 runs).
 | original @ ba12999 | +3500 ms (past join timeout)                     | 11,200           | 171.8  | 41.1        |
 | original @ ba12999 | +8500 ms                                         | 11,200           | 122.4  | 41          |
 
+### 6. Declared effects: scope cost per event
+
+`node bench/effects.mjs` (in-process, no network; see the script header).
+One iteration is LiveView's own per-event work: `handleEvent()` then
+`_render()` of a one-number counter. Measured on `feat/declared-effects`, same
+machine, Node v26.14.0, while other jobs were running (load average 7–19 on 16
+cores), so the table uses the fastest of 30 interleaved 50 ms rounds; median
+rounds were about 2× slower across the board. Raw JSON:
+`results/effects/effects.json`.
+
+| Case                                                     | ns per event | Over its baseline |
+| -------------------------------------------------------- | ------------ | ----------------- |
+| unchecked (no declarations, no scope)                    | 1,042        | baseline          |
+| checked (handler scope + render purity check)            | 1,650        | **+608**          |
+| unchecked, handler makes one `this.fx` resource call     | 1,442        | baseline          |
+| checked, same `this.fx` call (checked against the scope) | 2,330        | +887              |
+| unchecked, async handler (one `await`)                   | 1,324        | baseline          |
+| checked, async handler                                   | 2,025        | +701              |
+| checked class, `effects: { mode: 'off' }`                | 1,012        | ±0 (noise)        |
+| checked + ambient interception, one `process.env` read   | 2,726        | +1,076 vs checked |
+
+What it means:
+
+- The scope costs about **0.6–0.7 µs per event** of a checked component: one
+  `AsyncLocalStorage.run` for the handler (`render()` uses a plain variable,
+  since it is synchronous) and a cached, immutable scope object. Against the
+  measured event round trip of ~150 µs p50 (section 2) that is about 0.4%.
+  Unchecked components and `mode: 'off'` pay nothing measurable.
+- A checked `this.fx` call adds about 0.3 µs on top (the check, plus a
+  trusted `AsyncLocalStorage.run` around the adapter call).
+- An ambient `process.env` read inside a scope costs about 1 µs (Proxy,
+  scope lookup and check). Read configuration at start-up, not per event.
+- An earlier version that built the declared set and two ALS scopes per
+  event cost ~1.1 µs; caching scopes per instance and dropping the render ALS
+  scope halved it.
+
 Notes on the tables:
 
 - **ops**: patch op codes in the frame, with counts. v2: `t` text, `a` attribute,
