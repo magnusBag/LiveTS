@@ -133,19 +133,25 @@ Server-initiated updates (timers, pub/sub) take the same path from
 Every WebSocket frame is a JSON array. You only need this when debugging in the
 browser's network tab; `packages/core/src/protocol.ts` is the reference.
 
-| Direction       | Frame                                         | Meaning                                             |
-| --------------- | --------------------------------------------- | --------------------------------------------------- |
-| client → server | `["j", id, token]`                            | join a rendered component (signed token)            |
-| client → server | `["e", id, event, value, checked, tag, ref?]` | DOM event; `ref` drives loading states              |
-| client → server | `["h", id, event, payload]`                   | event from a client hook                            |
-| client → server | `["l", id]`                                   | leave (navigated away)                              |
-| client → server | `["p"]`                                       | ping                                                |
-| server → client | `["p", id, patches, ref?]`                    | patches, with the ref of the event that caused them |
-| server → client | `["a", id, ref]`                              | event done, nothing to patch                        |
-| server → client | `["h", id, event, payload]`                   | push to client hooks                                |
-| server → client | `["n", {to, kind, replace?}]`                 | navigate (`live` or `full`)                         |
-| server → client | `["d", reconnectWindowMs]`                    | server draining: reconnect, no reload               |
-| server → client | `["r"]`                                       | reload (component unknown and not recoverable)      |
+| Direction       | Frame                                                | Meaning                                                                          |
+| --------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| client → server | `["j", id, token]`                                   | join a rendered component (signed token)                                         |
+| client → server | `["e", id, event, value, checked, tag, ref?, meta?]` | DOM event; `ref` drives loading states, `meta` (keyboard events) carries the key |
+| client → server | `["h", id, event, payload]`                          | event from a client hook                                                         |
+| client → server | `["l", id]`                                          | leave (navigated away)                                                           |
+| client → server | `["p"]`                                              | ping                                                                             |
+| server → client | `["p", id, patches, ref?]`                           | patches, with the ref of the event that caused them                              |
+| server → client | `["a", id, ref]`                                     | event done, nothing to patch                                                     |
+| server → client | `["h", id, event, payload]`                          | push to client hooks                                                             |
+| server → client | `["n", {to, kind, replace?}]`                        | navigate (`live` or `full`)                                                      |
+| server → client | `["d", reconnectWindowMs]`                           | server draining: reconnect, no reload                                            |
+| server → client | `["r"]`                                              | reload (component unknown and not recoverable)                                   |
+
+`meta` is optional and only valid after a `ref`: an object
+`{key, ctrlKey?, shiftKey?, altKey?, metaKey?}` (missing modifiers mean
+`false`, unknown fields are ignored). The client sends it for `keydown` and
+`keyup` only, so frames for other events keep the 7-element shape older
+servers accept.
 
 A patch is `[op, target, ...args]`, where `target` is the path of element-child
 indices from the component root (`""` is the root): `t` text, `a` set
@@ -233,7 +239,42 @@ Use `ts-on:` attributes to bind events:
 <a href="/x" ts-on:click.prevent="open">Open</a>
 ```
 
-Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+Supported events:
+
+| Binding         | Fires on                                  | Extra payload fields                              |
+| --------------- | ----------------------------------------- | ------------------------------------------------- |
+| `ts-on:click`   | `click`                                   |                                                   |
+| `ts-on:input`   | `input` (every change of a field's value) |                                                   |
+| `ts-on:change`  | `change` (committed value)                |                                                   |
+| `ts-on:submit`  | `submit` (always prevents the default)    |                                                   |
+| `ts-on:keydown` | `keydown`                                 | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:keyup`   | `keyup`                                   | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:focus`   | the element itself gaining focus          |                                                   |
+| `ts-on:blur`    | the element itself losing focus           |                                                   |
+
+Every handler gets `payload.type` (the handler name) and `payload.target`
+(`tagName`, `value`, `checked` of the bound element). Keyboard handlers also
+get the pressed `key` (as in `KeyboardEvent.key`, e.g. `"a"`, `"Enter"`,
+`"Escape"`) and the modifier state:
+
+```typescript
+// <input ts-on:keydown="keydown" />
+@Event() keydown(payload: any) {
+  if (payload.key === 'Enter' && !payload.shiftKey) this.search(payload.target.value);
+}
+```
+
+`keydown` fires before the key changes the field, so `payload.target.value`
+is the value before that key. Like the other events, keyboard bindings are
+found from the event target upwards, so a binding on a container hears keys
+typed in any field inside it. `focus` and `blur` don't bubble in the DOM, and
+their bindings only match the element that gained or lost focus (the client
+listens for `focusin`/`focusout` to delegate them).
+
+Modifiers: `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+
+Mouse movement, touch, drag, clipboard and media events are not delegated;
+use a [client hook](#client-hooks-js-interop) for those.
 
 ### Server-initiated updates
 
