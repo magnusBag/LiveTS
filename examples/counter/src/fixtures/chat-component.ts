@@ -38,10 +38,12 @@ function isChatMessage(value: unknown): value is ChatMessage {
   return typeof v?.from === 'string' && typeof v?.text === 'string';
 }
 
-/** Props come from the query string (`?room=...&name=...`). */
+/** Props come from the query string (`?room=...&name=...&user=...`). */
 interface ChatProps {
   room?: string;
   name?: string;
+  /** Presence key (defaults to `name`); tabs of one user share it. */
+  user?: string;
 }
 
 export class ChatFixture extends LiveView<ChatState, ChatProps> {
