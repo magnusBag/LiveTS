@@ -21,7 +21,25 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 
 ## Quick Start
 
-### Installation
+### Create an app
+
+```bash
+npm create livets my-app
+cd my-app
+npm install
+npm run dev     # http://localhost:3000
+```
+
+It asks for a template, or pass one: `npm create livets my-app -- --template app`.
+
+- `counter`: one live component, the smallest app.
+- `app`: a few pages with `ts-nav` live navigation, a counter shared by every
+  visitor and a chat, both over pub/sub.
+
+Each comes with a `tsconfig.json`, `dev`, `build` and `start` scripts and a
+short README.
+
+### Add to an existing project
 
 ```bash
 npm install @magnusbag/livets-core @magnusbag/livets-client @magnusbag/livets-rust-core
@@ -889,9 +907,15 @@ npm run build
 ### Running tests
 
 ```bash
-npm test                          # Rust tests
-cd packages/core && npm test      # TypeScript tests (node:test via tsx)
+npm test                          # Rust tests + TypeScript unit tests (node:test via tsx)
+npm run test:e2e                  # Playwright suite against examples/counter
+npm run test:create               # npm create livets end to end (after npm run build)
 ```
+
+`test:create` packs the workspace packages, scaffolds both templates with the
+packed CLI, installs them from the tarballs, then type-checks, builds and
+starts each app. It needs network access for the templates' other
+dependencies (hono, tsx, typescript).
 
 ### Running examples
 
