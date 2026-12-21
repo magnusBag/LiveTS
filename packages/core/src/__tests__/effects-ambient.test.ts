@@ -340,10 +340,14 @@ test('allowed ambient calls do not re-check their own internals (no false positi
 
 test('bypass 1: references captured before the patch are not intercepted', async () => {
   const { run } = await sandbox();
-  assert.equal(
-    run('run', () => capturedReadFileSync(secretFile, 'utf8')),
-    'top secret'
-  );
+  // Node 18's fs.readFileSync calls the exported fs.openSync, which is patched,
+  // so there even a captured readFileSync is checked; from Node 20 it is not.
+  if (Number(process.versions.node.split('.')[0]) >= 20) {
+    assert.equal(
+      run('run', () => capturedReadFileSync(secretFile, 'utf8')),
+      'top secret'
+    );
+  }
   const res = (await run('run', () => capturedFetch(`http://127.0.0.1:${port}/`))) as Response;
   assert.equal(await res.text(), 'pong');
 });
