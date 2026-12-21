@@ -88,52 +88,78 @@ pub struct EventTarget {
     pub checked: Option<bool>,
 }
 
-/// DOM patch operation for updating the client-side DOM
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// DOM patch operation for updating the client-side DOM.
+///
+/// Targets are element paths relative to the component root (the element
+/// carrying `data-livets-id`): `""` is the root itself, `"0.3.1"` means
+/// `root.children[0].children[3].children[1]`. Only element children count,
+/// so text, whitespace and comment nodes never shift a path. Patches must be
+/// applied in the order they are emitted; see `differ.rs` for the ordering
+/// rule and the wire format produced by [`DomPatch::to_wire`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DomPatch {
-    ReplaceText {
-        selector: String,
-        content: String,
-    },
-    UpdateText {
-        selector: String,
-        text: String,
-    },
+    /// `["t", target, text]`: set `textContent` (text is already entity-decoded).
+    SetText { target: String, text: String },
+    /// `["a", target, attr, value]`: set an attribute (value is entity-decoded).
     SetAttribute {
-        selector: String,
+        target: String,
         attr: String,
         value: String,
     },
-    RemoveAttribute {
-        selector: String,
-        attr: String,
-    },
-    ReplaceElement {
-        selector: String,
-        html: String,
-    },
-    InsertElement {
+    /// `["r", target, attr]`: remove an attribute.
+    RemoveAttribute { target: String, attr: String },
+    /// `["h", target, html]`: replace the element's children with `html`.
+    SetInnerHtml { target: String, html: String },
+    /// `["e", target, html]`: replace the element itself (`outerHTML`).
+    ReplaceElement { target: String, html: String },
+    /// `["i", parent, index, html]`: insert `html` (one element) so that it
+    /// becomes element child number `index` of `parent` (append when
+    /// `index == parent.children.length`).
+    InsertChild {
         parent: String,
-        position: InsertPosition,
+        index: usize,
         html: String,
     },
-    RemoveElement {
-        selector: String,
-    },
-    ReplaceInnerHtml {
-        selector: String,
-        html: String,
+    /// `["x", target]`: remove the element.
+    RemoveElement { target: String },
+    /// `["m", parent, from, to]`: move element child `from` of `parent` so
+    /// that it ends up at element index `to`.
+    MoveChild {
+        parent: String,
+        from: usize,
+        to: usize,
     },
 }
 
-/// Position for inserting new elements
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum InsertPosition {
-    BeforeBegin,
-    AfterBegin,
-    BeforeEnd,
-    AfterEnd,
+impl DomPatch {
+    /// Encodes the patch as a protocol v2 JSON array `[op, target, ...args]`.
+    pub fn to_wire(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            DomPatch::SetText { target, text } => json!(["t", target, text]),
+            DomPatch::SetAttribute {
+                target,
+                attr,
+                value,
+            } => json!(["a", target, attr, value]),
+            DomPatch::RemoveAttribute { target, attr } => json!(["r", target, attr]),
+            DomPatch::SetInnerHtml { target, html } => json!(["h", target, html]),
+            DomPatch::ReplaceElement { target, html } => json!(["e", target, html]),
+            DomPatch::InsertChild {
+                parent,
+                index,
+                html,
+            } => json!(["i", parent, index, html]),
+            DomPatch::RemoveElement { target } => json!(["x", target]),
+            DomPatch::MoveChild { parent, from, to } => json!(["m", parent, from, to]),
+        }
+    }
+
+    /// Encodes a list of patches as a protocol v2 JSON array of patch arrays.
+    pub fn list_to_wire(patches: &[DomPatch]) -> serde_json::Value {
+        serde_json::Value::Array(patches.iter().map(DomPatch::to_wire).collect())
+    }
 }
 
 /// WebSocket message types
