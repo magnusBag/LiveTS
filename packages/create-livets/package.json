@@ -1,0 +1,47 @@
+{
+  "name": "create-livets",
+  "version": "0.1.0",
+  "description": "Scaffold a new LiveTS app: npm create livets my-app",
+  "bin": {
+    "create-livets": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "!dist/__tests__",
+    "templates",
+    "versions.json",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/magnusbag/livets.git",
+    "directory": "packages/create-livets"
+  },
+  "keywords": [
+    "livets",
+    "create",
+    "scaffold",
+    "template",
+    "liveview"
+  ],
+  "author": "Magnus Bag <magnus@example.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/magnusbag/livets#readme",
+  "bugs": {
+    "url": "https://github.com/magnusbag/livets/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/sync-versions.mjs && tsc",
+    "prepack": "npm run build",
+    "clean": "rm -rf dist versions.json",
+    "test": "node scripts/sync-versions.mjs && tsx --test src/__tests__/*.test.ts",
+    "test:e2e": "node scripts/e2e.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
+  }
+}
