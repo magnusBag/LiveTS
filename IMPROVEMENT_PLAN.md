@@ -21,6 +21,7 @@ _Last reviewed: December 2026 (after PR #5)_
 | Rate control             | `ts-debounce="ms"`, `ts-throttle="ms"` (leading + trailing)                                                                                  | `connector.ts`                                           |
 | Security                 | Signed join tokens, handler allowlist (`@Event`, static `events`, `this.on()`), one connection per component                                 | `join-token.ts`, `decorators.ts`, `server.ts`            |
 | Server-initiated updates | `setState` pushes, managed timers, pub/sub (`InMemoryPubSub`, pluggable `PubSubAdapter`)                                                     | `live-view.ts`, `pubsub.ts`                              |
+| Render skipping          | No render/diff when state is unchanged (`forceRender()`, `static alwaysRender`), updates coalesced per tick or `renderBatchMs` window        | `live-view.ts`, `server.ts`                              |
 | JS interop               | Client hooks (mounted/updated/destroyed, `pushEvent`, server → hook pushes), `ts-update="ignore"` regions                                    | `connector.ts`                                           |
 | Navigation               | `ts-nav` links swap views over the open socket; server-side `navigate`                                                                       | `connector.ts`, `server.ts`                              |
 | Loading states           | Event refs and acks, `ts-loading` class, `ts-disable-with`                                                                                   | `connector.ts`, `server.ts`                              |
@@ -28,7 +29,7 @@ _Last reviewed: December 2026 (after PR #5)_
 | Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub               | `server.ts`, `state-store.ts`                            |
 | Type safety              | `strict` TypeScript in core                                                                                                                  | `packages/core/tsconfig.json`                            |
 | Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI | `.github/workflows/ci.yml`                               |
-| Benchmarks               | Reproducible suite: round trip, throughput, diff, render                                                                                     | `bench/`, `bench/RESULTS.md`                             |
+| Benchmarks               | Reproducible suite: round trip, throughput, diff, render, server pushes                                                                      | `bench/`, `bench/RESULTS.md`                             |
 
 Current numbers (Ryzen 7 5800H, loopback, see `bench/RESULTS.md`): event round
 trip p50 0.15 ms, ~13,800 events/s per Node process, 1000-row list diff 1.6 ms,
@@ -144,8 +145,6 @@ note in an issue.
 
 **Performance**
 
-- Skip render when state is unchanged (shallow compare on `setState`).
-- Batch several patches for one component in the same tick into one frame.
 - Move diffing off the main JS thread for large components (worker or async
   napi task). The README already notes diffs block the event loop.
 

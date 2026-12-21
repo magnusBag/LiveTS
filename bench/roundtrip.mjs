@@ -5,7 +5,9 @@
 // Server runs in a separate process (bench/lib/server-proc.mjs). One client:
 // GET / → extract component id (+ join token) → WS connect → join (v2) →
 // warmup → N sequential `increment` events, each timed from ws.send() to the
-// arrival of its patch frame.
+// arrival of its patch frame. On protocol v2 a second client then sends N
+// `noop` events (handler sets state to the value it already has) with event
+// refs, each timed until its patch or ack frame arrives.
 //
 //   node bench/roundtrip.mjs [--root <checkout>] [--n 5000] [--warmup 500] [--out f.json]
 
@@ -49,6 +51,29 @@ try {
   }
   const wallMs = performance.now() - t0;
   const s = summarize(lat);
+
+  let noop;
+  if (server.version === 'v2') {
+    const c2 = await openClient(L, server, { refs: true });
+    await new Promise(r => setTimeout(r, 100));
+    for (let i = 0; i < WARMUP; i++) await c2.send('noop');
+    const nl = [];
+    const n0 = performance.now();
+    for (let i = 0; i < N; i++) nl.push((await c2.send('noop')).ms);
+    const nWall = performance.now() - n0;
+    const ns = summarize(nl);
+    noop = {
+      latencyMs: {
+        mean: round(ns.mean, 3),
+        p50: round(ns.p50, 3),
+        p95: round(ns.p95, 3),
+        p99: round(ns.p99, 3),
+        max: round(ns.max, 3)
+      },
+      eventsPerSec: round(N / (nWall / 1000), 0)
+    };
+    c2.close();
+  }
   const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
   result = {
     bench: 'roundtrip',
@@ -65,6 +90,7 @@ try {
       max: round(s.max, 3)
     },
     eventsPerSec: round(N / (wallMs / 1000), 0),
+    noop,
     wire: {
       clientFrameBytes: round(avg(outBytes), 1),
       serverFrameBytesAvg: round(avg(inBytes), 1),

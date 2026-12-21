@@ -18,7 +18,7 @@ npm run bench:quick                  # shorter runs, for smoke-testing the scrip
 node bench/report.mjs bench/results/v2-<rev>            # markdown tables
 ```
 
-`npm run bench` writes `bench/results/<version>-<git rev>/{machine,differ,roundtrip,throughput,render}.json`.
+`npm run bench` writes `bench/results/<version>-<git rev>/{machine,differ,roundtrip,throughput,render,push}.json`.
 
 ## Comparing against another checkout (e.g. the pre-rewrite code)
 
@@ -51,6 +51,7 @@ generator, so client and server do not share an event loop.
 | `render.mjs`     | (a) p50/p99 time of GET `/` (full server-side render) over 1000 sequential keep-alive requests. (b) 10,000 GETs that never open a socket, then `activeComponents`, RSS and heapUsed (after a forced GC) right away and again after the join timeout. The server runs with `joinTimeoutMs = 2000` (v2). The original version has no reaper.                                                                                                                                                                                                                 | `--requests`, `--gets`, `--join-timeout-ms`              |
 | `effects.mjs`    | Declared effects: ns per event of `handleEvent()` + `_render()` in-process, for unchecked vs checked components (handler scope + render purity), with a `this.fx` call, an async handler, `mode: 'off'`, and an ambient `process.env` read. Reports the fastest and the median of many interleaved short rounds.                                                                                                                                                                                                                                           | `--budget-ms` (50), `--rounds` (30)                      |
 | `devtools.mjs`   | Overhead of dev introspection: three server modes, `production` (`NODE_ENV=production`, nothing constructed), `off` (`devtools: false`) and `on`. In-process µs per event through `handleClientEvent` (best of N interleaved rounds), then WebSocket round trips and C-client throughput per mode (median over rounds, mode order rotated each round). Not part of `run-all.mjs`.                                                                                                                                                                          | `--rounds`, `--inproc-rounds`, `--clients`, `--duration`, `--modes` |
+| `push.mjs`       | Server pushes over pub/sub (protocol v2 only). C sockets each join K `BenchChat` components (a 50-message list). The server process publishes chat messages itself: `steady` (`--rate` per second, one per timer callback), `burst` (every second `--burst` messages, each from its own `setImmediate`), `multi` (steady, 5 components per socket). Reports frames received, frames per component per message, publish → patch latency p50/p99, server CPU, KB/s, and whether every component got the last message. `--batch 0,16` repeats each scenario per `renderBatchMs` value (ignored by checkouts without the option). | `--clients` (100), `--duration` (5), `--rate`, `--burst`, `--batch`, `--scenarios` |
 | `run-all.mjs`    | Runs all of the above for one checkout and records machine info.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `--root`, `--out-dir`, `--quick`, `--only differ,render` |
 | `report.mjs`     | Builds markdown tables from one or two result directories.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `report.mjs <dir> [<baseline dir>]`                      |
 
@@ -85,6 +86,7 @@ called by name):
   still happens; the server's stdout goes to `/dev/null`.
 - `BenchList`: `<ul>` with N `<li class="row">` rows.
 - `BenchPage`: about 50 KB of sections, headings, paragraphs and tables.
+- `BenchChat`: subscribes to `bench:room` and lists the last 50 messages (`ts-key` rows), served at `/chat` (v2 only). Used by `push.mjs`.
 
 ## Reproducibility notes
 

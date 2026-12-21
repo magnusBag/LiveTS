@@ -21,6 +21,71 @@ Raw JSON is in [`results/`](results/). For how to re-run, see [README.md](README
 >
 > The tables below are from the `79a7e6e` run.
 
+## Render skipping and push coalescing (2026-12-21)
+
+Before: `main` @ `7f89730`. After: this branch (render skipping, coalescing of
+server-initiated renders per event-loop turn or `renderBatchMs` window). Same
+machine as below, `performance` governor, but the machine was shared with
+other heavy jobs (load average 10–18 on 16 threads) during the runs, so
+absolute numbers are noisier and slower than in the tables further down. To
+make the comparison fair, before / after / variant runs were interleaved,
+three rounds each; the numbers are medians of the three. Raw JSON:
+[`results/render-skip/`](results/render-skip/) (`before-N`, `after-N`,
+`with-write-batching-N`).
+
+**Client events** (`roundtrip.mjs`, `throughput.mjs`):
+
+| Metric                                           | before                    | after                     |
+| ------------------------------------------------ | ------------------------- | ------------------------- |
+| Increment round trip p50 / p99                   | 0.184 / 0.337 ms          | 0.178 / 0.277 ms          |
+| No-op event round trip p50 / p99 (ack, no patch) | 0.093 / 0.167 ms          | 0.084 / 0.151 ms          |
+| No-op events/s, sequential                       | 9,511                     | 10,487                    |
+| Throughput C = 1 / 10 / 100                      | 5,506 / 10,904 / 11,835/s | 5,617 / 11,073 / 12,067/s |
+| p99 latency at C = 100                           | 13.1 ms                   | 11.6 ms                   |
+
+Increments change state on every event, so nothing is skipped there: the
+increment rows are the same within run-to-run noise. A no-op event (handler
+sets state to the value it already has) no longer calls `render()` or the
+differ: about 10% lower latency and 10% more events/s for this small counter.
+The saving grows with the component's render + diff cost (the differ table
+below: ~2 ms for a 1000-row list).
+
+**Server pushes** (`push.mjs`, new): 20 clients, one `BenchChat` component
+each (a 50-message list with `ts-key` rows), 5 s. `steady`: 100 messages/s,
+one per timer callback. `burst`: once a second, 100 messages, each delivered
+from its own `setImmediate` callback (as a broker adapter delivers one
+message per I/O callback). `multi`: 4 sockets × 5 components each, steady.
+
+| Scenario                | Version                    | frames | frames per component per message | p50 / p99 latency | server CPU |
+| ----------------------- | -------------------------- | ------ | -------------------------------- | ----------------- | ---------- |
+| burst, 100 msgs at once | before                     | 10,000 | 1                                | 2.28 / 29.9 ms    | 43%        |
+| burst, 100 msgs at once | after                      | 100    | 0.01                             | 3.02 / 5.4 ms     | 1%         |
+| steady, 100 msg/s       | before                     | 10,020 | 1                                | 2.49 / 5.7 ms     | 50%        |
+| steady, 100 msg/s       | after                      | 10,020 | 1                                | 2.82 / 7.2 ms     | 57%        |
+| steady, 100 msg/s       | after, `renderBatchMs: 16` | 4,620  | 0.46                             | 15.0 / 22.8 ms    | 27%        |
+| multi, 100 msg/s        | before                     | 10,020 | 1                                | 2.93 / 20.5 ms    | 57%        |
+| multi, 100 msg/s        | after                      | 10,020 | 1                                | 2.56 / 21.7 ms    | 51%        |
+| multi, 100 msg/s        | after, `renderBatchMs: 16` | 4,489  | 0.45                             | 15.7 / 23.9 ms    | 29%        |
+
+Every component received the last message in every run. A burst now costs
+one render and one patch per component instead of one per message: 100× fewer
+frames and the server goes from 43% to 1% CPU, and p99 latency drops from
+30 ms to 5 ms because the server no longer works through a backlog of
+renders. Messages that arrive one per timer tick (`steady`) cannot be
+coalesced within a turn; there `renderBatchMs` trades latency for work:
+16 ms halves frames and server CPU and adds about 12 ms at p50. The steady
+before/after differences (±7 points of CPU) are within the noise of this
+shared machine.
+
+**Write batching in the Rust broker: not shipped.** A variant that wrote all
+frames queued for a connection with `feed()` and one `flush()` (up to 64 per
+socket write, wire format unchanged) was measured in the same rounds
+(`with-write-batching-N`): `multi` 52% CPU, p50 2.61 / p99 21.2 ms, versus 51%,
+2.56 / 21.7 ms without it; round trip and throughput were also the same. The
+broker's writer task usually wakes and sends the first frame before the next
+`sendToConnection` call arrives, and loopback writes are cheap, so there was
+nothing to gain. It was left out.
+
 ## Summary
 
 | Metric                                  | original @ ba12999        | v2 @ 79a7e6e                 | Change                       |

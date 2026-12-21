@@ -11,12 +11,12 @@ import { BENCH_DIR, findPortPair } from './common.mjs';
 // NODE_ENV for the server process (e.g. 'production').
 export async function startServer(
   root,
-  { joinTimeoutMs, exposeGc = true, devtools = false, nodeEnv } = {}
+  { joinTimeoutMs, renderBatchMs, exposeGc = true, devtools = false, nodeEnv } = {}
 ) {
   const port = await findPortPair();
   const env = {
     ...process.env,
-    BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs, devtools })
+    BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs, renderBatchMs, devtools })
   };
   if (nodeEnv !== undefined) env.NODE_ENV = nodeEnv;
   const child = fork(path.join(BENCH_DIR, 'lib/server-proc.mjs'), [], {
@@ -57,9 +57,9 @@ export async function startServer(
     pid: ready.pid,
     child,
     stderr: () => stderr,
-    request(cmd) {
+    request(cmd, args = {}) {
       const p = once(cmd === 'stats' ? 'stats' : cmd);
-      child.send({ cmd });
+      child.send({ ...args, cmd });
       return p;
     },
     async stop() {
@@ -104,7 +104,7 @@ export function extractIds(body) {
  * `client.send(eventName)` resolves with {ms, outBytes, inBytes, frame} once
  * the patch frame for that event arrives (one outstanding event at a time).
  */
-export async function openClient(L, server) {
+export async function openClient(L, server, { refs = false } = {}) {
   const { status, body } = await httpGet(server.port, '/');
   if (status !== 200) throw new Error(`GET / → ${status}`);
   const { id, token } = extractIds(body);
@@ -125,7 +125,10 @@ export async function openClient(L, server) {
   let unexpected = 0;
   ws.on('message', data => {
     const text = data.toString();
-    const isPatch = v2 ? text.startsWith('["p"') : text.startsWith('{"t":"p"');
+    // With `refs` (v2), an ack frame (no patch: nothing changed) also completes the event
+    const isPatch = v2
+      ? text.startsWith('["p"') || (refs && text.startsWith('["a"'))
+      : text.startsWith('{"t":"p"');
     if (pending && isPatch) {
       const p = pending;
       pending = null;
@@ -142,9 +145,14 @@ export async function openClient(L, server) {
 
   if (v2) ws.send(JSON.stringify(['j', id, token]));
 
+  let ref = 0;
   const frameFor = eventName =>
     v2
-      ? JSON.stringify(['e', id, eventName, '', false, 'BUTTON'])
+      ? JSON.stringify(
+          refs
+            ? ['e', id, eventName, '', false, 'BUTTON', ++ref]
+            : ['e', id, eventName, '', false, 'BUTTON']
+        )
       : `"e|${id.slice(0, 8)}|${eventName}||0|button"`;
 
   return {
