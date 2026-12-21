@@ -13,6 +13,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - ⚡ **High performance**: Rust tree differ and WebSocket broker ([benchmarks](bench/RESULTS.md))
 - 🎯 **TypeScript-first**: full type safety, `html` templates that escape by default
 - 🔒 **Secure by default**: signed join tokens, allowlisted event handlers, one connection per component
+- 👥 **Presence**: who is online in a room, per tab, across nodes and deploys
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
@@ -138,7 +139,7 @@ browser's network tab; `packages/core/src/protocol.ts` is the reference.
 | client → server | `["j", id, token]`                            | join a rendered component (signed token)            |
 | client → server | `["e", id, event, value, checked, tag, ref?]` | DOM event; `ref` drives loading states              |
 | client → server | `["h", id, event, payload]`                   | event from a client hook                            |
-| client → server | `["l", id]`                                   | leave (navigated away)                              |
+| client → server | `["l", id]`                                   | leave (navigated away or tab closed)                |
 | client → server | `["p"]`                                       | ping                                                |
 | server → client | `["p", id, patches, ref?]`                    | patches, with the ref of the event that caused them |
 | server → client | `["a", id, ref]`                              | event done, nothing to patch                        |
@@ -402,8 +403,59 @@ Notes for several nodes:
   cluster-wide belongs outside LiveTS, publishing its result with
   `server.broadcast`.
 
-`server.getStats()` reports `timers` and `subscriptions` held by live
-components, which is handy for spotting leaks.
+`server.getStats()` reports `timers`, `subscriptions` and `presences` held by
+live components, which is handy for spotting leaks.
+
+### Presence (who's online)
+
+Presence tracks who is in a topic right now, with metadata per tab, on top of
+pub/sub (so it works across nodes with the same adapter):
+
+```typescript
+import { LiveView, html, type PresenceDiff } from '@magnusbag/livets-core';
+
+class Room extends LiveView {
+  mount() {
+    // Listed from the moment the browser connects until the tab closes
+    this.track(`room:${this.props.room}`, this.props.userId, { name: this.props.name });
+  }
+
+  render() {
+    const online = this.presence<{ name: string }>(`room:${this.props.room}`);
+    return html`<ul>
+      ${online.map(p => html`<li>${p.metas[0].name} (${p.metas.length} tabs)</li>`)}
+    </ul>`;
+  }
+
+  // Optional, once per batch of changes: keys that came online / went offline
+  onPresenceDiff(topic: string, diff: PresenceDiff) {
+    this.setState({ notice: diff.joined.map(k => `${k} joined`).join(', ') });
+  }
+}
+```
+
+- `presence(topic)` returns one entry per key, oldest first; each tab of a user
+  is one meta (with `presenceRef` and `onlineAt` added). A component that calls
+  `track` or `presence` for a topic re-renders when it changes.
+- Calling `track` again for a topic updates the meta; `untrack(topic)` stops.
+- Tracking starts when a browser joins (not during the HTTP render) and ends
+  when the component unmounts. A closed tab leaves at once (the client sends a
+  leave on `pagehide`); a dropped connection keeps its presence through the
+  reconnect grace, so blips don't flap.
+- Changes are coalesced per topic (`batchMs`, 50 ms): a burst of 100 joins is
+  one `onPresenceDiff` and one render per watcher.
+- Across nodes, each node owns its entries and replicates them as ordered
+  diffs over the pub/sub adapter, with heartbeats; a crashed node's entries
+  expire after `ttlMs` (15 s). A draining node asks its peers to keep its
+  entries until its clients have reconnected elsewhere, so deploys don't flap.
+- Limits: meta ≤ 1 KB of JSON, ≤ 2000 entries per topic per node, keys and
+  topics ≤ 256 characters. `track` throws on invalid input.
+- Outside components, `server.getPresence()` has `list`, `watch`, `track` and
+  `untrack`, e.g. for a JSON route.
+
+Tune it with `new LiveTSServer({ presence: { heartbeatMs, ttlMs, batchMs,
+maxMetaBytes, maxEntriesPerTopic, handoffMs } })`. The model, its trade-offs
+and the message format are in [docs/design/presence.md](docs/design/presence.md).
 
 ### Client hooks (JS interop)
 
@@ -853,7 +905,8 @@ described above. See `examples/counter/src/index.ts`.
   a root replace, and keeps state that isn't persisted.
 - **Pub/sub.** Components on different nodes don't see each other's in-process
   broadcasts. For cross-node updates, use a pub/sub adapter backed by a shared
-  broker (e.g. Redis) and give every node the same configuration.
+  broker (e.g. Redis) and give every node the same configuration. Presence
+  uses the same adapter, so "who's online" spans all nodes.
 - **Health checks.** Point the load balancer at `healthPath`. During a drain it
   returns 503, so the node stops getting new traffic while its clients move.
 
@@ -863,7 +916,7 @@ Check out the `examples/` directory for complete working examples:
 
 - **Counter** (`/`): basic state and events.
 - **Fixtures** used by the e2e suite, each a small working example:
-  - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat (open it in two browsers)
+  - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat with a "who's online" list (open it in two browsers)
   - `/fixtures/hooks`: a client hook drawing a widget inside `ts-update="ignore"`
   - `/fixtures/nav-a` and `/fixtures/nav-b`: live navigation
   - `/fixtures/slow` and `/fixtures/upload`: loading states and file uploads
