@@ -1,0 +1,197 @@
+{
+  "bench": "devtools",
+  "version": "v2",
+  "root": "t3-ccaef2bd-ed78b72ff8bc30a9",
+  "rev": "026445f",
+  "rounds": 6,
+  "n": 3000,
+  "clients": 10,
+  "durationS": 4,
+  "modes": {
+    "production": {
+      "devtoolsConstructed": false,
+      "roundtripP50Ms": 0.191,
+      "roundtripP99Ms": 0.327,
+      "eventsPerSec": 11560,
+      "heapUsedMBAfterGc": 9.9,
+      "runs": [
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.203,
+          "p99": 0.327,
+          "eventsPerSec": 11560,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.164,
+          "p99": 0.273,
+          "eventsPerSec": 11394,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.214,
+          "p99": 0.36,
+          "eventsPerSec": 10348,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.169,
+          "p99": 0.276,
+          "eventsPerSec": 12316,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.191,
+          "p99": 0.333,
+          "eventsPerSec": 9884,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.166,
+          "p99": 0.267,
+          "eventsPerSec": 12061,
+          "heapUsedMB": 9.9
+        }
+      ]
+    },
+    "off": {
+      "devtoolsConstructed": false,
+      "roundtripP50Ms": 0.169,
+      "roundtripP99Ms": 0.27,
+      "eventsPerSec": 12408,
+      "heapUsedMBAfterGc": 9.9,
+      "runs": [
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.167,
+          "p99": 0.27,
+          "eventsPerSec": 12408,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.164,
+          "p99": 0.257,
+          "eventsPerSec": 12645,
+          "heapUsedMB": 10
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.169,
+          "p99": 0.264,
+          "eventsPerSec": 12144,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.169,
+          "p99": 0.281,
+          "eventsPerSec": 12018,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.162,
+          "p99": 0.253,
+          "eventsPerSec": 12550,
+          "heapUsedMB": 9.9
+        },
+        {
+          "devtoolsConstructed": false,
+          "p50": 0.188,
+          "p99": 0.389,
+          "eventsPerSec": 12271,
+          "heapUsedMB": 9.9
+        }
+      ]
+    },
+    "on": {
+      "devtoolsConstructed": true,
+      "roundtripP50Ms": 0.176,
+      "roundtripP99Ms": 0.314,
+      "eventsPerSec": 11195,
+      "heapUsedMBAfterGc": 10.6,
+      "runs": [
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.175,
+          "p99": 0.286,
+          "eventsPerSec": 11233,
+          "heapUsedMB": 10.6
+        },
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.174,
+          "p99": 0.314,
+          "eventsPerSec": 11195,
+          "heapUsedMB": 10.6
+        },
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.227,
+          "p99": 0.394,
+          "eventsPerSec": 8749,
+          "heapUsedMB": 10.6
+        },
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.176,
+          "p99": 0.275,
+          "eventsPerSec": 11206,
+          "heapUsedMB": 10.6
+        },
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.168,
+          "p99": 0.259,
+          "eventsPerSec": 10988,
+          "heapUsedMB": 10.6
+        },
+        {
+          "devtoolsConstructed": true,
+          "p50": 0.249,
+          "p99": 0.51,
+          "eventsPerSec": 9374,
+          "heapUsedMB": 10.6
+        }
+      ]
+    }
+  },
+  "inProcess": {
+    "rounds": 15,
+    "eventsPerRound": 4000,
+    "modes": {
+      "production": {
+        "devtoolsConstructed": false,
+        "usPerEvent": 70.8
+      },
+      "off": {
+        "devtoolsConstructed": false,
+        "usPerEvent": 70.2
+      },
+      "on": {
+        "devtoolsConstructed": true,
+        "usPerEvent": 79.6
+      }
+    },
+    "onVsOffUsPerEvent": 9.4,
+    "onVsOffPct": 13.4,
+    "productionVsOffPct": 0.9
+  },
+  "overhead": {
+    "onVsOff": {
+      "roundtripP50Pct": 4.1,
+      "throughputPct": -9.8
+    },
+    "productionVsOff": {
+      "roundtripP50Pct": 13,
+      "throughputPct": -6.8
+    }
+  },
+  "note": "on keeps at most 100 activity entries per component (200 components) and 200 errors"
+}

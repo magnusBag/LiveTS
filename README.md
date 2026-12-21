@@ -767,7 +767,22 @@ possible follow-up.
 
 `node bench/devtools.mjs` runs the round-trip and throughput benchmarks
 against three server modes, interleaved: `production` (`NODE_ENV=production`),
-`off` (`devtools: false`) and `on`. BENCH_PLACEHOLDER
+`off` (`devtools: false`) and `on`. Results on a
+shared, busy 16-core laptop (load average 6–16 from other jobs), raw JSON in
+[`bench/results/devtools-026445f/`](bench/results/devtools-026445f/):
+
+| Mode                      | Introspector constructed | In-process event (handler + render + Rust diff) | WS round trip p50 / p99 | Throughput, 10 clients |
+| ------------------------- | ------------------------ | ----------------------------------------------- | ----------------------- | ---------------------- |
+| `production`              | no                       | 70.8 µs                                         | 0.191 / 0.327 ms        | 11,560 events/s        |
+| `off` (`devtools: false`) | no                       | 70.2 µs                                         | 0.169 / 0.270 ms        | 12,408 events/s        |
+| `on`                      | yes                      | 79.6 µs (+9.4 µs, +13%)                         | 0.176 / 0.314 ms        | 11,195 events/s        |
+
+Recording costs about 9 µs per event (timestamps plus one ring-buffer write;
+payloads and patch frames are converted only when someone reads them). Over the
+wire that is within noise: `production` and `off` run identical code, and they
+differ by up to 13% between runs here. In production the introspector is never
+constructed, so the cost there is zero by construction (a unit test checks
+that nothing is constructed, routed or injected).
 
 ## Performance
 
