@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { LiveTSServer, MemoryDb } from '@magnusbag/livets-core';
+import { LiveTSServer, MemoryDb, prometheusMetrics } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { TodoComponent, todoApi } from './todo-component';
 import { UndeclaredEffectFixture } from './fixtures/effects-component';
@@ -18,6 +18,7 @@ import { FaultyFixture } from './fixtures/faulty-component';
 import { KeysFixture } from './fixtures/keys-component';
 import { MultiRootFixture } from './fixtures/multi-root-component';
 import { ShopFixture, CartFixture, SharedCounterFixture } from './fixtures/store-components';
+import { RateLimitFixture } from './fixtures/ratelimit-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -33,12 +34,17 @@ const PORT = Number(process.env.PORT ?? 3000);
 const todoDb = new MemoryDb();
 todoDb.seed('todos', [{ title: 'Read the Effects section of the README', done: false }]);
 todoApi.base = `http://localhost:${PORT}`;
+// Rate limits are on by default (per connection, joins and uploads per IP);
+// `metrics` feeds a Prometheus collector scraped at /metrics.
+const prom = prometheusMetrics();
 const server = new LiveTSServer({
   app,
   port: PORT,
   healthPath: '/healthz',
-  effects: { db: todoDb }
+  effects: { db: todoDb },
+  metrics: prom
 });
+app.get('/metrics', prom.handler);
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -154,6 +160,9 @@ server.registerComponent('/fixtures/cart', CartFixture, { title: 'Cart fixture' 
 server.registerComponent('/fixtures/shared-counter', SharedCounterFixture, {
   title: 'Shared counter fixture'
 });
+
+// Rate limiting (see e2e/ratelimit.spec.ts)
+server.registerComponent('/fixtures/ratelimit', RateLimitFixture, { title: 'Rate limit fixture' });
 
 // Start the Hono server
 const httpServer = serve({

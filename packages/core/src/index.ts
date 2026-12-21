@@ -103,6 +103,10 @@ export {
   type StoreActions,
   type BoundStoreActions
 } from './store';
+export * from './rate-limit';
+export * from './metrics';
+export * from './metrics-prometheus';
+export * from './metrics-otel';
 export type { StateStore } from './state-store';
 export { createJoinToken, decodeJoinToken, verifyJoinToken } from './join-token';
 export type { MountDescriptor } from './join-token';

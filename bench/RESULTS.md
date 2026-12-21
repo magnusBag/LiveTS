@@ -495,3 +495,40 @@ numbers as noisier than the tables above.
   page is 50 KB in v2 and 72 KB in the original, which injects a
   `data-ts-sel` attribute on every element with a class. The same holds for
   the 1000-row list (28 KB vs 54 KB).
+
+## Overhead of rate limits and metrics
+
+`node bench/overhead.mjs --rounds 7` (raw: `results/overhead-ratelimit-metrics.json`).
+Counter component, release build, the same laptop as above, median of 7
+interleaved rounds. Round trip: one client, 3000 sequential events.
+Throughput: 10 clients in a closed loop for 5 s. "limits" turns on every limit
+(per-connection token bucket in the Rust broker, a per-handler check against
+the in-memory store, per-IP join check) with values that never trigger, so it
+measures the cost of checking. "metrics" uses the built-in Prometheus
+collector.
+
+| config  | round trip p50 | round trip p99 | events/s (C=10) | vs base |
+| ------- | -------------- | -------------- | --------------- | ------- |
+| base    | 0.151 ms       | 0.259 ms       | 12634           | –       |
+| limits  | 0.158 ms       | 0.266 ms       | 12180           | −3.6%   |
+| metrics | 0.170 ms       | 0.281 ms       | 10489           | −17%    |
+| both    | 0.174 ms       | 0.288 ms       | 10274           | −18.7%  |
+
+- **Limits** cost a few percent of peak throughput and under 10 µs per round
+  trip. A rejected frame costs less than an accepted one: the broker drops it
+  in Rust and answers the ack itself, so a flood never reaches the JS thread.
+- **Metrics** cost most of their overhead in clock reads, not in the hook.
+  This laptop's kernel uses the HPET clock source (its TSC is marked
+  unstable), where every `performance.now()` takes about 1.4 µs. The server
+  reads the clock 5 times per event, and in a CPU profile `now` is 7.8% of
+  server time with an empty hook. An empty hook (`--metrics noop`) cost about
+  13%, and the Prometheus collector about 4% on top. On hosts with a TSC clock
+  source (most servers and cloud VMs; check
+  `/sys/devices/system/clocksource/clocksource0/current_clocksource`) a clock
+  read takes about 25 ns, so expect the metrics overhead to be mostly the
+  collector's.
+- Without `metrics` the server does no metrics work: no timers, no
+  bookkeeping, one `undefined` check per call site.
+- The machine was not idle during these runs (other test suites ran
+  alongside), which is why the overhead script interleaves configurations and
+  takes medians.

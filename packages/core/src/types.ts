@@ -6,6 +6,8 @@ import type { Context, Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { PresenceOptions } from './presence';
 import type { StateStore } from './state-store';
+import type { RateLimitOptions } from './rate-limit';
+import type { MetricsSink } from './metrics';
 import type { RecordOptions } from './trace';
 import type { EffectsOptions, EffectRuntime } from './effects';
 
@@ -229,6 +231,22 @@ export interface ServerOptions {
    * Always off when `NODE_ENV=production`: nothing is constructed or recorded.
    */
   devtools?: boolean | DevtoolsOptions;
+
+  // ----- Production hardening -----
+
+  /**
+   * Rate limits. On by default: per connection (in the Rust broker), joins
+   * and uploads per client IP. Per-handler limits come from
+   * `@Event({ rateLimit })` or `rateLimit.event`. `false` disables all of them.
+   */
+  rateLimit?: RateLimitOptions | false;
+  /**
+   * Receives a MetricsEvent for connections, joins, events (with handler,
+   * render and diff time and patch bytes), errors, rate-limit hits and queue
+   * depth. See `prometheusMetrics()` and `openTelemetryMetrics()`. Unset: no
+   * metrics work is done at all.
+   */
+  metrics?: MetricsSink | MetricsSink[];
 }
 
 export interface DevtoolsOptions {

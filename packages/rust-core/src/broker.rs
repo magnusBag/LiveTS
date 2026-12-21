@@ -3,12 +3,14 @@
 //! Plain Rust (no napi types) so it can be unit-tested; the napi wrapper
 //! `LiveTSWebSocketBroker` in `lib.rs` owns a runtime and calls into this.
 
-use crate::connection::ConnectionManager;
+use crate::connection::{CloseReason, ConnectionManager};
+use crate::ratelimit::{drop_replies, is_ping, ConnLimiter, ConnRateLimit, Verdict};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{interval_at, sleep_until, timeout, Instant, MissedTickBehavior};
@@ -26,9 +28,30 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum BrokerEvent {
-    Connected { connection_id: String },
-    Message { connection_id: String, data: String },
-    Closed { connection_id: String },
+    Connected {
+        connection_id: String,
+        /// Peer IP address of the TCP connection.
+        remote_addr: String,
+        /// `X-Forwarded-For` of the upgrade request, if any (only meaningful
+        /// behind a trusted proxy).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        forwarded_for: Option<String>,
+    },
+    Message {
+        connection_id: String,
+        data: String,
+    },
+    /// Inbound frames were dropped by the per-connection rate limit
+    /// (`dropped` since the last report), or the connection is being closed
+    /// for flooding (`closed`). Reported at most once per notice interval.
+    RateLimited {
+        connection_id: String,
+        dropped: u32,
+        closed: bool,
+    },
+    Closed {
+        connection_id: String,
+    },
 }
 
 /// Callback receiving broker events. Must not block.
@@ -54,6 +77,8 @@ pub struct BrokerConfig {
     pub handshake_timeout: Duration,
     /// Per-connection outbound queue length; a client that lets it fill is closed.
     pub outbound_buffer: usize,
+    /// Inbound rate limit per connection (None = unlimited).
+    pub rate_limit: Option<ConnRateLimit>,
 }
 
 pub const DEFAULT_PATH: &str = "/livets-ws";
@@ -69,6 +94,7 @@ impl Default for BrokerConfig {
             idle_timeout: Duration::from_secs(60),
             handshake_timeout: Duration::from_secs(10),
             outbound_buffer: 1024,
+            rate_limit: None,
         }
     }
 }
@@ -158,9 +184,10 @@ async fn accept_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             res = listener.accept() => match res {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
                     tracker.spawn(handle_connection(
                         stream,
+                        peer,
                         config.clone(),
                         connections.clone(),
                         sink.clone(),
@@ -247,15 +274,20 @@ fn origin_allowed(config: &BrokerConfig, origin: &str, host_header: &str) -> boo
     !origin_host.is_empty() && origin_host == authority_host(host_header)
 }
 
-fn close_frame(code: CloseCode, reason: &'static str) -> Option<CloseFrame<'static>> {
+fn close_frame(
+    code: CloseCode,
+    reason: impl Into<Cow<'static, str>>,
+) -> Option<CloseFrame<'static>> {
     Some(CloseFrame {
         code,
         reason: reason.into(),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: TcpStream,
+    peer: SocketAddr,
     config: Arc<BrokerConfig>,
     connections: Arc<ConnectionManager>,
     sink: EventSink,
@@ -268,12 +300,24 @@ async fn handle_connection(
         ..Default::default()
     };
     let cb_config = config.clone();
+    let forwarded_for: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cb_forwarded = forwarded_for.clone();
     // The Err type is dictated by tungstenite's `Callback` trait.
     #[allow(clippy::result_large_err)]
     let callback = move |req: &Request, resp: Response| {
-        check_upgrade_request(&cb_config, req)
-            .map(|()| resp)
-            .map_err(|(status, reason)| reject(status, reason))
+        if let Err((status, reason)) = check_upgrade_request(&cb_config, req) {
+            return Err(reject(status, reason));
+        }
+        if let Some(v) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Ok(mut slot) = cb_forwarded.lock() {
+                *slot = Some(v.chars().take(512).collect());
+            }
+        }
+        Ok(resp)
     };
 
     let ws = tokio::select! {
@@ -304,11 +348,24 @@ async fn handle_connection(
         tracing::error!("failed to add connection: {}", e);
         return;
     }
-    let _ = connections.attach_sender(&connection_id, tx, conn_cancel.clone());
+    let close_reason: CloseReason = Arc::new(Mutex::new(None));
+    let _ = connections.attach_sender(
+        &connection_id,
+        tx,
+        conn_cancel.clone(),
+        close_reason.clone(),
+    );
     tracing::debug!(%connection_id, "ws connected");
+    let forwarded_for = forwarded_for.lock().ok().and_then(|mut s| s.take());
     sink(BrokerEvent::Connected {
         connection_id: connection_id.clone(),
+        remote_addr: peer.ip().to_canonical().to_string(),
+        forwarded_for,
     });
+    let mut limiter = config
+        .rate_limit
+        .clone()
+        .map(|rl| ConnLimiter::new(rl, Instant::now()));
 
     let mut ping = interval_at(Instant::now() + config.ping_interval, config.ping_interval);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -334,7 +391,10 @@ async fn handle_connection(
                         close_frame(CloseCode::Away, "server shutting down")
                     }
                 } else {
-                    close_frame(CloseCode::Policy, "client too slow")
+                    match close_reason.lock().ok().and_then(|mut r| r.take()) {
+                        Some((code, reason)) => close_frame(CloseCode::from(code), reason),
+                        None => close_frame(CloseCode::Policy, "client too slow"),
+                    }
                 };
             }
             maybe_msg = rx.recv() => match maybe_msg {
@@ -350,10 +410,48 @@ async fn handle_connection(
                 Some(Ok(msg)) => {
                     last_seen = Instant::now();
                     match msg {
-                        Message::Text(data) => sink(BrokerEvent::Message {
-                            connection_id: connection_id.clone(),
-                            data,
-                        }),
+                        Message::Text(data) => {
+                            let verdict = match limiter.as_mut() {
+                                Some(l) if !is_ping(&data) => l.check(Instant::now()),
+                                _ => Verdict::Allow,
+                            };
+                            match verdict {
+                                Verdict::Allow => sink(BrokerEvent::Message {
+                                    connection_id: connection_id.clone(),
+                                    data,
+                                }),
+                                Verdict::Drop { notify, retry_after_ms } => {
+                                    let mut failed = false;
+                                    for reply in drop_replies(&data, notify, retry_after_ms) {
+                                        if write.send(Message::Text(reply)).await.is_err() {
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if failed {
+                                        break None;
+                                    }
+                                    if notify {
+                                        let dropped = limiter.as_mut().map_or(0, |l| l.take_unreported());
+                                        sink(BrokerEvent::RateLimited {
+                                            connection_id: connection_id.clone(),
+                                            dropped,
+                                            closed: false,
+                                        });
+                                    }
+                                }
+                                Verdict::Close => {
+                                    tracing::debug!(%connection_id, "closing flooding connection");
+                                    let dropped = limiter.as_mut().map_or(0, |l| l.take_unreported());
+                                    sink(BrokerEvent::RateLimited {
+                                        connection_id: connection_id.clone(),
+                                        dropped,
+                                        closed: true,
+                                    });
+                                    break close_frame(CloseCode::Policy, "rate limit exceeded");
+                                }
+                            }
+                        }
                         // tungstenite answers Pings automatically; Binary is unused.
                         Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                         // tungstenite replies to the Close handshake itself.
@@ -385,6 +483,14 @@ async fn handle_connection(
     if let Some(frame) = close {
         let _ = timeout(Duration::from_secs(1), async {
             let _ = write.send(Message::Close(Some(frame))).await;
+            // Read (and discard) until the client answers the Close. Closing a
+            // socket with unread inbound data (e.g. a flood) makes the kernel
+            // send RST, and the client would never see our close code.
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
             let _ = write.close().await;
         })
         .await;
@@ -462,7 +568,7 @@ mod tests {
             .expect("same-host origin should be accepted");
 
         let id = match next_event(&mut rx).await {
-            BrokerEvent::Connected { connection_id } => connection_id,
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
             e => panic!("unexpected {:?}", e),
         };
         assert_eq!(conns.connection_count(), 1);
@@ -673,7 +779,7 @@ mod tests {
         let (server, conns, mut rx) = start(config).await;
         let mut ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
         let id = match next_event(&mut rx).await {
-            BrokerEvent::Connected { connection_id } => connection_id,
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
             e => panic!("unexpected {:?}", e),
         };
         conns.send_to_connection(&id, r#"["d",500]"#).unwrap();
@@ -705,7 +811,7 @@ mod tests {
         let (server, conns, mut rx) = start(config).await;
         let _ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
         let id = match next_event(&mut rx).await {
-            BrokerEvent::Connected { connection_id } => connection_id,
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
             e => panic!("unexpected {:?}", e),
         };
         // Client never reads; flood until the bounded queue overflows.
@@ -737,6 +843,179 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+        server.shutdown(Duration::from_secs(2)).await;
+    }
+
+    async fn read_until_close(ws: &mut Client) -> (Vec<String>, Option<CloseFrame<'static>>) {
+        let mut texts = Vec::new();
+        let mut close = None;
+        while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(5), ws.next()).await {
+            match msg {
+                Message::Text(t) => texts.push(t),
+                Message::Close(f) => {
+                    close = f;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (texts, close)
+    }
+
+    #[tokio::test]
+    async fn connected_event_carries_peer_address_and_forwarded_for() {
+        let config = BrokerConfig {
+            allow_missing_origin: true,
+            ..Default::default()
+        };
+        let (server, _c, mut rx) = start(config).await;
+        let addr = server.local_addr();
+        let mut req = format!("ws://{}{}", addr, DEFAULT_PATH)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (_ws, _) = client_async(req, stream).await.unwrap();
+        match next_event(&mut rx).await {
+            BrokerEvent::Connected {
+                remote_addr,
+                forwarded_for,
+                ..
+            } => {
+                assert_eq!(remote_addr, "127.0.0.1");
+                assert_eq!(forwarded_for.as_deref(), Some("203.0.113.7, 10.0.0.1"));
+            }
+            e => panic!("unexpected {:?}", e),
+        }
+        server.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn rate_limit_drops_with_ack_and_notice_before_js() {
+        let config = BrokerConfig {
+            allow_missing_origin: true,
+            rate_limit: Some(ConnRateLimit {
+                per_second: 0.5,
+                burst: 2.0,
+                close_after: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (server, _c, mut rx) = start(config).await;
+        let mut ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
+        let id = match next_event(&mut rx).await {
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
+            e => panic!("unexpected {:?}", e),
+        };
+        for r in 1..=4 {
+            let frame = format!(r#"["e","c1","inc","",false,"button",{}]"#, r);
+            ws.send(Message::Text(frame)).await.unwrap();
+        }
+        // Pings are never limited.
+        ws.send(Message::Text(r#"["p"]"#.into())).await.unwrap();
+
+        // The first two reach JS, then the notice report, then the ping.
+        for r in 1..=2 {
+            match next_event(&mut rx).await {
+                BrokerEvent::Message { data, .. } => assert!(data.ends_with(&format!("{}]", r))),
+                e => panic!("unexpected {:?}", e),
+            }
+        }
+        assert_eq!(
+            next_event(&mut rx).await,
+            BrokerEvent::RateLimited {
+                connection_id: id.clone(),
+                dropped: 1,
+                closed: false
+            }
+        );
+        match next_event(&mut rx).await {
+            BrokerEvent::Message { data, .. } => assert_eq!(data, r#"["p"]"#),
+            e => panic!("unexpected {:?}", e),
+        }
+
+        // The client got an ack for each dropped ref, and one notice.
+        let mut texts = Vec::new();
+        while texts.len() < 3 {
+            match timeout(Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => texts.push(t),
+                Ok(Some(Ok(_))) => {}
+                other => panic!("unexpected {:?}", other),
+            }
+        }
+        assert_eq!(texts[0], r#"["a","c1",3]"#);
+        assert!(texts[1].starts_with(r#"["t",{"#) && texts[1].contains(r#""scope":"connection""#));
+        assert_eq!(texts[2], r#"["a","c1",4]"#);
+        server.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn flooding_connection_is_closed_with_1008() {
+        let config = BrokerConfig {
+            allow_missing_origin: true,
+            rate_limit: Some(ConnRateLimit {
+                per_second: 1.0,
+                burst: 1.0,
+                close_after: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (server, conns, mut rx) = start(config).await;
+        let mut ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
+        let id = match next_event(&mut rx).await {
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
+            e => panic!("unexpected {:?}", e),
+        };
+        for _ in 0..50 {
+            if ws
+                .send(Message::Text(r#"["h","c","x",{}]"#.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let (_texts, close) = read_until_close(&mut ws).await;
+        let close = close.expect("close frame");
+        assert_eq!(close.code, CloseCode::Policy);
+        assert_eq!(close.reason, "rate limit exceeded");
+        let mut saw_closed_report = false;
+        loop {
+            match next_event(&mut rx).await {
+                BrokerEvent::RateLimited { closed: true, .. } => saw_closed_report = true,
+                BrokerEvent::Closed { connection_id } => {
+                    assert_eq!(connection_id, id);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_closed_report);
+        assert_eq!(conns.connection_count(), 0);
+        server.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn close_connection_sends_code_and_reason() {
+        let config = BrokerConfig {
+            allow_missing_origin: true,
+            ..Default::default()
+        };
+        let (server, conns, mut rx) = start(config).await;
+        let mut ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
+        let id = match next_event(&mut rx).await {
+            BrokerEvent::Connected { connection_id, .. } => connection_id,
+            e => panic!("unexpected {:?}", e),
+        };
+        assert!(conns.close_connection(&id, 1008, "rate limit exceeded"));
+        assert!(!conns.close_connection(&"nope".to_string(), 1008, "x"));
+        let (_t, close) = read_until_close(&mut ws).await;
+        let close = close.expect("close frame");
+        assert_eq!(close.code, CloseCode::Policy);
+        assert_eq!(close.reason, "rate limit exceeded");
         server.shutdown(Duration::from_secs(2)).await;
     }
 

@@ -3,7 +3,7 @@
 import { fork } from 'node:child_process';
 import path from 'node:path';
 import http from 'node:http';
-import { BENCH_DIR, findPortPair } from './common.mjs';
+import { BENCH_DIR, findPortPair, serverFeatures } from './common.mjs';
 
 /** Forks bench/lib/server-proc.mjs. Resolves once it is listening. */
 // `devtools`: LiveTSServer's devtools option (default false, so the numbers
@@ -18,11 +18,20 @@ export async function startServer(
     exposeGc = true,
     devtools = false,
     nodeEnv,
-    env: extraEnv = {}
+    env: extraEnv = {},
+    features = serverFeatures()
   } = {}
 ) {
   const port = await findPortPair();
-  const cfg = { root, port, joinTimeoutMs, renderBatchMs, asyncDiffThreshold, devtools };
+  const cfg = {
+    root,
+    port,
+    joinTimeoutMs,
+    renderBatchMs,
+    asyncDiffThreshold,
+    devtools,
+    ...features
+  };
   const env = { ...process.env, ...extraEnv, BENCH_SERVER: JSON.stringify(cfg) };
   if (nodeEnv !== undefined) env.NODE_ENV = nodeEnv;
   const child = fork(path.join(BENCH_DIR, 'lib/server-proc.mjs'), [], {

@@ -14,6 +14,9 @@
  *                    ["n", {to, kind: "live" | "full", replace?}]  (navigate)
  *                    ["r"]  (reload the page; at most 3 times in 30 s)
  *                    ["d", reconnectWindowMs]  (server draining: reconnect, no reload)
+ *                    ["t", {scope, retryAfterMs, componentId?, event?, ref?, join?}]
+ *                      (rate limited: the event was dropped and acked; a dropped
+ *                      join is retried after retryAfterMs)
  *
  * Every event carries an incrementing `ref`; the server acknowledges each one
  * after the handler ran (see "Loading states" below). File uploads go over
@@ -632,6 +635,49 @@ export function allowReload(now = Date.now()): boolean {
   }
 }
 
+// ===== Rate limiting =====
+//
+// The server drops frames over its limits and answers with ["t", info]. The
+// dropped event's ref is acked as usual (loading states clear); a dropped join
+// is retried after info.retryAfterMs. A `livets:ratelimit` CustomEvent (detail:
+// info) fires on document for every notice. In development
+// (window.LIVETS_DEV, set by the server outside NODE_ENV=production) a small
+// notice is shown too. A connection the server closed for flooding (1008)
+// reconnects with a longer backoff.
+
+const DEV_NOTICE_ID = 'livets-dev-notice';
+const RATE_LIMIT_CLOSE_CODE = 1008;
+const RATE_LIMIT_LOG_INTERVAL = 1000;
+const MAX_REJOIN_DELAY = 60000;
+
+interface RateLimitInfo {
+  scope?: string;
+  retryAfterMs?: number;
+  componentId?: string;
+  event?: string;
+  ref?: number;
+  join?: boolean;
+}
+
+/** Shows (or refreshes) a small developer notice for a few seconds. */
+function showDevNotice(text: string): void {
+  let el = document.getElementById(DEV_NOTICE_ID);
+  if (!el) {
+    el = document.createElement('div');
+    el.id = DEV_NOTICE_ID;
+    el.setAttribute('role', 'status');
+    el.style.cssText =
+      'position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:360px;' +
+      'padding:8px 12px;border-radius:6px;background:#7a1f1f;color:#fff;' +
+      'font:13px/1.4 system-ui,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.3);pointer-events:none';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  const timer = Number(el.dataset.timer);
+  if (timer) clearTimeout(timer);
+  el.dataset.timer = String(window.setTimeout(() => el?.remove(), 4000));
+}
+
 /** Shows a small "connection lost, click to reload" banner instead of looping. */
 function showConnectionLost(): void {
   if (document.getElementById(CONNECTION_LOST_ID)) return;
@@ -782,6 +828,9 @@ class LiveTSConnector {
   private debounceTimers: WeakMap<Element, Map<string, number>> = new WeakMap();
   private throttleState: WeakMap<Element, Map<string, { last: number; timer: number | null }>> =
     new WeakMap();
+  /** componentId -> pending re-join after a rate-limited join. */
+  private rejoinTimers: Map<string, number> = new Map();
+  private lastRateLimitLog = 0;
 
   constructor() {
     startHooks(json => this.sendHookFrame(json));
@@ -845,6 +894,11 @@ class LiveTSConnector {
     // and recover components by re-joining (no page reload).
     if (this.drainWindow === null && event && RESTART_CLOSE_CODES.has(event.code)) {
       this.drainWindow = DEFAULT_DRAIN_WINDOW;
+    }
+    if (event?.code === RATE_LIMIT_CLOSE_CODE) {
+      // Closed for flooding: back off for a while (~4–8 s) before reconnecting
+      console.warn(`LiveTS: connection closed by the server (${event.reason || 'policy'})`);
+      this.reconnectAttempts = Math.max(this.reconnectAttempts, 4);
     }
     this.scheduleReconnect();
   }
@@ -945,6 +999,9 @@ class LiveTSConnector {
       case 'n':
         this.onNavigateFrame(frame[1]);
         break;
+      case 't':
+        this.onRateLimited(frame[1]);
+        break;
       case 'x':
         showDevError(frame[1]);
         break;
@@ -964,6 +1021,47 @@ class LiveTSConnector {
     console.warn('LiveTS: too many reloads, giving up until the user reloads');
     this.ws?.close();
     showConnectionLost();
+  }
+
+  /** The server dropped a frame over a rate limit (see "Rate limiting"). */
+  private onRateLimited(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return;
+    const info = raw as RateLimitInfo;
+    const retry =
+      typeof info.retryAfterMs === 'number' && info.retryAfterMs >= 0
+        ? Math.min(info.retryAfterMs, MAX_REJOIN_DELAY)
+        : 1000;
+    // The ack normally comes in its own "a" frame; finishing twice is harmless.
+    if (isEventRef(info.ref)) this.finishEvent(info.ref);
+    if (info.join && typeof info.componentId === 'string') {
+      this.scheduleRejoin(info.componentId, retry);
+    }
+    document.dispatchEvent(new CustomEvent('livets:ratelimit', { detail: info }));
+
+    const now = Date.now();
+    if (now - this.lastRateLimitLog < RATE_LIMIT_LOG_INTERVAL) return;
+    this.lastRateLimitLog = now;
+    let what = 'this connection';
+    if (info.scope === 'event' && info.event) what = `event '${info.event}'`;
+    else if (info.join) what = 'join';
+    else if (info.scope === 'upload') what = 'upload';
+    const message = `LiveTS: rate limited (${what}); dropped, retry in ${retry} ms`;
+    console.warn(message);
+    if ((window as unknown as { LIVETS_DEV?: boolean }).LIVETS_DEV) showDevNotice(message);
+  }
+
+  /** Re-joins one component after a rate-limited join (once per component). */
+  private scheduleRejoin(componentId: string, delay: number): void {
+    if (this.rejoinTimers.has(componentId)) return;
+    const timer = window.setTimeout(
+      () => {
+        this.rejoinTimers.delete(componentId);
+        const el = document.querySelector(`[data-livets-id="${CSS.escape(componentId)}"]`);
+        if (el) this.send(['j', componentId, el.getAttribute('data-livets-token') ?? '']);
+      },
+      delay + Math.random() * Math.min(1000, delay)
+    );
+    this.rejoinTimers.set(componentId, timer);
   }
 
   /** Server is draining: close now and reconnect within its window. */

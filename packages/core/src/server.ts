@@ -41,12 +41,14 @@ import {
   encodeNavigateFrame,
   encodeDrainFrame,
   encodeAckFrame,
+  encodeRateLimitFrame,
   withPatchRef,
   isEventRef,
   RELOAD_FRAME,
   encodeDevErrorFrame,
   type ClientFrame,
-  type DevErrorKind
+  type DevErrorKind,
+  type RateLimitNotice
 } from './protocol';
 import { getCookie, setCookie } from 'hono/cookie';
 import {
@@ -70,6 +72,30 @@ import {
   type DevLockHandle
 } from './dev-lock';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
+import {
+  DEFAULT_CLOSE_AFTER,
+  DEFAULT_CONNECTION_RATE_LIMIT,
+  DEFAULT_JOIN_RATE_LIMIT,
+  DEFAULT_UPLOAD_RATE_LIMIT,
+  MemoryRateLimitStore,
+  ViolationCounter,
+  parseDuration,
+  resolveRateLimit,
+  type ConnectionRateLimit,
+  type RateLimitDecision,
+  type RateLimitStore,
+  type ResolvedRateLimit
+} from './rate-limit';
+import {
+  toMetricsHook,
+  UNKNOWN_EVENT,
+  type EventOutcome,
+  type JoinOutcome,
+  type MetricsErrorCode,
+  type MetricsEvent,
+  type RateLimitScope,
+  type RenderTrigger
+} from './metrics';
 import {
   TraceRecorder,
   isProduction,
@@ -104,6 +130,28 @@ const STATE_KEY_PREFIX = 'livets:state:';
  * thread. Chosen from bench/async-diff.mjs (see bench/RESULTS.md).
  */
 export const DEFAULT_ASYNC_DIFF_THRESHOLD = 4096;
+/** Close code and reason for connections closed for flooding. */
+const POLICY_VIOLATION = 1008;
+const RATE_LIMIT_CLOSE_REASON = 'rate limit exceeded';
+const ALLOW: RateLimitDecision = { allowed: true, retryAfterMs: 0 };
+
+/** Per-event timing, only allocated when metrics are on. */
+interface EventTiming {
+  component: string;
+  /** performance.now() when the frame arrived, and when the event was done. */
+  start: number;
+  end: number;
+  /** performance.now() when its queue task started. */
+  taskStart: number;
+  queueMs: number;
+  handlerMs: number;
+  renderMs: number;
+  diffMs: number;
+  patchBytes: number;
+  outcome: EventOutcome;
+}
+
+const now = () => performance.now();
 const SESSION_COOKIE = 'livets_sid';
 
 type ComponentClass = (new (props?: ComponentProps) => AnyLiveView) & { persist?: boolean };
@@ -169,6 +217,22 @@ export class LiveTSServer {
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
   private readonly asyncDiffThreshold: number;
+  // ----- Rate limiting / metrics -----
+  private readonly metrics?: (event: MetricsEvent) => void;
+  private readonly rateLimitStore: RateLimitStore;
+  private readonly connectionLimit?: Required<ConnectionRateLimit>;
+  private readonly joinLimit?: ResolvedRateLimit;
+  private readonly uploadLimit?: ResolvedRateLimit;
+  private readonly eventLimit?: ResolvedRateLimit;
+  private readonly violations?: ViolationCounter;
+  private readonly trustProxy: boolean;
+  private readonly notifyClient: boolean;
+  // connectionId -> client IP (from the broker's Connected event)
+  private connectionIps: Map<string, string> = new Map();
+  // connectionId -> performance.now() at open (metrics only)
+  private connectionOpenedAt: Map<string, number> = new Map();
+  // componentId -> tasks queued or running (metrics only)
+  private queueDepths: Map<string, number> = new Map();
   // ----- Dev tools (undefined in production: nothing is recorded) -----
   private readonly introspector?: DevIntrospector;
   private readonly devApi?: DevtoolsApi;
@@ -267,6 +331,29 @@ export class LiveTSServer {
 
     // Before binding any port: a second dev server says where the first one is
     this.takeDevLock(options.devLock);
+
+    this.metrics = toMetricsHook(options.metrics);
+    const rl = options.rateLimit === false ? undefined : (options.rateLimit ?? {});
+    this.rateLimitStore = rl?.store ?? new MemoryRateLimitStore();
+    if (rl && rl.connection !== false) {
+      this.connectionLimit = { ...DEFAULT_CONNECTION_RATE_LIMIT, ...(rl.connection ?? {}) };
+    }
+    if (rl && rl.join !== false) {
+      this.joinLimit = resolveRateLimit(rl.join ?? DEFAULT_JOIN_RATE_LIMIT);
+    }
+    if (rl && rl.upload !== false) {
+      this.uploadLimit = resolveRateLimit(rl.upload ?? DEFAULT_UPLOAD_RATE_LIMIT);
+    }
+    if (rl?.event) {
+      this.eventLimit = resolveRateLimit(rl.event);
+    }
+    if (rl && rl.closeAfter !== false) {
+      const c = rl.closeAfter ?? DEFAULT_CLOSE_AFTER;
+      if (!(c.violations >= 1)) throw new Error('rateLimit.closeAfter.violations must be >= 1');
+      this.violations = new ViolationCounter(c.violations, parseDuration(c.per));
+    }
+    this.trustProxy = rl?.trustProxy ?? false;
+    this.notifyClient = rl?.notifyClient ?? true;
 
     // Initialize Rust engine/broker if available
     this.rustEngine = createRustEngine();
@@ -466,6 +553,7 @@ export class LiveTSServer {
           });
         }
         this.introspector?.recordError(componentId, `GET ${path} (mount/render)`, error);
+        this.emitError('mount_error', ComponentClass.name, undefined, error);
         if (this.dev) {
           return c.html(renderDevErrorPage(ComponentClass.name, path, error), 500 as any);
         }
@@ -517,6 +605,9 @@ export class LiveTSServer {
     this.componentsInEvent.clear();
     this.everJoined.clear();
     this.uploadDirs.clear();
+    this.connectionIps.clear();
+    this.connectionOpenedAt.clear();
+    this.queueDepths.clear();
   }
 
   /**
@@ -531,10 +622,45 @@ export class LiveTSServer {
     if (typeof connectionId !== 'string' || typeof componentId !== 'string') {
       return false;
     }
+    const m = this.metrics;
+    const t0 = m ? now() : 0;
+    const outcome = await this.joinComponent(connectionId, componentId, token);
+    if (m) {
+      m({
+        type: 'join',
+        component: this.componentLabel(componentId),
+        outcome,
+        durationMs: now() - t0
+      });
+    }
+    return outcome === 'ok' || outcome === 'reconnect' || outcome === 'recovered';
+  }
+
+  private async joinComponent(
+    connectionId: string,
+    componentId: string,
+    token: string
+  ): Promise<JoinOutcome> {
     if (this.draining) {
       // Shutting down: send the client elsewhere (it reconnects, no reload)
       this.send(connectionId, encodeDrainFrame(this.drainReconnectWindowMs));
-      return false;
+      return 'draining';
+    }
+    if (this.joinLimit) {
+      const ip = this.connectionIps.get(connectionId) ?? `conn:${connectionId}`;
+      // Await only an async store: the recovery below must register synchronously
+      // so an event racing this join waits for it.
+      const checked = this.consumeLimit(`j:${ip}`, this.joinLimit);
+      const decision = isPromise(checked) ? await checked : checked;
+      if (!decision.allowed) {
+        this.onLimited(connectionId, 'join', {
+          scope: 'join',
+          componentId,
+          join: true,
+          retryAfterMs: decision.retryAfterMs
+        });
+        return 'rate_limited';
+      }
     }
     const pending = this.recovering.get(componentId);
     if (pending) {
@@ -549,7 +675,8 @@ export class LiveTSServer {
         message: `Rejected join for component ${componentId.slice(0, 64)}: invalid token.`,
         ...this.componentFields(componentId)
       });
-      return false;
+      this.emitError('invalid_token', this.componentLabel(componentId));
+      return 'rejected';
     }
     const boundTo = this.componentConnection.get(componentId);
     if (boundTo !== undefined && boundTo !== connectionId) {
@@ -559,7 +686,7 @@ export class LiveTSServer {
         message: `Rejected join for component ${componentId}: already joined by another connection.`,
         ...this.componentFields(componentId)
       });
-      return false;
+      return 'rejected';
     }
     const alreadyBound = boundTo === connectionId;
 
@@ -587,8 +714,9 @@ export class LiveTSServer {
       await this.enqueueComponentTask(componentId, 'join sync', () =>
         this.syncJoinedClient(connectionId, componentId, reconnect)
       );
+      return reconnect ? 'reconnect' : 'ok';
     }
-    return true;
+    return 'ok';
   }
 
   /**
@@ -644,10 +772,17 @@ export class LiveTSServer {
         () => undefined
       );
     }
+    const m = this.metrics;
+    const t0 = m ? now() : 0;
+    // Metrics label the event's origin: a DOM event or a client hook
+    const metricsSource = source === 'hook' ? 'hook' : 'dom';
     const eventRef = isEventRef(ref) ? ref : undefined;
     if (typeof componentId === 'string' && !this.activeComponents.has(componentId)) {
       this.send(connectionId, RELOAD_FRAME);
       this.sendAck(connectionId, componentId, eventRef);
+      if (m) {
+        this.emitEvent(this.newTiming(UNKNOWN_EVENT, t0, 'rejected'), UNKNOWN_EVENT, metricsSource);
+      }
       return Promise.resolve();
     }
     if (
@@ -671,12 +806,31 @@ export class LiveTSServer {
         });
       }
       if (typeof componentId === 'string') this.sendAck(connectionId, componentId, eventRef);
+      if (m) {
+        const label = this.componentLabel(componentId);
+        this.emitError('not_joined', label);
+        this.emitEvent(
+          this.newTiming(label, t0, 'rejected'),
+          this.eventLabel(componentId, eventName),
+          metricsSource
+        );
+      }
       return Promise.resolve();
     }
 
     let acked = false;
     return this.enqueueComponentTask(componentId, `event '${eventName}'`, async () => {
+      const timing = m ? this.newTiming(this.componentLabel(componentId), t0, 'ok') : undefined;
+      if (timing) {
+        timing.taskStart = now();
+        timing.queueMs = timing.taskStart - t0;
+      }
       try {
+        const check = this.checkEventLimit(connectionId, componentId, eventName, eventRef);
+        if (check !== false && (await check)) {
+          if (timing) timing.outcome = 'rate_limited';
+          return;
+        }
         await this.withHookPushBuffer(componentId, async () => {
           acked = await this.runClientEvent(
             connectionId,
@@ -684,12 +838,16 @@ export class LiveTSServer {
             eventName,
             payload ?? {},
             eventRef,
-            source
+            source,
+            timing
           );
         });
       } finally {
         // Every event ref is acknowledged exactly once (patch frame or "a")
         if (!acked) this.sendAck(connectionId, componentId, eventRef);
+        if (timing) {
+          this.emitEvent(timing, this.eventLabel(componentId, eventName), metricsSource);
+        }
       }
     });
   }
@@ -704,7 +862,13 @@ export class LiveTSServer {
     label: string,
     task: () => Promise<void>
   ): Promise<void> {
-    return this.eventQueues.enqueue(componentId, label, task, e => {
+    const m = this.metrics;
+    if (m) {
+      const depth = (this.queueDepths.get(componentId) ?? 0) + 1;
+      this.queueDepths.set(componentId, depth);
+      m({ type: 'queue', component: this.componentLabel(componentId), depth });
+    }
+    const tail = this.eventQueues.enqueue(componentId, label, task, e => {
       this.reporter.report({
         code: 'LTS0021',
         message: `Error processing ${label} for component ${componentId}: ${errorMessage(e)}`,
@@ -713,6 +877,15 @@ export class LiveTSServer {
       });
       this.introspector?.recordError(componentId, label, e);
     });
+    if (m) {
+      // Registered before the caller can await `tail`, so it runs first
+      void tail.then(() => {
+        const left = (this.queueDepths.get(componentId) ?? 1) - 1;
+        if (left > 0) this.queueDepths.set(componentId, left);
+        else this.queueDepths.delete(componentId);
+      });
+    }
+    return tail;
   }
 
   // ===== Client hooks (JS interop) =====
@@ -1033,12 +1206,15 @@ export class LiveTSServer {
     connectionId: string,
     componentId: string,
     token: string
-  ): Promise<boolean> {
+  ): Promise<JoinOutcome> {
     const descriptor = decodeJoinToken(this.secret, token);
     if (!descriptor || descriptor.componentId !== componentId || !this.canRecover(descriptor)) {
       this.reporter.report(this.unknownComponentReport(componentId, descriptor));
+      if (!descriptor || descriptor.componentId !== componentId) {
+        this.emitError('invalid_token', UNKNOWN_EVENT);
+      }
       this.send(connectionId, RELOAD_FRAME);
-      return false;
+      return 'reload';
     }
 
     const recovery = this.recoverComponent(connectionId, descriptor);
@@ -1058,6 +1234,7 @@ export class LiveTSServer {
           error: e
         });
       }
+      this.emitError('recovery_error', descriptor.route ?? UNKNOWN_EVENT, undefined, e);
     } finally {
       if (this.recovering.get(componentId) === recovery) {
         this.recovering.delete(componentId);
@@ -1069,8 +1246,9 @@ export class LiveTSServer {
         connectionId,
         this.draining ? encodeDrainFrame(this.drainReconnectWindowMs) : RELOAD_FRAME
       );
+      return this.draining ? 'draining' : 'reload';
     }
-    return ok;
+    return 'recovered';
   }
 
   /** Report for a join of a component this server cannot re-mount. */
@@ -1162,7 +1340,9 @@ export class LiveTSServer {
         const restored = await this.restoreState(component, ComponentClass);
         // Replay applies the same persisted state before the first render
         if (restored !== undefined) mountRecord.restore = restored;
+        const t = this.metrics ? now() : 0;
         html = component._render();
+        if (this.metrics) this.emitRender(ComponentClass.name, 'recover', now() - t, 0, 0);
       } catch (e) {
         await component._unmount().catch(() => {});
         throw e;
@@ -1272,6 +1452,7 @@ export class LiveTSServer {
           error: e
         });
         this.introspector?.recordError(componentId, 'StateStore.set', e);
+        this.emitError('store_error', componentName(component), undefined, e);
       });
     this.persistQueues.set(componentId, tail);
     void tail.then(() => {
@@ -1389,7 +1570,8 @@ export class LiveTSServer {
       this.handleUploadRequest(
         c.req.raw,
         c.req.param('componentId') ?? '',
-        c.req.param('name') ?? ''
+        c.req.param('name') ?? '',
+        this.clientIpOf(c)
       )
     );
 
@@ -1428,9 +1610,18 @@ export class LiveTSServer {
       throw new Error('Rust broker is not available');
     }
     // Dedicated WebSocket port; throws (instead of crashing Node) if it is in use
+    const limit = this.connectionLimit;
     const boundPort = this.rustBroker.listen(this.host, this.wsPort, {
       path: LiveTSServer.WS_PATH,
-      allowedOrigins: this.getBrokerAllowedOrigins()
+      allowedOrigins: this.getBrokerAllowedOrigins(),
+      rateLimit: limit
+        ? {
+            perSecond: limit.perSecond,
+            burst: limit.burst,
+            closeAfter: limit.closeAfter,
+            floodWindowMs: limit.floodWindowMs
+          }
+        : undefined
     });
     this.wsPort = boundPort;
     console.log(
@@ -1470,10 +1661,30 @@ export class LiveTSServer {
 
       switch (evt.type) {
         case 'Connected':
-          // Optionally handle new connections
+          this.handleConnectionOpened(
+            evt.connection_id as string,
+            evt.remote_addr as string | undefined,
+            evt.forwarded_for as string | undefined
+          );
           break;
         case 'Message':
           await this.handleClientFrame(evt.connection_id as string, evt.data as string);
+          break;
+        case 'RateLimited':
+          // Frames the broker dropped (reported at most once a second per connection)
+          if (this.metrics) {
+            if (evt.dropped > 0) {
+              this.metrics({
+                type: 'rate_limit',
+                scope: 'connection',
+                action: 'dropped',
+                count: Number(evt.dropped)
+              });
+            }
+            if (evt.closed) {
+              this.metrics({ type: 'rate_limit', scope: 'connection', action: 'closed', count: 1 });
+            }
+          }
           break;
         case 'Closed':
           // Unbind (and later reap) components joined on this connection
@@ -1501,6 +1712,7 @@ export class LiveTSServer {
         code: 'LTS0208',
         message: `Dropping a malformed client frame from connection ${connectionId}: ${errorMessage(e)} (frame: ${String(raw).slice(0, 200)})`
       });
+      this.emitError('invalid_frame');
       return;
     }
 
@@ -1556,14 +1768,19 @@ export class LiveTSServer {
     eventName: string,
     payload: EventPayload,
     ref: number | undefined,
-    source = 'client'
+    source = 'client',
+    timing?: EventTiming
   ): Promise<boolean> {
     // Re-check: the component may have been destroyed/unbound while queued
     if (this.componentConnection.get(componentId) !== connectionId) {
+      if (timing) timing.outcome = 'rejected';
       return false;
     }
     const component = this.activeComponents.get(componentId);
-    if (!component) return false;
+    if (!component) {
+      if (timing) timing.outcome = 'rejected';
+      return false;
+    }
 
     const dev = this.introspector;
     if (isUnhandledEvent(component, eventName)) {
@@ -1592,21 +1809,43 @@ export class LiveTSServer {
     let newHtml: string | undefined;
     const t0 = dev ? performance.now() : 0;
     let t1 = 0;
+    // Metrics: one clock read per phase (on hosts without a TSC clock source
+    // each read costs over a microsecond)
+    let mt = timing ? timing.taskStart : 0;
     // setState inside the handler is covered by this render; no extra push
     this.componentsInEvent.add(componentId);
     let phase: DevErrorKind = 'handler';
     try {
       await Promise.resolve(component.handleEvent(eventName, payload));
       if (dev) t1 = performance.now();
+      if (timing) {
+        const n = now();
+        timing.handlerMs = n - mt;
+        mt = n;
+      }
       phase = 'render';
       // Nothing changed since the last render: skip render, diff and persist
       if (oldHtml === undefined || component._needsRender()) {
         newHtml = component._render();
       }
+      if (timing) {
+        const n = now();
+        timing.renderMs = n - mt;
+        mt = n;
+      }
     } catch (e) {
       this.traceFailed(seq === undefined ? undefined : trace, seq, e);
       component._takeNavigation(); // a failed handler does not navigate
       this.reportComponentError(connectionId, component, phase, e, eventName);
+      if (timing) {
+        timing.outcome = 'error';
+        this.emitError(
+          phase === 'handler' ? 'handler_error' : 'render_error',
+          timing.component,
+          this.eventLabel(componentId, eventName),
+          e
+        );
+      }
       dev?.recordError(
         componentId,
         t1 ? `render() after '${eventName}'` : `event '${eventName}'`,
@@ -1635,6 +1874,21 @@ export class LiveTSServer {
         oldHtml === undefined
           ? encodePatchFrame(componentId, [['e', '', newHtml]])
           : await this.buildPatchMessage(componentId, oldHtml, newHtml);
+    }
+    if (timing) {
+      timing.end = now();
+      timing.diffMs = timing.end - mt;
+      timing.patchBytes = message ? Buffer.byteLength(message) : 0;
+      // A skipped render (nothing changed) emits no render metric
+      if (rendered) {
+        this.emitRender(
+          timing.component,
+          'event',
+          timing.renderMs,
+          timing.diffMs,
+          timing.patchBytes
+        );
+      }
     }
     if (dev) {
       dev.record(
@@ -1698,8 +1952,42 @@ export class LiveTSServer {
   async handleUploadRequest(
     request: Request,
     componentId: string,
-    name: string
+    name: string,
+    clientIp?: string
   ): Promise<Response> {
+    const m = this.metrics;
+    if (!m) return this.receiveUploadRequest(request, componentId, name, clientIp);
+    const t0 = now();
+    const stats = { bytes: 0 };
+    const response = await this.receiveUploadRequest(request, componentId, name, clientIp, stats);
+    m({
+      type: 'upload',
+      component: this.componentLabel(componentId),
+      status: response.status,
+      durationMs: now() - t0,
+      bytes: stats.bytes
+    });
+    return response;
+  }
+
+  private async receiveUploadRequest(
+    request: Request,
+    componentId: string,
+    name: string,
+    clientIp: string | undefined,
+    stats?: { bytes: number }
+  ): Promise<Response> {
+    if (this.uploadLimit && clientIp) {
+      const decision = await this.consumeLimit(`u:${clientIp}`, this.uploadLimit);
+      if (!decision.allowed) {
+        this.emitRateLimit('upload', 'dropped');
+        return uploadResponse(
+          429,
+          { error: 'Too many uploads, try again later', retryAfterMs: decision.retryAfterMs },
+          { 'Retry-After': String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))) }
+        );
+      }
+    }
     const token = request.headers.get('x-livets-token');
     const component = this.activeComponents.get(componentId);
     if (
@@ -1736,8 +2024,10 @@ export class LiveTSServer {
         event: name,
         error: e
       });
+      this.emitError('upload_error', this.componentLabel(componentId), undefined, e);
       return uploadResponse(500, { error: 'Upload failed' });
     }
+    if (stats) stats.bytes = files.reduce((sum, f) => sum + f.size, 0);
 
     let status = 200;
     let body: Record<string, unknown> = {
@@ -1765,6 +2055,7 @@ export class LiveTSServer {
             files: files.map(f => ({ name: f.name, size: f.size, type: f.type }))
           });
           let newHtml: string | undefined;
+          let renderMs = 0;
           const dev = this.introspector;
           const t0 = dev ? performance.now() : 0;
           let t1 = 0;
@@ -1778,7 +2069,9 @@ export class LiveTSServer {
             if (dev) t1 = performance.now();
             // Nothing changed since the last render: skip render, diff and persist
             if (oldHtml === undefined || component._needsRender()) {
+              const t = this.metrics ? now() : 0;
               newHtml = component._render();
+              if (this.metrics) renderMs = now() - t;
             }
           } catch (e) {
             this.traceFailed(trace, seq, e);
@@ -1794,10 +2087,20 @@ export class LiveTSServer {
           let message: string | null = null;
           if (newHtml !== undefined) {
             this.setCachedHtml(componentId, newHtml);
+            const t = this.metrics ? now() : 0;
             message =
               oldHtml === undefined
                 ? encodePatchFrame(componentId, [['e', '', newHtml]])
                 : await this.buildPatchMessage(componentId, oldHtml, newHtml);
+            if (this.metrics) {
+              this.emitRender(
+                componentName(component),
+                'upload',
+                renderMs,
+                now() - t,
+                message ? Buffer.byteLength(message) : 0
+              );
+            }
           }
           dev?.record(
             {
@@ -1829,6 +2132,7 @@ export class LiveTSServer {
           });
         }
         this.introspector?.recordError(componentId, `upload '${name}'`, e);
+        this.emitError('upload_error', componentName(component), undefined, e);
         status = 500;
         body = { error: 'Upload handler failed' };
       }
@@ -1992,7 +2296,8 @@ export class LiveTSServer {
           connectionId,
           componentId,
           component,
-          'server (setState outside an event)'
+          'server (setState outside an event)',
+          'server'
         );
       }
     } catch (e) {
@@ -2026,11 +2331,14 @@ export class LiveTSServer {
     if (!component || !component.isMounted()) return;
     try {
       if (!reconnect) {
-        await this.renderAndPush(connectionId, componentId, component, 'join sync');
+        await this.renderAndPush(connectionId, componentId, component, 'join sync', 'join');
         return;
       }
-      const t0 = this.introspector ? performance.now() : 0;
+      const t0 = this.introspector || this.metrics ? performance.now() : 0;
       const html = component._render();
+      if (this.metrics) {
+        this.emitRender(componentName(component), 'reconnect', performance.now() - t0, 0, 0);
+      }
       this.setCachedHtml(componentId, html);
       const frame = encodePatchFrame(componentId, [['e', '', html]]);
       this.introspector?.record(
@@ -2154,19 +2462,30 @@ export class LiveTSServer {
     connectionId: string,
     componentId: string,
     component: AnyLiveView,
-    source: string
+    source: string,
+    trigger: RenderTrigger
   ): Promise<void> {
     const dev = this.introspector;
-    const t0 = dev ? performance.now() : 0;
+    const m = this.metrics;
+    const t0 = dev || m ? performance.now() : 0;
     const newHtml = component._render();
     const oldHtml = this.getCachedHtml(componentId);
     this.setCachedHtml(componentId, newHtml);
-    const t1 = dev ? performance.now() : 0;
+    const t1 = dev || m ? performance.now() : 0;
     // No cached HTML (evicted): replace the whole root
     const message =
       oldHtml === undefined
         ? encodePatchFrame(componentId, [['e', '', newHtml]])
         : await this.buildPatchMessage(componentId, oldHtml, newHtml);
+    if (m) {
+      this.emitRender(
+        componentName(component),
+        trigger,
+        t1 - t0,
+        performance.now() - t1,
+        message ? Buffer.byteLength(message) : 0
+      );
+    }
     // An unchanged join sync is noise; record it only if it patched something
     if (dev && (source !== 'join sync' || message !== null)) {
       dev.record(
@@ -2219,6 +2538,7 @@ export class LiveTSServer {
     this.pendingRenderPushes.delete(componentId);
     this.componentsInEvent.delete(componentId);
     this.everJoined.delete(componentId);
+    this.queueDepths.delete(componentId);
     this.removeUploadDirs(componentId);
     try {
       this.deleteCachedHtml(componentId);
@@ -2315,6 +2635,13 @@ export class LiveTSServer {
    * reconnectGraceMs unless a reconnecting client joins them again.
    */
   private handleConnectionClosed(connectionId: string): void {
+    this.connectionIps.delete(connectionId);
+    this.violations?.forget(connectionId);
+    const openedAt = this.connectionOpenedAt.get(connectionId);
+    if (openedAt !== undefined) {
+      this.connectionOpenedAt.delete(connectionId);
+      this.metrics?.({ type: 'connection_close', connectionId, durationMs: now() - openedAt });
+    }
     const set = this.connectionComponents.get(connectionId);
     this.connectionComponents.delete(connectionId);
     if (!set) return;
@@ -2374,7 +2701,221 @@ export class LiveTSServer {
         message: `Sending a frame to connection ${connectionId} failed: ${errorMessage(e)}`,
         error: e
       });
+      this.emitError('send_failed');
     }
+  }
+
+  /** Closes a WebSocket connection with a close code (e.g. 1008 for flooding). */
+  private closeConnection(connectionId: string, code: number, reason: string): void {
+    try {
+      (this.rustBroker as any)?.closeConnection?.(connectionId, code, reason);
+    } catch (e) {
+      console.error('Failed closing connection via broker:', e);
+    }
+  }
+
+  // ===== Rate limiting =====
+
+  private handleConnectionOpened(
+    connectionId: string,
+    remoteAddr: string | undefined,
+    forwardedFor: string | undefined
+  ): void {
+    const ip = this.pickClientIp(remoteAddr, forwardedFor);
+    if (ip) this.connectionIps.set(connectionId, ip);
+    if (this.metrics) {
+      this.connectionOpenedAt.set(connectionId, now());
+      this.metrics({ type: 'connection_open', connectionId, ip });
+    }
+  }
+
+  private pickClientIp(
+    remoteAddr: string | undefined,
+    forwardedFor: string | null | undefined
+  ): string | undefined {
+    if (this.trustProxy && forwardedFor) {
+      const first = forwardedFor.split(',')[0]?.trim();
+      if (first) return normalizeIp(first);
+    }
+    return remoteAddr ? normalizeIp(remoteAddr) : undefined;
+  }
+
+  /** Client IP of an HTTP request (node-server's socket, or X-Forwarded-For with trustProxy). */
+  private clientIpOf(c: Context): string | undefined {
+    const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+    return this.pickClientIp(env?.incoming?.socket?.remoteAddress, c.req.header('x-forwarded-for'));
+  }
+
+  /** Asks the store; a store that throws or rejects lets the call through. */
+  private consumeLimit(
+    key: string,
+    limit: ResolvedRateLimit
+  ): RateLimitDecision | Promise<RateLimitDecision> {
+    const failOpen = (e: unknown) => {
+      console.error('Rate-limit store failed; allowing the request:', e);
+      this.emitError('store_error', undefined, undefined, e);
+      return ALLOW;
+    };
+    try {
+      const d = this.rateLimitStore.consume(key, limit);
+      return isPromise(d) ? d.catch(failOpen) : d;
+    } catch (e) {
+      return failOpen(e);
+    }
+  }
+
+  /**
+   * Per-handler limit. Returns false when no limit applies (no await needed),
+   * else whether the call was refused (refusals are acked by the caller,
+   * reported to the client and counted toward closing the connection).
+   */
+  private checkEventLimit(
+    connectionId: string,
+    componentId: string,
+    eventName: string,
+    ref: number | undefined
+  ): false | Promise<boolean> {
+    const component = this.activeComponents.get(componentId);
+    if (!component) return false;
+    const own = component._getEventOptions(eventName)?.resolvedRateLimit;
+    let rule: ResolvedRateLimit | undefined;
+    if (own) rule = own;
+    else if (own === undefined && this.eventLimit && component.canHandleEvent(eventName)) {
+      rule = this.eventLimit;
+    }
+    if (!rule) return false;
+
+    const className = component.constructor.name;
+    let key: string;
+    switch (rule.key) {
+      case 'connection':
+        key = `e:c:${connectionId}:${componentId}:${eventName}`;
+        break;
+      case 'ip':
+        key = `e:ip:${this.connectionIps.get(connectionId) ?? connectionId}:${className}:${eventName}`;
+        break;
+      case 'global':
+        key = `e:g:${className}:${eventName}`;
+        break;
+      default:
+        key = `e:${componentId}:${eventName}`;
+    }
+    return Promise.resolve(this.consumeLimit(key, rule)).then(decision => {
+      if (decision.allowed) return false;
+      this.onLimited(
+        connectionId,
+        'event',
+        {
+          scope: 'event',
+          componentId,
+          event: eventName,
+          ref,
+          retryAfterMs: decision.retryAfterMs
+        },
+        className,
+        eventName
+      );
+      return true;
+    });
+  }
+
+  /** A join or event was refused: tell the client, count it, close floods. */
+  private onLimited(
+    connectionId: string,
+    scope: RateLimitScope,
+    notice: RateLimitNotice,
+    component?: string,
+    event?: string
+  ): void {
+    if (this.notifyClient) this.send(connectionId, encodeRateLimitFrame(notice));
+    this.emitRateLimit(scope, 'dropped', component, event);
+    if (this.violations?.hit(connectionId)) {
+      console.warn(`Closing connection ${connectionId}: ${RATE_LIMIT_CLOSE_REASON}`);
+      this.closeConnection(connectionId, POLICY_VIOLATION, RATE_LIMIT_CLOSE_REASON);
+      this.emitRateLimit(scope, 'closed', component, event);
+    }
+  }
+
+  // ===== Metrics =====
+
+  /** Class name of a live component (a bounded label), or UNKNOWN_EVENT. */
+  private componentLabel(componentId: unknown): string {
+    if (typeof componentId !== 'string') return UNKNOWN_EVENT;
+    return this.activeComponents.get(componentId)?.constructor.name ?? UNKNOWN_EVENT;
+  }
+
+  /** The event name if it is a declared handler, else UNKNOWN_EVENT (keeps labels bounded). */
+  private eventLabel(componentId: unknown, eventName: unknown): string {
+    if (typeof componentId !== 'string' || typeof eventName !== 'string') return UNKNOWN_EVENT;
+    const component = this.activeComponents.get(componentId);
+    return component?.canHandleEvent(eventName) ? eventName : UNKNOWN_EVENT;
+  }
+
+  private newTiming(component: string, start: number, outcome: EventOutcome): EventTiming {
+    return {
+      component,
+      start,
+      end: 0,
+      taskStart: start,
+      queueMs: 0,
+      handlerMs: 0,
+      renderMs: 0,
+      diffMs: 0,
+      patchBytes: 0,
+      outcome
+    };
+  }
+
+  private emitEvent(timing: EventTiming, event: string, source: 'dom' | 'hook'): void {
+    const m = this.metrics;
+    if (!m) return;
+    let outcome = timing.outcome;
+    if (outcome === 'ok' && event === UNKNOWN_EVENT) {
+      outcome = 'rejected';
+      this.emitError('unknown_handler', timing.component);
+    }
+    m({
+      type: 'event',
+      component: timing.component,
+      event,
+      source,
+      outcome,
+      startTime: performance.timeOrigin + timing.start,
+      durationMs: (timing.end || now()) - timing.start,
+      queueMs: timing.queueMs,
+      handlerMs: timing.handlerMs,
+      renderMs: timing.renderMs,
+      diffMs: timing.diffMs,
+      patchBytes: timing.patchBytes
+    });
+  }
+
+  private emitRender(
+    component: string,
+    trigger: RenderTrigger,
+    renderMs: number,
+    diffMs: number,
+    patchBytes: number
+  ): void {
+    this.metrics?.({ type: 'render', component, trigger, renderMs, diffMs, patchBytes });
+  }
+
+  private emitError(
+    code: MetricsErrorCode,
+    component?: string,
+    event?: string,
+    error?: unknown
+  ): void {
+    this.metrics?.({ type: 'error', code, component, event, error });
+  }
+
+  private emitRateLimit(
+    scope: RateLimitScope,
+    action: 'dropped' | 'closed',
+    component?: string,
+    event?: string
+  ): void {
+    this.metrics?.({ type: 'rate_limit', scope, action, count: 1, component, event });
   }
 
   private generateConnectorScript(): string {
@@ -2394,11 +2935,13 @@ export class LiveTSServer {
   // Injects page layout with optional WS URL override when using Rust broker
   private wrapInLayout(html: string, options?: RenderOptions): string {
     // If broker is active, inject a global override for the client to use
-    const wsOverrideScript = this.rustBroker
-      ? `<script>window.LIVETS_WS_URL = ${this.getBrokerWsUrl()};</script>`
-      : '';
+    const settings: string[] = [];
+    if (this.rustBroker) settings.push(`window.LIVETS_WS_URL = ${this.getBrokerWsUrl()};`);
+    // Lets the client show developer notices (e.g. rate limiting) outside production
+    if (process.env.NODE_ENV !== 'production') settings.push('window.LIVETS_DEV = true;');
+    const inlineScript = settings.length ? `<script>${settings.join(' ')}</script>` : '';
     const devScript = this.devPanel ? devtoolsLoaderScript() : '';
-    return renderLayout(html, options, wsOverrideScript + devScript);
+    return renderLayout(html, options, inlineScript + devScript);
   }
 
   /**
@@ -2432,11 +2975,24 @@ function nonNegativeMs(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function uploadResponse(status: number, body: Record<string, unknown>): Response {
+function uploadResponse(
+  status: number,
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers }
   });
+}
+
+function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
+  return !!value && typeof (value as Promise<T>).then === 'function';
+}
+
+/** `::ffff:1.2.3.4` → `1.2.3.4`, so IPv4 clients count the same on dual-stack sockets. */
+function normalizeIp(ip: string): string {
+  return ip.startsWith('::ffff:') && ip.includes('.') ? ip.slice(7) : ip;
 }
 
 /** True if the default allowlist (not an overridden handleEvent) rejects `event`. */

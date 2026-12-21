@@ -9,7 +9,11 @@ import {
   getDecoratedEventName,
   getDecoratedEventMethods,
   getDecoratedEventNames,
-  getDecoratedPayloadSchema
+  getDecoratedPayloadSchema,
+  getDecoratedEventOptions,
+  resolveEventOptions,
+  type EventOptions,
+  type ResolvedEventOptions
 } from './decorators';
 import {
   LiveTSCheckError,
@@ -219,6 +223,7 @@ export abstract class LiveView<
   protected props: Props;
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
+  private eventHandlerOptions: Map<string, ResolvedEventOptions> = new Map();
   private joinToken?: string;
   private hookPushSink?: (name: string, payload: unknown) => void;
   private pendingNavigation?: NavigateFrame;
@@ -866,13 +871,17 @@ export abstract class LiveView<
   }
 
   /**
-   * Registers an event handler.
+   * Registers an event handler. `options` takes the same EventOptions as
+   * `@Event` (e.g. `{ rateLimit: { max: 5, per: '1s' } }`).
    *
    * @deprecated Mark a method with `@Event()` instead and bind it with
    * `ts-on:click=${this.handler('name')}`. Still works.
    */
-  protected on(event: string, handler: EventHandler): void {
+  protected on(event: string, handler: EventHandler, options?: EventOptions): void {
+    const resolved = resolveEventOptions(options);
     this.eventHandlers.set(event, handler);
+    if (resolved) this.eventHandlerOptions.set(event, resolved);
+    else this.eventHandlerOptions.delete(event);
   }
 
   /**
@@ -882,6 +891,16 @@ export abstract class LiveView<
    */
   protected off(event: string): void {
     this.eventHandlers.delete(event);
+    this.eventHandlerOptions.delete(event);
+  }
+
+  /**
+   * Options of the handler `event` resolves to (same order as handleEvent:
+   * `this.on()`, then `@Event`), or undefined. Internal use by the server.
+   */
+  _getEventOptions(event: string): ResolvedEventOptions | undefined {
+    if (this.eventHandlers.has(event)) return this.eventHandlerOptions.get(event);
+    return getDecoratedEventOptions(this, event);
   }
 
   // ===== Client hooks (JS interop) =====

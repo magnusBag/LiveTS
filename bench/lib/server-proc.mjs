@@ -12,6 +12,7 @@
 // BENCH_RECORD=<dir> turns on session recording (traces written to <dir>).
 // asyncDiffThreshold?: a number or "Infinity". Routes: `/` BenchCounter, `/list?rows=N` BenchList,
 // `/page` BenchPage, `/chat` BenchChat (v2).
+// limits?, metrics?: see serverFeatures() in common.mjs.
 
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { loadLiveTS } from './common.mjs';
@@ -39,6 +40,22 @@ if (L.version === 'v2') {
   // which records every component's trace to <dir> to measure the overhead.
   opts.record = process.env.BENCH_RECORD ? { dir: process.env.BENCH_RECORD } : false;
   if (cfg.asyncDiffThreshold != null) opts.asyncDiffThreshold = Number(cfg.asyncDiffThreshold);
+  // The load generators send thousands of events/s on one socket, far over the
+  // default per-connection limit, so limits are either off or set out of reach.
+  const huge = 1e9;
+  opts.rateLimit =
+    cfg.limits === 'on'
+      ? {
+          connection: { perSecond: huge, burst: huge, closeAfter: 0 },
+          join: { max: huge, per: '1s' },
+          upload: { max: huge, per: '1s' },
+          event: { max: huge, per: '1s' }
+        }
+      : false;
+  if (cfg.metrics === 'noop') opts.metrics = () => {};
+  else if (cfg.metrics === 'prom' && L.core.prometheusMetrics) {
+    opts.metrics = L.core.prometheusMetrics();
+  }
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });

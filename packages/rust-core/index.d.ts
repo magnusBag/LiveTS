@@ -24,6 +24,25 @@ export interface BrokerOptions {
   handshakeTimeoutMs?: number
   /** Per-connection outbound queue length; slow clients that fill it are closed (default 1024). */
   outboundBuffer?: number
+  /**
+   * Inbound rate limit per connection, enforced before frames reach JS.
+   * Unset: unlimited.
+   */
+  rateLimit?: BrokerRateLimitOptions
+}
+/** Per-connection inbound rate limit (token bucket). */
+export interface BrokerRateLimitOptions {
+  /** Sustained frames per second (default 100). */
+  perSecond?: number
+  /** Frames accepted in a burst (default 200). */
+  burst?: number
+  /**
+   * Close with 1008 after this many dropped frames within `floodWindowMs`
+   * (default 500; 0 = never close).
+   */
+  closeAfter?: number
+  /** Window for `closeAfter`, in ms (default 10000). */
+  floodWindowMs?: number
 }
 export type LiveTSEngine = LiveTsEngine
 /** The main LiveTS engine that coordinates all core functionality */
@@ -87,6 +106,11 @@ export declare class LiveTsWebSocketBroker {
   stop(restart?: boolean | undefined | null): Promise<void>
   /** Number of open WebSocket connections */
   get connectionCount(): number
+  /**
+   * Close a connection with a WebSocket close code (e.g. 1008 policy
+   * violation) and reason. Returns false if the connection is unknown.
+   */
+  closeConnection(connectionId: string, code: number, reason: string): boolean
   /**
    * Send a JSON-stringified message to a specific connection (non-blocking).
    * Throws if the connection is unknown/closed or its outbound queue is full

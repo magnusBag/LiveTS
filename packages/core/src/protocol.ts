@@ -19,6 +19,11 @@
  *                                            could not be recovered)
  *   ["d", reconnectWindowMs]                 server is draining (deploy/restart):
  *                                            reconnect within the window, no reload
+ *   ["t", {scope, retryAfterMs, componentId?, event?, ref?, join?}]
+ *                                            rate limited: a frame was dropped. The
+ *                                            event (if any) is acked separately; a
+ *                                            dropped join (join: true) should be retried
+ *                                            after retryAfterMs
  *   ["x", DevError]                          development only (`dev: true`): an error
  *                                            to show in the browser's error overlay
  *
@@ -200,6 +205,28 @@ export function withPatchRef(patchFrame: string, ref: number): string {
  */
 export function encodeHookFrame(componentId: string, eventName: string, payload: unknown): string {
   return JSON.stringify(['h', componentId, eventName, payload === undefined ? null : payload]);
+}
+
+/** What a `["t", info]` (rate limited) frame says. */
+export interface RateLimitNotice {
+  /** Which limit: `connection` (broker), `event` (handler), `join` or `upload`. */
+  scope: 'connection' | 'event' | 'join' | 'upload';
+  retryAfterMs: number;
+  componentId?: string;
+  /** Handler name, for `event`. */
+  event?: string;
+  /** Ref of the dropped event (it is also acked with an "a" frame). */
+  ref?: number;
+  /** The dropped frame was a join: re-join after retryAfterMs. */
+  join?: boolean;
+}
+
+/** Encodes a server→client rate-limit notice: `["t", info]`. */
+export function encodeRateLimitFrame(notice: RateLimitNotice): string {
+  return JSON.stringify([
+    't',
+    { ...notice, retryAfterMs: Math.max(0, Math.ceil(notice.retryAfterMs)) }
+  ]);
 }
 
 /** Server→client frame telling the browser to reload the page. */

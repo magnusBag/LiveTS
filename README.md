@@ -22,6 +22,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - 🛒 **Shared stores**: one value per browser session, user or app, shown by every component that uses it
 - ⏪ **Session replay**: every session is a replayable trace; a bug report becomes a failing test
 - ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
+- 🛡️ **Rate limits and metrics**: per-connection limits in the Rust broker, per-handler and per-IP limits, Prometheus and OpenTelemetry hooks
 - 🔎 **Dev tools for agents and humans**: an MCP endpoint for coding agents and an in-page panel, both showing live component state, events, timings and patches
 - 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
@@ -302,6 +303,7 @@ browser's network tab; `packages/core/src/protocol.ts` is the reference.
 | server → client | `["d", reconnectWindowMs]`                           | server draining: reconnect, no reload                                            |
 | server → client | `["r"]`                                              | reload (component unknown and not recoverable)                                   |
 | server → client | `["x", {kind, componentId, component, ...}]`         | dev only: error for the browser overlay                                          |
+| server → client | `["t", {scope, retryAfterMs, ...}]`                  | rate limited: a frame was dropped                                                |
 
 `meta` is optional and only valid after a `ref`: an object
 `{key, ctrlKey?, shiftKey?, altKey?, metaKey?}` (missing modifiers mean
@@ -2046,6 +2048,187 @@ described above. See `examples/counter/src/index.ts`.
 - **Health checks.** Point the load balancer at `healthPath`. During a drain it
   returns 503, so the node stops getting new traffic while its clients move.
 
+## Rate limiting
+
+Limits are on by default. Frames over a limit are dropped. A dropped event is
+still acknowledged, so its loading state clears, and the client gets a
+`["t", info]` notice. A connection that keeps hitting limits is closed with
+code 1008, and the client reconnects after a longer backoff (about 4–8 s).
+
+| Limit          | Counted per                    | Default                           | Enforced                         |
+| -------------- | ------------------------------ | --------------------------------- | -------------------------------- |
+| `connection`   | WebSocket connection           | 100 frames/s, burst 200           | in the Rust broker, before JS    |
+| `join`         | client IP                      | 30/s, burst 100                   | before the join token is checked |
+| `upload`       | client IP                      | 30 per minute                     | before the upload is read (429)  |
+| `@Event` rules | component (or connection, IP…) | none unless declared              | on the component's queue         |
+| `closeAfter`   | WebSocket connection           | 100 refused joins/events per 10 s | closes the connection (1008)     |
+
+The broker also closes a connection after 500 frames dropped within 10 s.
+Pings (`["p"]`) are never limited.
+
+### Per handler
+
+```typescript
+export class Checkout extends LiveView {
+  // At most 5 calls a second per component, bursts of up to 10
+  @Event({ rateLimit: { max: 5, per: '1s', burst: 10 } })
+  applyCoupon(payload: any) { /* ... */ }
+
+  // Name and options together
+  @Event('pay', { rateLimit: { max: 3, per: '1m', key: 'ip' } })
+  submitPayment() { /* ... */ }
+
+  mount() {
+    // this.on() takes the same options
+    this.on('search', (_, payload) => this.search(payload), {
+      rateLimit: { max: 10, per: '1s' }
+    });
+  }
+}
+```
+
+A rule is a token bucket: `burst` calls (default `max`) at once, refilled at
+`max` per `per`. `per` takes milliseconds or `'500ms'`, `'1s'`, `'5m'`,
+`'1h'`. `key` sets what is counted: `component` (default, one bucket per
+component instance), `connection`, `ip`, or `global` (every client of that
+handler together). Rules are validated when the class is defined, so a typo
+throws at startup. `rateLimit` sits next to any other `@Event` options.
+
+`rateLimit.event` sets a default rule for every declared handler. A handler
+opts out with `@Event({ rateLimit: false })`. Unknown event names are never
+counted, so clients cannot grow the store with made-up names.
+
+### Server options
+
+```typescript
+new LiveTSServer({
+  app,
+  rateLimit: {
+    connection: { perSecond: 100, burst: 200, closeAfter: 500, floodWindowMs: 10_000 },
+    join: { max: 30, per: '1s', burst: 100 },
+    upload: { max: 30, per: '1m' },
+    event: { max: 20, per: '1s' }, // default for every handler (off by default)
+    closeAfter: { violations: 100, per: '10s' },
+    trustProxy: true, // client IP from X-Forwarded-For (only behind your proxy)
+    store: myRedisStore, // default: in memory
+    notifyClient: true
+  }
+});
+```
+
+Set any limit to `false` to turn it off, or `rateLimit: false` for all of
+them (limits declared with `@Event` still apply). Behind a proxy or a NAT,
+many users share one IP: set `trustProxy` when your proxy sets
+`X-Forwarded-For`, and raise `join` if many users connect from one address.
+Without `trustProxy` the header is ignored, because clients could pick any
+IP with it.
+
+### On the client
+
+- The dropped event's loading state clears (its ref is acked).
+- A dropped join is retried after `retryAfterMs`.
+- `document` gets a `livets:ratelimit` event with the notice as `detail`, for
+  your own UI.
+- The console shows `LiveTS: rate limited (event 'save'); dropped, retry in … ms`
+  (at most once a second). Outside `NODE_ENV=production` the page also shows a
+  small notice in the corner.
+
+The notice is `["t", {scope, retryAfterMs, componentId?, event?, ref?, join?}]`
+with `scope` one of `connection`, `event`, `join`, `upload`. Upload limits
+answer HTTP 429 with `Retry-After` instead.
+
+### Several nodes
+
+The connection limit is per socket and lives in the broker. Join, upload and
+handler limits go through a `RateLimitStore`, by default in memory, so each
+node counts on its own. To share per-IP counts between nodes, pass a store
+backed by Redis or similar. A store may answer synchronously or with a
+promise. If it throws, the request is let through (fail open) and an error
+metric (`store_error`) is emitted. A fixed-window sketch with `ioredis`:
+
+```typescript
+import Redis from 'ioredis';
+import type { RateLimitStore } from '@magnusbag/livets-core';
+
+const redis = new Redis(process.env.REDIS_URL!);
+const store: RateLimitStore = {
+  async consume(key, { burst, windowMs }) {
+    const k = `livets:rl:${key}`;
+    const [[, count], [, ttl]] = (await redis.multi().incr(k).pttl(k).exec()) as [
+      [null, number],
+      [null, number]
+    ];
+    if (ttl < 0) await redis.pexpire(k, windowMs);
+    return count <= burst
+      ? { allowed: true, retryAfterMs: 0 }
+      : { allowed: false, retryAfterMs: ttl > 0 ? ttl : windowMs };
+  }
+};
+```
+
+## Metrics
+
+Pass `metrics` to receive an event for everything the server does. Without it
+the server does no timing or bookkeeping for metrics at all.
+
+```typescript
+import { LiveTSServer, prometheusMetrics, openTelemetryMetrics } from '@magnusbag/livets-core';
+
+// Prometheus: a collector plus a scrape endpoint
+const prom = prometheusMetrics();
+const server = new LiveTSServer({ app, metrics: prom });
+app.get('/metrics', prom.handler);
+
+// OpenTelemetry: metrics and one span per client event
+new LiveTSServer({ app, metrics: openTelemetryMetrics() });
+
+// Your own hook (or several: metrics: [prom, myHook])
+new LiveTSServer({
+  app,
+  metrics: e => {
+    if (e.type === 'event' && e.durationMs > 100) log.warn('slow event', e);
+  }
+});
+```
+
+| `type`             | Fields                                                                                                                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connection_open`  | `connectionId`, `ip`                                                                                                                                                                         |
+| `connection_close` | `connectionId`, `durationMs`                                                                                                                                                                 |
+| `join`             | `component`, `outcome` (`ok`, `reconnect`, `recovered`, `rejected`, `reload`, `draining`, `rate_limited`), `durationMs`                                                                      |
+| `event`            | `component`, `event`, `source` (`dom`, `hook`), `outcome` (`ok`, `error`, `rejected`, `rate_limited`), `startTime`, `durationMs`, `queueMs`, `handlerMs`, `renderMs`, `diffMs`, `patchBytes` |
+| `render`           | `component`, `trigger` (`event`, `server`, `join`, `reconnect`, `recover`, `upload`), `renderMs`, `diffMs`, `patchBytes`                                                                     |
+| `error`            | `code`, `component?`, `event?`, `error?`                                                                                                                                                     |
+| `rate_limit`       | `scope` (`connection`, `event`, `join`, `upload`), `action` (`dropped`, `closed`), `count`, `component?`, `event?`                                                                           |
+| `queue`            | `component`, `depth` (tasks in the component's queue after one was added)                                                                                                                    |
+| `upload`           | `component`, `status`, `durationMs`, `bytes`                                                                                                                                                 |
+
+Labels stay bounded: `component` is the class name, `event` is a declared
+handler name or `<unknown>`, never a string the client made up. Error codes
+are `handler_error`, `render_error`, `mount_error`, `recovery_error`,
+`upload_error`, `invalid_frame`, `invalid_token`, `not_joined`,
+`unknown_handler`, `send_failed` and `store_error`. A hook that throws is
+logged once and never breaks request handling.
+
+`prometheusMetrics()` has no dependencies. It exposes `livets_events_total`,
+`livets_event_duration_seconds`, `livets_event_queue_seconds`,
+`livets_render_duration_seconds`, `livets_diff_duration_seconds`,
+`livets_patch_bytes`, `livets_joins_total`, `livets_connections_active`,
+`livets_errors_total`, `livets_rate_limit_total`, `livets_queue_depth` and
+upload metrics, with options for the prefix and buckets. `prom.render()`
+returns the text if you serve it yourself.
+
+`openTelemetryMetrics()` needs `@opentelemetry/api` (an optional peer
+dependency, loaded only when you call it), or pass `{ meter, tracer }`
+yourself. Instruments are named `livets.events`, `livets.event.duration`
+(ms), `livets.render.duration`, `livets.patch.size` (By) and so on, and every
+client event becomes a span `livets.event <Component>.<event>` with its
+timings as attributes and an error status when the handler threw.
+`{ spans: false }` records metrics only.
+
+Overhead on the bench (`node bench/overhead.mjs`): see
+[bench/RESULTS.md](bench/RESULTS.md#overhead-of-rate-limits-and-metrics).
+
 ## Examples
 
 Check out the `examples/` directory for complete working examples:
@@ -2058,6 +2241,7 @@ Check out the `examples/` directory for complete working examples:
   - `/fixtures/nav-a` and `/fixtures/nav-b`: live navigation
   - `/fixtures/slow` and `/fixtures/upload`: loading states and file uploads
   - `/fixtures/restart`: recovery after a restart (see `e2e/restart.spec.ts`)
+  - `/fixtures/ratelimit`: a rate-limited handler; `/metrics` serves Prometheus metrics
 
 ## Editor support
 

@@ -5,6 +5,7 @@
 import { registerMethodEffects, validateEffects } from './effects';
 import { isStandardSchema, type InferOutput, type StandardSchemaV1 } from './checks';
 import { LiveTSError } from './errors';
+import { resolveRateLimit, type RateLimitRule, type ResolvedRateLimit } from './rate-limit';
 
 /**
  * Registry of client-callable event handlers declared with `@Event`.
@@ -16,11 +17,15 @@ const EVENT_REGISTRY = new WeakMap<object, Map<string, string>>();
 /** Payload schemas declared with `@Event({ payload })`, by prototype and event name. */
 const PAYLOAD_REGISTRY = new WeakMap<object, Map<string, StandardSchemaV1>>();
 
+/** Resolved options (rate limit) declared with `@Event({ ... })`, by prototype and event name. */
+const OPTIONS_REGISTRY = new WeakMap<object, Map<string, ResolvedEventOptions>>();
+
 function registerEvent(
   proto: object,
   eventName: string,
   methodName: string,
-  payload?: StandardSchemaV1
+  payload?: StandardSchemaV1,
+  options?: ResolvedEventOptions
 ): void {
   let map = EVENT_REGISTRY.get(proto);
   if (!map) {
@@ -36,6 +41,49 @@ function registerEvent(
     }
     schemas.set(eventName, payload);
   }
+  if (options) {
+    let registered = OPTIONS_REGISTRY.get(proto);
+    if (!registered) {
+      registered = new Map();
+      OPTIONS_REGISTRY.set(proto, registered);
+    }
+    registered.set(eventName, options);
+  }
+}
+
+/** Validates event options once, at declaration time (throws on bad input). */
+export function resolveEventOptions(
+  options: EventOptions | undefined
+): ResolvedEventOptions | undefined {
+  if (options === undefined) return undefined;
+  if (!options || typeof options !== 'object') {
+    throw new Error('@Event: options must be an object');
+  }
+  const resolved: ResolvedEventOptions = { ...options };
+  if (options.rateLimit === false) {
+    resolved.resolvedRateLimit = false;
+  } else if (options.rateLimit !== undefined) {
+    resolved.resolvedRateLimit = resolveRateLimit(options.rateLimit);
+  }
+  return resolved;
+}
+
+/**
+ * Options given to `@Event` for the client-facing `eventName` on `instance`'s
+ * class chain (the nearest declaration wins), if any.
+ */
+export function getDecoratedEventOptions(
+  instance: object,
+  eventName: string
+): ResolvedEventOptions | undefined {
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    if (EVENT_REGISTRY.get(proto)?.has(eventName)) {
+      return OPTIONS_REGISTRY.get(proto)?.get(eventName);
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return undefined;
 }
 
 /**
@@ -147,6 +195,19 @@ export interface EventOptions<S extends StandardSchemaV1 = StandardSchemaV1> {
    * rejected with a LiveTSCheckError and the handler does not run.
    */
   payload?: S;
+  /**
+   * Limit how often clients may call this handler, e.g.
+   * `{ max: 5, per: '1s' }`. Calls over the limit are dropped (the client's
+   * loading state is cleared) and the client is told. `false` opts out of the
+   * server-wide default (`rateLimit.event`).
+   */
+  rateLimit?: RateLimitRule | false;
+}
+
+/** EventOptions after validation (the rate limit resolved). */
+export interface ResolvedEventOptions extends EventOptions {
+  /** `false`: opted out; undefined: use the server default. */
+  resolvedRateLimit?: ResolvedRateLimit | false;
 }
 
 /** A handler whose payload parameter accepts what schema `S` produces. */
@@ -221,6 +282,7 @@ export function Event(nameOrOptions?: string | EventOptions, options?: EventOpti
         `got ${payload === null ? 'null' : typeof payload}`
     );
   }
+  const resolved = opts.rateLimit === undefined ? undefined : resolveEventOptions(opts);
   return function (target: any, keyOrContext: any, _descriptor?: PropertyDescriptor): void {
     // Standard (TC39) decorator: (value, context)
     if (keyOrContext && typeof keyOrContext === 'object' && 'kind' in keyOrContext) {
@@ -242,7 +304,7 @@ export function Event(nameOrOptions?: string | EventOptions, options?: EventOpti
       assertValidEventName(methodName, 'method name');
       assertValidEventName(name, 'event name');
       context.addInitializer(function (this: any) {
-        registerEvent(Object.getPrototypeOf(this), name, methodName, payload);
+        registerEvent(Object.getPrototypeOf(this), name, methodName, payload, resolved);
         if (effects) registerMethodEffects(Object.getPrototypeOf(this), methodName, effects);
       });
       return;
@@ -259,7 +321,7 @@ export function Event(nameOrOptions?: string | EventOptions, options?: EventOpti
     const name = eventName ?? methodName;
     assertValidEventName(methodName, 'method name');
     assertValidEventName(name, 'event name');
-    registerEvent(target, name, methodName, payload);
+    registerEvent(target, name, methodName, payload, resolved);
     if (effects) registerMethodEffects(target, methodName, effects);
   };
 }
