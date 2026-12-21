@@ -6,7 +6,9 @@
 //   2. run the packed create-livets bin to scaffold each template;
 //   3. point the @magnusbag/livets-* dependencies at the tarballs and
 //      `npm install` (the rest, e.g. hono and tsx, comes from the registry);
-//   4. `npm run typecheck` and `npm run build`;
+//   4. `npm run typecheck` and `npm run build`; `npx livets agents-md --check`
+//      (the installed core's bin agrees with the scaffolded AGENTS.md, and
+//      every doc it links to is installed);
 //   5. start the built server (`npm start`) and the dev entry (tsx), fetch
 //      each page, the connector script and a live-navigation payload.
 //
@@ -177,7 +179,13 @@ try {
     throw new Error('rust-core tarball has no .node binary: run `npm run build` first');
   }
   const create = pack('packages/create-livets', tarballs);
-  for (const required of ['dist/index.js', 'versions.json', 'templates/app/_gitignore']) {
+  for (const required of [
+    'dist/index.js',
+    'versions.json',
+    'agents-block.md',
+    'templates/app/_gitignore',
+    'templates/app/AGENTS.md'
+  ]) {
     if (!create.files.includes(required))
       throw new Error(`create-livets tarball lacks ${required}`);
   }
@@ -213,6 +221,13 @@ try {
     run(npm, ['install', '--no-audit', '--no-fund'], dir);
     run(npm, ['run', 'typecheck'], dir);
     run(npm, ['run', 'build'], dir);
+    run(npm, ['exec', '--no', '--', 'livets', 'agents-md', '--check'], dir);
+    const docs = path.join(dir, 'node_modules', '@magnusbag', 'livets-core', 'docs');
+    const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+    for (const [, doc] of agents.matchAll(/`([a-z0-9-]+\.md)`/g)) {
+      if (doc === 'AGENTS.md' || doc === 'CLAUDE.md') continue;
+      if (!fs.existsSync(path.join(docs, doc))) throw new Error(`AGENTS.md links missing ${doc}`);
+    }
 
     await smoke(template, dir, npm, ['start'], port);
     port += 2; // the broker takes port + 1

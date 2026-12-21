@@ -26,6 +26,8 @@ What is where:
   `this.subscribe()`d to it and re-renders.
 - `src/pages/chat.ts`: a chat room over the same pub/sub.
 - `public/styles.css`: plain CSS, served at `/styles.css`.
+- `AGENTS.md` (and `CLAUDE.md`, which imports it): LiveTS rules for coding
+  agents. After upgrading LiveTS, run `npx livets agents-md` to refresh them.
 
 Open the shared counter or the chat in two windows to see pub/sub at work.
 

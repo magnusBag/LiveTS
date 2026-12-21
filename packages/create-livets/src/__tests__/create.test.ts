@@ -14,12 +14,16 @@ import {
   type TemplateName
 } from '../create';
 import { main } from '../index';
+// The renderer behind `livets agents-md`, so the scaffold and the command agree
+import { renderBlock, upsertBlock } from '../../../core/src/cli/agents-md';
 
 const WORKSPACE_ROOT = path.resolve(PACKAGE_ROOT, '..', '..');
 
 const EXPECTED_FILES: Record<TemplateName, string[]> = {
   counter: [
     '.gitignore',
+    'AGENTS.md',
+    'CLAUDE.md',
     'README.md',
     'package.json',
     'public/styles.css',
@@ -29,6 +33,8 @@ const EXPECTED_FILES: Record<TemplateName, string[]> = {
   ],
   app: [
     '.gitignore',
+    'AGENTS.md',
+    'CLAUDE.md',
     'README.md',
     'package.json',
     'public/styles.css',
@@ -141,6 +147,15 @@ for (const template of ['counter', 'app'] as const) {
         const text = fs.readFileSync(path.join(dir, file), 'utf8');
         assert.doesNotMatch(text, /\{\{\w+\}\}/, `${file} has no unfilled placeholder`);
       }
+    });
+
+    test('writes AGENTS.md with the rules block `livets agents-md` would write', () => {
+      const agents = fs.readFileSync(path.join(dir, 'AGENTS.md'), 'utf8');
+      const block = renderBlock(workspaceVersion('core'));
+      assert.ok(agents.startsWith(block), 'AGENTS.md starts with the current rules block');
+      assert.equal(upsertBlock(agents, block).action, 'unchanged');
+      assert.match(agents, /## This project/);
+      assert.equal(fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n');
     });
   });
 

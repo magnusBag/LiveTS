@@ -82,6 +82,16 @@ export function readVersions(file = path.join(PACKAGE_ROOT, 'versions.json')): V
   return JSON.parse(fs.readFileSync(file, 'utf8')) as Versions;
 }
 
+/**
+ * The LiveTS rules block for coding agents (markers included), generated
+ * from @magnusbag/livets-core by scripts/sync-versions.mjs. Each template's
+ * AGENTS.md embeds it as `{{agentsBlock}}`; `npx livets agents-md` in the app
+ * refreshes it after an upgrade.
+ */
+export function readAgentsBlock(file = path.join(PACKAGE_ROOT, 'agents-block.md')): string {
+  return fs.readFileSync(file, 'utf8');
+}
+
 /** True if `dir` does not exist or is an empty directory. */
 export function isEmptyDir(dir: string): boolean {
   if (!fs.existsSync(dir)) return true;
@@ -114,6 +124,7 @@ export interface ScaffoldOptions {
   dir: string;
   template: TemplateName;
   versions?: Versions;
+  agentsBlock?: string;
   templatesDir?: string;
 }
 
@@ -130,7 +141,11 @@ export function scaffold(options: ScaffoldOptions): string[] {
     throw new Error(`${dir} is not empty. Pick a new directory name or empty it first.`);
   }
   const versions = options.versions ?? readVersions();
-  const vars: Record<string, string> = { name: toPackageName(dir), ...versions };
+  const vars: Record<string, string> = {
+    name: toPackageName(dir),
+    ...versions,
+    agentsBlock: options.agentsBlock ?? readAgentsBlock()
+  };
   const written: string[] = [];
   copyDir(path.join(options.templatesDir ?? TEMPLATES_DIR, template), dir, vars, written);
   return written.map(file => path.relative(dir, file).split(path.sep).join('/')).sort();
