@@ -1121,6 +1121,110 @@ views (two chat windows talking to each other), and `timers: 'real'` to use the
 global timers. See `examples/counter/src/__tests__/components.test.ts` for
 tests of every example component.
 
+### Components as state machines: schemas, invariants, explore()
+
+A component can declare the shape of its state, the shape of each event's
+payload and the rules that must always hold. LiveTS then checks them on every
+event, and `explore()` sends random event sequences at the component to find
+a sequence that breaks one of them. A failure comes back shrunk to the
+shortest sequence. Schemas are any [Standard Schema](https://standardschema.dev)
+(zod, valibot, arktype), and LiveTS core depends on none of them.
+
+```typescript
+import { LiveView, Event, html, type InferOutput, type Invariants } from '@magnusbag/livets-core';
+import { z } from 'zod';
+
+const State = z.object({ todos: z.array(z.object({ id: z.number(), text: z.string() })), draft: z.string() });
+type State = InferOutput<typeof State>;
+
+const DraftInput = z.object({ target: z.object({ value: z.string().max(120) }) });
+
+export class Todos extends LiveView<State> {
+  static stateSchema = State;                       // checked after every handler (dev, tests)
+  static invariants: Invariants<State> = {          // ditto; names appear in errors
+    noBlankTodos: s => s.todos.every(t => t.text.trim() !== '')
+  };
+
+  // Validated before the handler runs, in every environment; the parameter type
+  // must accept the schema's output, or the decorator fails to compile.
+  @Event({ payload: DraftInput }) updateDraft(e: InferOutput<typeof DraftInput>) { ... }
+  @Event() add() { ... }
+}
+```
+
+| Check | When | On failure |
+| --- | --- | --- |
+| Payload against `@Event({ payload })` (or `@Event('alias', { payload })`) | Every event, also in production. The handler gets the schema's output (coerced, transformed). | The handler does not run. The server logs the error; tests throw. |
+| State against `static stateSchema` | After `mount()` and every handler or server-initiated update, in dev and tests | `LiveTSCheckError` |
+| `static invariants` | Same as the state schema | `LiveTSCheckError` |
+| Pure `render()` | Every render in dev and tests: renders twice and compares, and checks that render neither changes the state nor calls `setState` | `LiveTSCheckError` |
+
+"Dev" means `NODE_ENV !== 'production'`; `LIVETS_CHECKS=1` or `0` overrides it.
+`@magnusbag/livets-testing` always turns the checks on. A `LiveTSCheckError`
+has `kind` (`payload`, `state`, `invariant` or `impure-render`),
+`component`, `event`, `invariant` and `issues` (`{ path, message }`). Its
+message names all of them plus a one-line fix:
+
+```
+Todos: invariant 'noBlankTodos' failed after event 'add' (state: {"todos":[{"id":1,"text":" "}],"draft":""})
+  - (root): invariant 'noBlankTodos' is false
+  Fix: change event 'add' so 'noBlankTodos' holds, or fix the invariant if the rule changed
+```
+
+**Exploring.** `explore()` mounts the component through the same path as
+`mount()`, with a fake clock and the real differ. It then sends random
+sequences of its `@Event()` handlers. Payloads are generated from the
+payload schemas, using the JSON Schema the library exposes through Standard
+JSON Schema (zod ≥ 4.2 and arktype do), and strings include blank, padded and
+numeric edge cases. Any check failure, or any error a handler throws, counts
+as a failure.
+
+```typescript
+import { explore, assertExplore } from '@magnusbag/livets-testing';
+
+test('Todos keeps its invariants', async () => {
+  await assertExplore(Todos, { runs: 200, maxSteps: 20, seed: 1 }); // throws the report on failure
+});
+
+const result = await explore(Todos, { seed: 1 });
+result.ok;          // false
+result.failure;     // { kind, invariant, steps: [{ event, payload }], stateBefore, stateAfter, seed, message }
+result.report();    // readable report, below
+JSON.stringify(result); // the same as JSON
+```
+
+```
+explore(Todos): invariant 'noBlankTodos' broken after 2 steps (seed 1, 179 sequences tried, shrunk)
+
+Steps:
+  1. updateDraft {"target":{"value":" "}}
+  2. add {"type":"add","target":{"tagName":"button","value":"","checked":false,"dataset":{}}}
+
+State before step 2: {"todos":[],"draft":" "}
+State after step 2:  {"todos":[{"id":1,"text":" "}],"draft":""}
+
+Error: ...
+
+Replay as a test:
+  const view = await mount(Todos);
+  await view.event("updateDraft", {"target":{"value":" "}});
+  await view.event("add", {"type":"add", ...});
+```
+
+Options: `runs` (default 100), `maxSteps` (20), `seed` (random; the
+report always prints the one it used), `props`, `events` (send only these),
+`payloads` (fast-check arbitraries by event name; these override the schema,
+for example to aim ids at existing items or for a schema without JSON Schema
+support), `time: { maxMs }` (also mix in `@time` steps that fire timers), and
+`quiet` (default `true`, silences the component's console while exploring).
+Handlers without a payload schema get a `ts-on:click` payload with an empty
+value. Limits: one component at a time, no pub/sub messages or uploads,
+async handlers run one after another, and `Math.random()` in handlers makes
+results hard to reproduce. `examples/counter/src/todo-component.ts` and
+`src/__tests__/explore.test.ts` show a full example, and
+[docs/design/state-machines.md](docs/design/state-machines.md) explains the
+design.
+
 ## Performance
 
 Rendering happens on the server. On each event LiveTS re-renders the
@@ -1320,6 +1424,7 @@ described above. See `examples/counter/src/index.ts`.
 Check out the `examples/` directory for complete working examples:
 
 - **Counter** (`/`): basic state and events.
+- **Todos** (`/todos`): a component with state and payload schemas and invariants, explored by `src/__tests__/explore.test.ts`.
 - **Fixtures** used by the e2e suite, each a small working example:
   - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat (open it in two browsers)
   - `/fixtures/hooks`: a client hook drawing a widget inside `ts-update="ignore"`

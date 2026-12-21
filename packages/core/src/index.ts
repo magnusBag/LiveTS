@@ -53,6 +53,18 @@ export {
   DEFAULT_MAX_ENTRIES
 } from './uploads';
 export {
+  LiveTSCheckError,
+  isLiveTSCheckError,
+  isStandardSchema,
+  defaultChecksEnabled,
+  type StandardSchemaV1,
+  type InferInput,
+  type InferOutput,
+  type Invariants,
+  type CheckKind,
+  type CheckIssue
+} from './checks';
+export {
   DevServerRunningError,
   readDevLock,
   devLockPath,

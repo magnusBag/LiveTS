@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
+import { TodoComponent } from './todo-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
@@ -33,6 +34,9 @@ app.get('/api/status', c => {
 server.registerComponent('/', CounterComponent, {
   styles: ['https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css']
 });
+
+// A todo list written as a checkable state machine (schemas + invariants)
+server.registerComponent('/todos', TodoComponent, { title: 'Todos' });
 
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });

@@ -8,8 +8,19 @@ import {
   getDecoratedEventMethod,
   getDecoratedEventName,
   getDecoratedEventMethods,
-  getDecoratedEventNames
+  getDecoratedEventNames,
+  getDecoratedPayloadSchema
 } from './decorators';
+import {
+  LiveTSCheckError,
+  defaultChecksEnabled,
+  describeFirstDifference,
+  isStandardSchema,
+  previewJson,
+  stateSnapshot,
+  toCheckIssues,
+  type StandardSchemaV1
+} from './checks';
 import {
   defaultErrorReporter,
   didYouMean,
@@ -138,6 +149,11 @@ export abstract class LiveView<
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Development checks (see checks.ts, docs/design/state-machines.md) -----
+  private _checks = defaultChecksEnabled();
+  private _rendering = false;
+  /** State object last checked against stateSchema/invariants (setState makes a new one). */
+  private _checkedState?: object;
 
   constructor(props: Props = {} as Props) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -186,6 +202,15 @@ export abstract class LiveView<
    * patches; several calls in a row are batched into one render.
    */
   protected setState(updates: Partial<State>): void {
+    if (this._rendering && this._checks) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: 'setState() was called while rendering' }],
+        'render() must only read state; move the setState() call into mount() or an @Event() handler',
+        `${this.componentName()}: render() called setState()`
+      );
+    }
     this.state = { ...this.state, ...updates };
 
     if (this.metadata.mounted && !this._disposed) {
@@ -297,7 +322,206 @@ export abstract class LiveView<
       this._report(this._unknownEventReport(event));
       return;
     }
-    return invoke(payload);
+    const run = (input: EventPayload): void | Promise<void> => {
+      const result = invoke(input);
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        return (result as Promise<void>).then(() => this._checkState(`event '${event}'`, event));
+      }
+      this._checkState(`event '${event}'`, event);
+    };
+    const schema = getDecoratedPayloadSchema(this, event);
+    if (!schema) return run(payload);
+    // The payload is the trust boundary: validated in every environment
+    const result = schema['~standard'].validate(payload);
+    if (result instanceof Promise) {
+      return result.then(r => run(this.parsedPayload(event, payload, r)));
+    }
+    return run(this.parsedPayload(event, payload, result));
+  }
+
+  private parsedPayload(
+    event: string,
+    payload: unknown,
+    result: StandardSchemaV1.Result<unknown>
+  ): EventPayload {
+    if (!result.issues) return result.value as EventPayload;
+    const component = this.componentName();
+    const method = getDecoratedEventMethod(this, event) ?? event;
+    throw this.checkError(
+      'payload',
+      `event '${event}'`,
+      toCheckIssues(result.issues),
+      `send a payload that matches the @Event({ payload }) schema of ${component}.${method}, ` +
+        'or change the schema',
+      `${component}: payload of event '${event}' does not match its schema ` +
+        `(payload: ${previewJson(payload, 200)})`,
+      event
+    );
+  }
+
+  // ===== Development checks: state schema, invariants, pure render =====
+
+  /**
+   * Turns the development checks (state schema, invariants, pure render) on
+   * or off for this instance (internal; @magnusbag/livets-testing turns them
+   * on). Payload validation is not affected.
+   */
+  _setChecks(enabled: boolean): void {
+    this._checks = enabled;
+    this._checkedState = undefined;
+  }
+
+  /** Whether development checks run for this instance (internal). */
+  _checksEnabled(): boolean {
+    return this._checks;
+  }
+
+  /**
+   * Client-facing event names this component handles, with their payload
+   * schemas (internal; used by the explorer in @magnusbag/livets-testing).
+   */
+  _describeEvents(): Array<{ name: string; payload?: StandardSchemaV1 }> {
+    const names = new Set(getDecoratedEventNames(this));
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    for (const name of this.eventHandlers.keys()) names.add(name);
+    return [...names]
+      .filter(name => this.canHandleEvent(name))
+      .sort()
+      .map(name => {
+        const payload = getDecoratedPayloadSchema(this, name);
+        return payload ? { name, payload } : { name };
+      });
+  }
+
+  /**
+   * Checks the state against `static stateSchema` and `static invariants`
+   * (development checks only). `trigger` says what ran before, for messages.
+   * Each state object is checked once.
+   */
+  _checkState(trigger: string, event?: string): void {
+    if (!this._checks || this._checkedState === this.state) return;
+    const ctor = this.constructor as {
+      stateSchema?: unknown;
+      invariants?: Record<string, unknown>;
+    };
+    const component = this.componentName();
+    const state = this.state;
+
+    if (ctor.stateSchema !== undefined) {
+      if (!isStandardSchema(ctor.stateSchema)) {
+        throw new Error(
+          `${component}.stateSchema must be a Standard Schema (zod, valibot, arktype, ...)`
+        );
+      }
+      const result = ctor.stateSchema['~standard'].validate(state);
+      if (result instanceof Promise) {
+        throw new Error(
+          `${component}.stateSchema validated asynchronously; state schemas must be synchronous ` +
+            '(remove async refinements)'
+        );
+      }
+      if (result.issues) {
+        throw this.checkError(
+          'state',
+          trigger,
+          toCheckIssues(result.issues),
+          `make ${trigger} leave the state matching ${component}.stateSchema, or change the schema`,
+          `${component}: state after ${trigger} does not match stateSchema ` +
+            `(state: ${previewJson(state)})`,
+          event
+        );
+      }
+    }
+
+    for (const [name, rule] of Object.entries(ctor.invariants ?? {})) {
+      if (typeof rule !== 'function') {
+        throw new Error(`${component}.invariants.${name} must be a function (state) => boolean`);
+      }
+      let holds: boolean;
+      let thrown = '';
+      try {
+        holds = Boolean(rule(state));
+      } catch (error) {
+        holds = false;
+        thrown = ` (it threw: ${error instanceof Error ? error.message : String(error)})`;
+      }
+      if (!holds) {
+        throw this.checkError(
+          'invariant',
+          trigger,
+          [{ path: '', message: `invariant '${name}' is false${thrown}` }],
+          `change ${trigger} so '${name}' holds, or fix the invariant if the rule changed`,
+          `${component}: invariant '${name}' failed after ${trigger} (state: ${previewJson(state)})`,
+          event,
+          name
+        );
+      }
+    }
+    this._checkedState = state;
+  }
+
+  private componentName(): string {
+    return this.constructor.name || 'component';
+  }
+
+  private checkError(
+    kind: LiveTSCheckError['kind'],
+    trigger: string,
+    issues: LiveTSCheckError['issues'],
+    fix: string,
+    headline: string,
+    event?: string,
+    invariant?: string
+  ): LiveTSCheckError {
+    return new LiveTSCheckError(
+      { kind, component: this.componentName(), trigger, event, invariant, issues, fix },
+      headline
+    );
+  }
+
+  /**
+   * Renders and, with development checks on, verifies that render() is pure:
+   * the same state renders the same HTML twice and render() leaves the state
+   * as it found it.
+   */
+  private renderChecked(): string {
+    if (!this._checks) return String(this.render());
+    this._checkState('an update outside an event (mount, restore, timer, pub/sub or callback)');
+    const component = this.componentName();
+    const before = stateSnapshot(this.state);
+    let first: string;
+    let second: string;
+    this._rendering = true;
+    try {
+      first = String(this.render());
+      second = String(this.render());
+    } finally {
+      this._rendering = false;
+    }
+    if (first !== second) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: describeFirstDifference(first, second) }],
+        'render() must depend only on this.state and this.props: compute random values, ' +
+          'times and counters in a handler or mount() and keep them in state',
+        `${component}: render() returned different HTML for the same state`
+      );
+    }
+    if (before !== undefined && stateSnapshot(this.state) !== before) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: `state before: ${before.slice(0, 200)}` }],
+        'render() must not change this.state; copy before sorting or mutating ' +
+          '(e.g. [...items].sort())',
+        `${component}: render() mutated the state`
+      );
+    }
+    return first;
   }
 
   /**
@@ -712,6 +936,7 @@ export abstract class LiveView<
 
     try {
       await Promise.resolve(this.mount());
+      this._checkState('mount()');
       this.metadata.mounted = true;
     } catch (error) {
       // Timers/subscriptions started before the failure must not outlive it
@@ -770,7 +995,7 @@ export abstract class LiveView<
     // Patches address elements by child-index path from the root, so no
     // per-element selector attributes are injected. Errors propagate: the
     // server logs them with the component class (and shows them in dev).
-    const html = String(this.render());
+    const html = this.renderChecked();
     this._host?.inspectRender?.(this, html);
     return this.wrapWithComponentId(html);
   }
