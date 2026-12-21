@@ -19,9 +19,23 @@ const frames = [
   JSON.stringify(['e', ID, 'input', NASTY, true, 'input']),
   JSON.stringify(['e', ID, 'increment', '', false, 'button']),
   JSON.stringify(['j', ID, 'tok|"en']),
-  JSON.stringify(['p'])
+  JSON.stringify(['p']),
+  JSON.stringify(['e', ID, 'save', '', false, 'button', 7]),
+  JSON.stringify(['e', ID, 'save', '', false, 'button', 0])
 ];
-const invalid = ['"p"', '"e|abc12345|x||0|button"', '[]', '["e",""]', '["e","id","x","",1,"b"]'];
+const invalid = [
+  '"p"',
+  '"e|abc12345|x||0|button"',
+  '[]',
+  '["e",""]',
+  '["e","id","x","",1,"b"]',
+  '["e","id","x","",false,"b",-1]',
+  '["e","id","x","",false,"b",1.5]',
+  '["e","id","x","",false,"b","1"]',
+  '["e","id","x","",false,"b",null]',
+  '["e","id","x","",false,"b",9007199254740992]',
+  '["e","id","x","",false,"b",1,2]'
+];
 
 test('TS parser decodes v2 frames losslessly', () => {
   assert.deepEqual(parseClientFrame(frames[0]), {
@@ -34,6 +48,9 @@ test('TS parser decodes v2 frames losslessly', () => {
   });
   assert.deepEqual(parseClientFrame(frames[2]), { kind: 'j', componentId: ID, token: 'tok|"en' });
   assert.deepEqual(parseClientFrame(frames[3]), { kind: 'p' });
+  assert.equal(parseClientFrame(frames[4]).ref, 7);
+  assert.equal(parseClientFrame(frames[5]).ref, 0);
+  assert.equal('ref' in parseClientFrame(frames[1]), false, 'old clients: no ref key');
   for (const raw of invalid) assert.throws(() => parseClientFrame(raw), raw);
 });
 

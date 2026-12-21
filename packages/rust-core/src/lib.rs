@@ -86,7 +86,7 @@ impl LiveTSEngine {
     }
 
     /// Parses a raw client→server frame (wire protocol v2) and returns it
-    /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName}`,
+    /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
     /// `{"kind":"j",componentId,token}` or `{"kind":"p"}`.
     #[napi]
     pub fn parse_client_frame(&self, raw_message: String) -> napi::Result<String> {

@@ -40,7 +40,7 @@ export declare class LiveTsEngine {
   renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string | null
   /**
    * Parses a raw client→server frame (wire protocol v2) and returns it
-   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName}`,
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
    * `{"kind":"j",componentId,token}` or `{"kind":"p"}`.
    */
   parseClientFrame(rawMessage: string): string

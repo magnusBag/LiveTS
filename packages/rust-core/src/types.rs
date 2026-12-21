@@ -11,7 +11,7 @@ pub type ComponentId = String;
 /// A decoded client→server WebSocket frame (wire protocol v2).
 ///
 /// On the wire every frame is a JSON array:
-/// - `["e", componentId, eventName, value, checked, tagName]`
+/// - `["e", componentId, eventName, value, checked, tagName, ref?]`
 /// - `["j", componentId, joinToken]`
 /// - `["p"]`
 ///
@@ -27,6 +27,10 @@ pub enum ClientFrame {
         value: String,
         checked: bool,
         tag_name: String,
+        /// Optional client event ref (7th element); the server acknowledges it
+        /// with `["a", componentId, ref]` or as the 4th element of the patch frame.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        event_ref: Option<u64>,
     },
     #[serde(rename = "j", rename_all = "camelCase")]
     Join { component_id: String, token: String },

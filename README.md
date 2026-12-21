@@ -371,6 +371,133 @@ Use `ts-on:` attributes to bind events:
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
 
+### Loading states
+
+Every event the client sends carries an incrementing `ref`, and the server
+acknowledges each ref once the handler has finished, whatever the outcome
+(patched, nothing changed, handler threw, event rejected). While an event is
+in flight:
+
+- the element that triggered it **and** its component root get the
+  `ts-loading` class and `aria-busy="true"` (always on, no opt-in needed);
+- an element with `ts-disable-with` is disabled and its text is replaced until
+  the ack arrives. On a form, put it on the submit button (it is read from the
+  button that submitted, falling back to the form). An empty value disables
+  without changing the text.
+
+```html
+<button ts-on:click="save" ts-disable-with="Saving…">Save</button>
+
+<form ts-on:submit="create">
+  <input name="title" />
+  <button type="submit" ts-disable-with="Creating…">Create</button>
+</form>
+
+<style>
+  .ts-loading { opacity: 0.6; cursor: progress; }
+</style>
+```
+
+Disabling is opt-in on purpose: disabling every button while its event is in
+flight would swallow intentional rapid clicks (a counter's `+`) and move
+keyboard focus. Add `ts-disable-with` wherever a double click or double
+submit must not run the handler twice; a disabled submit button also blocks
+implicit submission with Enter.
+
+The ack's patches are applied after the element is restored, so the server's
+render always wins (an element the patch replaced has nothing to restore).
+Everything in flight is cleared if the WebSocket drops.
+
+For `ts-on:input`, `ts-debounce="300"` sends one event after the user stops
+typing for 300 ms, and `ts-throttle="300"` sends at most one event per 300 ms
+(first and last are always sent). The value is read when the event is sent.
+
+```html
+<input ts-on:input="search" ts-debounce="300" />
+```
+
+Wire format: `["e", id, name, value, checked, tag, ref]`; the server answers
+`["p", id, patches, ref]` or, when nothing changed, `["a", id, ref]`. Frames
+without a ref (older clients) still work and get no ack; patch frames pushed
+by the server on its own carry no ref.
+
+### File uploads
+
+Uploads go over HTTP, not the WebSocket (which caps messages at 64 KiB).
+Declare an upload in `mount` and handle it in `handleUpload`:
+
+```ts
+import { copyFile } from 'fs/promises';
+import { LiveView, html, type UploadedFile } from '@magnusbag/livets-core';
+
+class Profile extends LiveView {
+  mount() {
+    this.allowUpload('avatar', {
+      accept: ['.png', '.jpg', 'image/webp'], // extensions, MIME types or image/*
+      maxFileSize: 5_000_000, // bytes per file (default 8 MB)
+      maxEntries: 1 // files per upload (default 1)
+    });
+  }
+
+  async handleUpload(name: string, files: UploadedFile[]) {
+    // file: { name, size, type, path }. `path` is a temp file that is deleted
+    // when this method returns: move or copy it to keep it.
+    const [file] = files;
+    await copyFile(file.path, `/srv/avatars/${this.getComponentId()}.img`);
+    this.setState({ avatar: file.name, size: file.size });
+  }
+
+  render() {
+    return html`<div>
+      <input type="file" accept=".png,.jpg,.webp" ts-upload="avatar" />
+      <p>${this.state.avatar ?? 'No avatar yet'}</p>
+    </div>`;
+  }
+}
+```
+
+How it works:
+
+- The client uploads as soon as files are selected (`change`), with
+  `XMLHttpRequest` so progress is visible: while uploading the input has the
+  classes `ts-loading ts-uploading`, `data-progress="0…100"` and the CSS
+  variable `--ts-progress: 42%`. On success it gets
+  `data-upload-status="done"`; on failure the class `ts-upload-error`,
+  `data-upload-status="error"` and the server's message in
+  `data-upload-error`. A bubbling `livets:upload` event fires when it ends.
+- The request is `POST /livets/upload/:componentId/:name` (multipart). The
+  server streams each file to a new temp directory under a server-chosen name,
+  then runs `handleUpload` on the component's event queue (so it never
+  overlaps an event handler), re-renders and pushes the patch over the
+  WebSocket. Temp files are removed after the handler, and when the component
+  is destroyed.
+- Responses: `200` with `{ ok, files }`, `403` bad token or component not
+  joined, `400` unknown upload / too many files / malformed body, `413` file
+  too large, `415` type not accepted, `429` more than 4 uploads in progress
+  for the component, `500` handler threw.
+
+Security notes:
+
+- **Auth**: the component's join token, sent in the `X-LiveTS-Token` header,
+  and the component must currently be joined by a live WebSocket. The token is
+  never read from a cookie or the form body, so a cross-site form cannot forge
+  an upload (CSRF), and the custom header forces a CORS preflight that the
+  server does not grant (unless your app adds a permissive CORS policy for
+  `/livets/upload`). (A separate short-lived per-upload token over the
+  WebSocket would add a round trip without stronger guarantees: the join token
+  is already per-component, unguessable and dies with the component.)
+- **Limits** are enforced while streaming: a declared `Content-Length` above
+  the limit is refused up front, the body is counted as it arrives, and a file
+  is cut off as soon as it passes `maxFileSize`. Nothing is buffered whole in
+  memory.
+- **Filenames**: the client filename is only a display string (`file.name`,
+  stripped of directories, control characters and leading dots). It is never
+  used to build a path.
+- **Types**: `accept` checks the filename extension and the client-declared
+  MIME type, both of which the client controls. Check the content (e.g. image
+  magic bytes) in `handleUpload` if it matters, and never serve uploads back
+  with a type taken from the client.
+
 ## Performance
 
 Rendering happens on the server. On each event LiveTS re-renders the
