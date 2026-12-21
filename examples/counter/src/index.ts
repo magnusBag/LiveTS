@@ -109,6 +109,16 @@ app.post('/fixtures/chat/:room/announce', async c => {
   return c.json({ ok: true });
 });
 
+// Who's online in a chat room, from any HTTP route (presence, see e2e/presence.spec.ts)
+app.get('/fixtures/chat/:room/online', c =>
+  c.json(
+    server
+      .getPresence()
+      .list(`chat:${c.req.param('room')}`)
+      .map(p => ({ key: p.key, tabs: p.metas.length }))
+  )
+);
+
 // Restart recovery (see e2e/restart.spec.ts)
 server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart fixture' });
 

@@ -4,6 +4,7 @@
 
 import type { Context, Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
+import type { PresenceOptions } from './presence';
 import type { StateStore } from './state-store';
 import type { RecordOptions } from './trace';
 import type { EffectsOptions, EffectRuntime } from './effects';
@@ -112,6 +113,11 @@ export interface ServerOptions {
    * Redis- or NATS-backed adapter to deliver messages across several nodes.
    */
   pubsub?: PubSubAdapter;
+  /**
+   * Presence (`this.track` / `this.presence`) tuning: heartbeat, TTL, batch
+   * window, size limits, drain handoff. Presence runs over `pubsub`.
+   */
+  presence?: PresenceOptions;
   /**
    * Who the user of a page request is, for `scope: 'user'` stores: a stable
    * id (e.g. from your auth middleware), or undefined for an anonymous

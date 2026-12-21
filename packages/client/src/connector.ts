@@ -7,7 +7,7 @@
  *                    ["j", componentId, joinToken]
  *                    ["h", componentId, eventName, payload]  (hook pushEvent)
  *                    ["p"]
- *                    ["l", componentId]  (leave: navigated away from it)
+ *                    ["l", componentId]  (leave: navigated away, or tab closed)
  *   server → client: ["p", componentId, [[op, target, ...args], ...], ref?]
  *                    ["a", componentId, ref]  (event done, nothing to patch)
  *                    ["h", componentId, eventName, payload]  (push to hooks)
@@ -788,6 +788,20 @@ class LiveTSConnector {
     this.connect();
     this.setupEventDelegation();
     this.setupNavigation();
+    // Tab closed or navigated away for good: leave now, so the server unmounts
+    // (and releases presence) at once instead of after the reconnect grace.
+    // A page kept in the back/forward cache stays joined.
+    window.addEventListener('pagehide', event => {
+      if (!event.persisted) this.leaveAll();
+    });
+  }
+
+  /** Sends a leave for every component on the page (best effort). */
+  private leaveAll(): void {
+    document.querySelectorAll<HTMLElement>('[data-livets-id]').forEach(el => {
+      const id = el.dataset.livetsId;
+      if (id) this.send(['l', id]);
+    });
   }
 
   // ----- Connection -----

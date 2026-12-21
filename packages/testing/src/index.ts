@@ -23,6 +23,7 @@ import {
   EffectRuntime,
   EffectViolationError,
   InMemoryPubSub,
+  Presence,
   StoreHub,
   buildPatchFrame,
   createRustEngine,
@@ -123,6 +124,8 @@ export class TestView<T extends LiveView = LiveView> {
   readonly pubsub: PubSubAdapter;
   /** Shared stores of this view (global stores sync with other views over `pubsub`). */
   private readonly stores: StoreHub;
+  /** Presence tracker of this view (entries sync with other views over `pubsub`). */
+  private readonly presence: Presence;
 
   private readonly componentId: string;
   private readonly queue = new ComponentTaskQueue();
@@ -173,10 +176,12 @@ export class TestView<T extends LiveView = LiveView> {
       stateTtlMs: 24 * 60 * 60 * 1000,
       idleMs: 30 * 60 * 1000
     });
+    this.presence = new Presence(this.pubsub);
     const host: LiveViewHost = {
       requestRender: () => this.requestRender(),
       pubsub: this.pubsub,
       stores: this.stores,
+      presence: this.presence,
       clock,
       effects: this.effectRuntime
     };
@@ -411,6 +416,7 @@ export class TestView<T extends LiveView = LiveView> {
     } finally {
       this.component._disposeResources();
       await this.stores.close();
+      this.presence.close();
     }
   }
 

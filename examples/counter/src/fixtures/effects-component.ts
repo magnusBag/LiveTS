@@ -11,12 +11,12 @@ import { TodoComponent, todoApi } from '../todo-component';
 
 export class UndeclaredEffectFixture extends TodoComponent {
   protected renderExtra(): string {
-    return html`<button id="todo-track" ts-on:click=${this.handler('track')}>Track</button>`;
+    return html`<button id="todo-track" ts-on:click=${this.handler('sendAnalytics')}>Track</button>`;
   }
 
   /** Not declared: net:127.0.0.1 (and it uses the ambient fetch, not this.fx). */
   @Event()
-  async track(): Promise<void> {
+  async sendAnalytics(): Promise<void> {
     await fetch(`${todoApi.base.replace('localhost', '127.0.0.1')}/api/track`, { method: 'POST' });
   }
 }

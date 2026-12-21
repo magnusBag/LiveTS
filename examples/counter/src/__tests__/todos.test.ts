@@ -65,10 +65,13 @@ describe('TodoComponent (declared effects)', () => {
       {},
       { effects: { db: new MemoryDb(), fetch: net.fetch } }
     );
-    await assert.rejects(view.event('track'), (e: unknown) => {
+    await assert.rejects(view.event('sendAnalytics'), (e: unknown) => {
       assert.ok(e instanceof EffectViolationError);
       assert.equal(e.code, 'LTS0601');
-      assert.match(e.message, /UndeclaredEffectFixture\.track used net:127\.0\.0\.1 \(via fetch\)/);
+      assert.match(
+        e.message,
+        /UndeclaredEffectFixture\.sendAnalytics used net:127\.0\.0\.1 \(via fetch\)/
+      );
       assert.match(e.message, /Prefer this\.fx\.fetch/);
       return true;
     });
@@ -82,13 +85,13 @@ describe('TodoComponent (declared effects)', () => {
       {},
       { effects: { db: new MemoryDb(), production: true, log: line => lines.push(line) } }
     );
-    await assert.rejects(view.event('track'), {
-      message: 'LTS0601 effect blocked: net:127.0.0.1 in UndeclaredEffectFixture.track'
+    await assert.rejects(view.event('sendAnalytics'), {
+      message: 'LTS0601 effect blocked: net:127.0.0.1 in UndeclaredEffectFixture.sendAnalytics'
     });
     assert.equal(lines.length, 1);
     assert.match(
       lines[0]!,
-      /^\[livets\] LTS0601 effect blocked \{"component":"UndeclaredEffectFixture","handler":"track"/
+      /^\[livets\] LTS0601 effect blocked \{"component":"UndeclaredEffectFixture","handler":"sendAnalytics"/
     );
     // The rest of the component keeps working
     await view.event('draft', { target: { value: 'still fine' } });

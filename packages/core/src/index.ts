@@ -42,6 +42,16 @@ export {
 } from './effects';
 export { installAmbientInterception, isAmbientInterceptionInstalled } from './effects-ambient';
 export * from './pubsub';
+export {
+  Presence,
+  PresenceError,
+  type PresenceOptions,
+  type PresenceEntry,
+  type PresenceMeta,
+  type PresenceMetaInfo,
+  type PresenceDiff,
+  type PresenceListener
+} from './presence';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';
 export { ComponentTaskQueue } from './component-queue';
