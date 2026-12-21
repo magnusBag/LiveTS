@@ -1,51 +1,66 @@
 #!/usr/bin/env node
 /**
- * The `livets` command. A minimal dispatcher: each subcommand lives in its own
- * file in this directory and exports `command: CliCommand`; add it to
- * COMMANDS below. Commands are loaded lazily so `livets --help` stays fast.
+ * The `livets` command. Each subcommand lives in its own file in this
+ * directory and exports `summary` and `run(argv, io)` (or a `command` object
+ * with both); add it to COMMANDS.
  */
 
-export interface CliCommand {
-  /** One line for `livets --help`. */
-  summary: string;
-  /** Runs the command with the arguments after its name; resolves to the exit code. */
-  run(args: string[]): Promise<number>;
+import * as agentsMd from './agents-md';
+import { command as check } from './check';
+
+export interface CliIo {
+  cwd: string;
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
 }
 
-const COMMANDS: Record<string, () => Promise<CliCommand>> = {
-  check: async () => (await import('./check')).command
+export interface Command {
+  summary: string;
+  run(argv: string[], io: CliIo): Promise<number>;
+}
+
+/** Same as Command; `check` is written against this name. */
+export type CliCommand = Command;
+
+export const COMMANDS: Record<string, Command> = {
+  'agents-md': agentsMd,
+  check
 };
 
-async function usage(): Promise<string> {
-  const lines = ['Usage: livets <command> [options]', '', 'Commands:'];
-  for (const [name, load] of Object.entries(COMMANDS)) {
-    lines.push(`  ${name.padEnd(12)} ${(await load()).summary}`);
-  }
-  lines.push('', 'Run `livets <command> --help` for its options.');
-  return lines.join('\n');
+export function usage(): string {
+  const width = Math.max(...Object.keys(COMMANDS).map(name => name.length));
+  const lines = Object.entries(COMMANDS).map(
+    ([name, command]) => `  ${name.padEnd(width)}  ${command.summary}`
+  );
+  return `Usage: livets <command> [options]\n\nCommands:\n${lines.join('\n')}\n\nRun "livets <command> --help" for a command's options.`;
 }
 
-export async function main(argv: string[]): Promise<number> {
-  const [name, ...args] = argv;
+/** Runs the CLI. Returns the process exit code. */
+export async function main(argv: string[], io: CliIo): Promise<number> {
+  const [name, ...rest] = argv;
   if (name === undefined || name === '-h' || name === '--help' || name === 'help') {
-    console.log(await usage());
-    return name === undefined ? 2 : 0;
+    io.stdout(`${usage()}\n`);
+    return name === undefined ? 1 : 0;
   }
-  const load = COMMANDS[name];
-  if (!load) {
-    console.error(`Unknown command: ${name}\n\n${await usage()}`);
-    return 2;
+  const command = Object.prototype.hasOwnProperty.call(COMMANDS, name) ? COMMANDS[name] : undefined;
+  if (!command) {
+    io.stderr(`Unknown command "${name}".\n\n${usage()}\n`);
+    return 1;
   }
-  return (await load()).run(args);
+  return command.run(rest, io);
 }
 
 if (require.main === module) {
-  main(process.argv.slice(2)).then(
+  main(process.argv.slice(2), {
+    cwd: process.cwd(),
+    stdout: text => process.stdout.write(text),
+    stderr: text => process.stderr.write(text)
+  }).then(
     code => {
       process.exitCode = code;
     },
-    error => {
-      console.error(error instanceof Error ? (error.stack ?? error.message) : error);
+    (err: unknown) => {
+      process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
       process.exitCode = 1;
     }
   );

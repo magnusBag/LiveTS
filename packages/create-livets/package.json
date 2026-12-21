@@ -11,6 +11,7 @@
     "!dist/__tests__",
     "templates",
     "versions.json",
+    "agents-block.md",
     "README.md"
   ],
   "repository": {
@@ -37,7 +38,7 @@
   "scripts": {
     "build": "node scripts/sync-versions.mjs && tsc",
     "prepack": "npm run build",
-    "clean": "rm -rf dist versions.json",
+    "clean": "rm -rf dist versions.json agents-block.md",
     "test": "node scripts/sync-versions.mjs && tsx --test src/__tests__/*.test.ts",
     "test:e2e": "node scripts/e2e.mjs"
   },

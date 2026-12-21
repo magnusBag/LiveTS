@@ -24,6 +24,11 @@ class Acker extends LiveView {
   }
   @Event()
   noop() {}
+  payloads: unknown[] = [];
+  @Event()
+  record(payload: unknown) {
+    this.payloads.push(payload);
+  }
   @Event()
   boom() {
     throw new Error('handler failed (expected by test)');
@@ -156,5 +161,34 @@ test('ack: refs from raw wire frames (7th element) round-trip; 6-element frames 
       ['a', 3, 22],
       ['p', 3, undefined]
     ]
+  );
+});
+
+test('event meta (8th element) reaches handlers as key + modifiers; frames without it stay unchanged', async () => {
+  const { server, sent, id, token, component } = await setup();
+  const frame = (...rest: unknown[]) => JSON.stringify(['e', id, ...rest]);
+  const handle = (raw: string) => (server as any).handleClientFrame('c1', raw);
+  await handle(JSON.stringify(['j', id, token]));
+  await handle(frame('record', 'ab', false, 'input', 31, { key: 'Enter', shiftKey: true }));
+  await handle(frame('record', '', false, 'button', 32));
+  await handle(frame('record', '', false, 'input', 33, { key: 1 })); // malformed: dropped
+  assert.deepEqual(component.payloads, [
+    {
+      type: 'record',
+      target: { tagName: 'input', value: 'ab', checked: false, dataset: {} },
+      key: 'Enter',
+      ctrlKey: false,
+      shiftKey: true,
+      altKey: false,
+      metaKey: false
+    },
+    {
+      type: 'record',
+      target: { tagName: 'button', value: '', checked: false, dataset: {} }
+    }
+  ]);
+  assert.deepEqual(
+    sent.map(([, f]) => f[2]),
+    [31, 32]
   );
 });

@@ -2,6 +2,8 @@
  * Decorators for LiveTS components
  */
 
+import { LiveTSError } from './errors';
+
 /**
  * Registry of client-callable event handlers declared with `@Event`.
  * Keyed by the class prototype the decorator was applied to; maps the
@@ -35,11 +37,26 @@ export function getDecoratedEventMethod(instance: object, eventName: string): st
   return undefined;
 }
 
+/**
+ * Every event name declared with `@Event` on `instance`'s class and its
+ * superclasses (for error messages that list the valid handlers).
+ */
+export function getDecoratedEventNames(instance: object): string[] {
+  const names = new Set<string>();
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    for (const name of EVENT_REGISTRY.get(proto)?.keys() ?? []) names.add(name);
+    proto = Object.getPrototypeOf(proto);
+  }
+  return [...names];
+}
+
 function assertValidEventName(name: string, what: string): void {
   if (typeof name !== 'string' || name.length === 0 || name.startsWith('_')) {
-    throw new Error(
-      `@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_')`
-    );
+    throw new LiveTSError({
+      code: 'LTS0018',
+      message: `@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_').`
+    });
   }
 }
 
@@ -66,7 +83,10 @@ export function Event(eventName?: string): any {
         addInitializer(fn: (this: any) => void): void;
       };
       if (context.kind !== 'method' || context.static || context.private) {
-        throw new Error('@Event can only decorate public instance methods');
+        throw new LiveTSError({
+          code: 'LTS0018',
+          message: `@Event can only decorate public instance methods, not '${String(context.name)}'.`
+        });
       }
       const methodName = String(context.name);
       const name = eventName ?? methodName;
@@ -80,7 +100,10 @@ export function Event(eventName?: string): any {
 
     // Legacy (experimentalDecorators): (prototype, propertyKey, descriptor)
     if (typeof target === 'function') {
-      throw new Error('@Event can only decorate instance methods, not static methods');
+      throw new LiveTSError({
+        code: 'LTS0018',
+        message: `@Event can only decorate instance methods, not static method '${String(keyOrContext)}'.`
+      });
     }
     const methodName = String(keyOrContext);
     const name = eventName ?? methodName;
