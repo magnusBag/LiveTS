@@ -1,57 +1,67 @@
+/**
+ * ESLint config.
+ *
+ * ESLint is for correctness; formatting (quotes, semicolons, trailing commas,
+ * spacing, line length) is owned by Prettier (.prettierrc, `npm run format:check`).
+ * Stylistic ESLint rules were removed so the two tools never disagree.
+ *
+ * Severity policy:
+ *  - correctness rules (eslint:recommended, @typescript-eslint/recommended,
+ *    no-unused-vars, prefer-const, no-var, ...) are errors and fail CI.
+ *  - "code shape" heuristics (complexity, max-depth) and `any` usage are
+ *    warnings: they are useful signals but not bugs.
+ */
 module.exports = {
   root: true,
   parser: '@typescript-eslint/parser',
   plugins: ['@typescript-eslint'],
-  extends: [
-    'eslint:recommended',
-    '@typescript-eslint/recommended',
-  ],
+  extends: ['eslint:recommended', 'plugin:@typescript-eslint/recommended'],
   env: {
     node: true,
-    es2020: true,
+    es2020: true
   },
   parserOptions: {
     ecmaVersion: 2020,
-    sourceType: 'module',
+    sourceType: 'module'
   },
+  ignorePatterns: [
+    'node_modules/',
+    'dist/',
+    'build/',
+    'target/',
+    'playwright-report/',
+    'test-results/',
+    // napi-rs generated bindings
+    'packages/rust-core/index.js',
+    'packages/rust-core/index.d.ts'
+  ],
   rules: {
-    // Enforce coding style from user preferences
-    'quotes': ['error', 'single'],
-    'semi': ['error', 'always'],
-    'comma-dangle': ['error', 'never'],
     'prefer-const': 'error',
     'no-var': 'error',
-    
-    // TypeScript specific
-    '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+    'prefer-arrow-callback': 'error',
+    'no-nested-ternary': 'error',
+    'no-else-return': 'error',
+
+    '@typescript-eslint/no-unused-vars': [
+      'error',
+      { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }
+    ],
     '@typescript-eslint/explicit-function-return-type': 'off',
     '@typescript-eslint/explicit-module-boundary-types': 'off',
     '@typescript-eslint/no-explicit-any': 'warn',
     '@typescript-eslint/no-non-null-assertion': 'warn',
-    
-    // Functional programming preferences
-    'prefer-arrow-callback': 'error',
-    'no-nested-ternary': 'error',
-    'max-depth': ['error', 3],
-    'complexity': ['warn', 10],
-    
-    // Early returns
-    'no-else-return': 'error',
-    
-    // Code readability
-    'max-len': ['warn', { code: 100, ignoreComments: true }],
-    'object-curly-spacing': ['error', 'always'],
-    'array-bracket-spacing': ['error', 'never'],
+
+    // Code-shape heuristics: signal, not failure.
+    'max-depth': ['warn', 3],
+    complexity: ['warn', 10]
   },
   overrides: [
     {
-      files: ['**/*.test.ts', '**/*.spec.ts'],
-      env: {
-        jest: true,
-      },
+      files: ['**/*.test.ts', '**/*.spec.ts', '**/__tests__/**/*.ts', 'examples/*/e2e/**/*.ts'],
       rules: {
-        '@typescript-eslint/no-explicit-any': 'on',
-      },
-    },
-  ],
+        '@typescript-eslint/no-explicit-any': 'off',
+        '@typescript-eslint/no-non-null-assertion': 'off'
+      }
+    }
+  ]
 };
