@@ -146,6 +146,7 @@ browser's network tab; `packages/core/src/protocol.ts` is the reference.
 | server → client | `["n", {to, kind, replace?}]`                        | navigate (`live` or `full`)                                                      |
 | server → client | `["d", reconnectWindowMs]`                           | server draining: reconnect, no reload                                            |
 | server → client | `["r"]`                                              | reload (component unknown and not recoverable)                                   |
+| server → client | `["x", {kind, componentId, component, ...}]`         | dev only: error for the browser overlay                                          |
 
 `meta` is optional and only valid after a `ref`: an object
 `{key, ctrlKey?, shiftKey?, altKey?, metaKey?}` (missing modifiers mean
@@ -785,6 +786,43 @@ Security notes:
   MIME type, both of which the client controls. Check the content (e.g. image
   magic bytes) in `handleUpload` if it matters, and never serve uploads back
   with a type taken from the client.
+
+### Errors in development
+
+`LiveTSServer` takes a `dev` option. It defaults to
+`process.env.NODE_ENV !== 'production'`, so set `NODE_ENV=production` (or pass
+`dev: false`) when you deploy.
+
+```ts
+const server = new LiveTSServer({ app, port: 3000, dev: true });
+```
+
+With `dev` on, errors also reach the browser, not just the server log:
+
+- **Handler and render errors** (in a `ts-on:` / hook handler, in
+  `handleUpload`, or in `render()` after an event, a timer, a pub/sub message
+  or a join) are sent as an `["x", {...}]` frame with the component id and
+  class, the event name, the message and the server stack. The client shows
+  them in a small dismissible overlay (newest first, up to five, close with
+  ×) and logs them to the browser console.
+- **An event with no handler** (a `ts-on:` name that is not an `@Event()`
+  method, in `static events`, or registered with `this.on()`) shows the same
+  overlay with the fix, instead of only a server warning.
+- **A failed initial page render** answers with a 500 page showing the error
+  and stack instead of a bare `Internal Server Error`.
+
+The event's loading state still clears: the event's ref is acknowledged after
+the error frame, as for any event.
+
+In production (`dev: false`) the browser gets nothing beyond the ack: no
+message, no stack, no overlay; the initial render error is a plain 500. The
+server log is the same in both modes and names the component class, e.g.
+`Error in Counter handler for event 'increment' (component ...)`, or
+`Counter has no event handler 'incremnet'; ... Declare it on Counter: decorate
+the method with @Event(), ...`. A join for a component the server cannot
+re-mount logs why (invalid token / different `secret`, unregistered route, or
+token older than `recoveryMaxAgeMs`) and how to fix it before the client is
+told to reload.
 
 ## Performance
 

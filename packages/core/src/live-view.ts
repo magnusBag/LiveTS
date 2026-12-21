@@ -163,7 +163,8 @@ export abstract class LiveView {
     const invoke = this.resolveEventHandler(event);
     if (!invoke) {
       console.warn(
-        `Rejected event '${String(event).slice(0, MAX_EVENT_NAME_LENGTH)}' on component ${this.componentId}: not a declared event handler`
+        `Rejected event '${String(event).slice(0, MAX_EVENT_NAME_LENGTH)}' on ${this.constructor.name} (${this.componentId}): not a declared event handler. ` +
+          'Declare it with @Event(), static events, or this.on().'
       );
       return;
     }
@@ -543,14 +544,10 @@ export abstract class LiveView {
       throw new Error(`Cannot render unmounted component ${this.componentId}`);
     }
 
-    try {
-      // Patches address elements by child-index path from the root, so no
-      // per-element selector attributes are injected.
-      return this.wrapWithComponentId(String(this.render()));
-    } catch (error) {
-      console.error(`Error rendering component ${this.componentId}:`, error);
-      throw error;
-    }
+    // Patches address elements by child-index path from the root, so no
+    // per-element selector attributes are injected. Errors propagate: the
+    // server logs them with the component class (and shows them in dev).
+    return this.wrapWithComponentId(String(this.render()));
   }
 
   // ===== Utility Methods =====
