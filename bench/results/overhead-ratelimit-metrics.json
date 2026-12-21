@@ -1,0 +1,40 @@
+{
+  "bench": "overhead",
+  "root": "t3-06377d7f-c6e8a8a21b8efb63",
+  "rev": "7f89730",
+  "rounds": 7,
+  "clients": 10,
+  "durationS": 5,
+  "n": 3000,
+  "results": {
+    "base": {
+      "roundtripP50Ms": 0.151,
+      "roundtripP99Ms": 0.259,
+      "eventsPerSec": 12634,
+      "throughputP99Ms": 1.066,
+      "serverCpuPct": 165
+    },
+    "limits": {
+      "roundtripP50Ms": 0.158,
+      "roundtripP99Ms": 0.266,
+      "eventsPerSec": 12180,
+      "throughputP99Ms": 1.108,
+      "serverCpuPct": 166
+    },
+    "metrics": {
+      "roundtripP50Ms": 0.17,
+      "roundtripP99Ms": 0.281,
+      "eventsPerSec": 10489,
+      "throughputP99Ms": 1.244,
+      "serverCpuPct": 158
+    },
+    "both": {
+      "roundtripP50Ms": 0.174,
+      "roundtripP99Ms": 0.288,
+      "eventsPerSec": 10274,
+      "throughputP99Ms": 1.279,
+      "serverCpuPct": 158
+    }
+  },
+  "markdown": "| config | round trip p50 | round trip p99 | events/s (C=10) | vs base |\n| --- | --- | --- | --- | --- |\n| base | 0.151 ms | 0.259 ms | 12634 | – |\n| limits | 0.158 ms | 0.266 ms | 12180 | -3.6% |\n| metrics | 0.17 ms | 0.281 ms | 10489 | -17% |\n| both | 0.174 ms | 0.288 ms | 10274 | -18.7% |"
+}

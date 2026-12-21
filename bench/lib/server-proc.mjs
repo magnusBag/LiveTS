@@ -4,7 +4,8 @@
 //   parent → {cmd:'stats'}  child → {type:'stats', rss, heapUsed, activeComponents, wsConnections, cpu}
 //   parent → {cmd:'gc'}     child → {type:'gc'}            (needs --expose-gc)
 //   parent → {cmd:'stop'}   child exits
-// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?}.
+// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?, limits?, metrics?}
+// (see serverFeatures() in common.mjs).
 
 import { loadLiveTS } from './common.mjs';
 import { makeComponents } from './components.mjs';
@@ -22,6 +23,22 @@ const opts = { app, port: cfg.port, host: 'localhost' };
 if (L.version === 'v2') {
   opts.wsPort = cfg.port + 1;
   if (cfg.joinTimeoutMs) opts.joinTimeoutMs = cfg.joinTimeoutMs;
+  // The load generators send thousands of events/s on one socket, far over the
+  // default per-connection limit, so limits are either off or set out of reach.
+  const huge = 1e9;
+  opts.rateLimit =
+    cfg.limits === 'on'
+      ? {
+          connection: { perSecond: huge, burst: huge, closeAfter: 0 },
+          join: { max: huge, per: '1s' },
+          upload: { max: huge, per: '1s' },
+          event: { max: huge, per: '1s' }
+        }
+      : false;
+  if (cfg.metrics === 'noop') opts.metrics = () => {};
+  else if (cfg.metrics === 'prom' && L.core.prometheusMetrics) {
+    opts.metrics = L.core.prometheusMetrics();
+  }
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });

@@ -14,6 +14,7 @@ mod cache;
 mod connection;
 mod differ;
 mod parser;
+mod ratelimit;
 mod types;
 
 use broker::{BrokerConfig, BrokerEvent, BrokerServer};
@@ -175,6 +176,49 @@ pub struct BrokerOptions {
     pub handshake_timeout_ms: Option<u32>,
     /// Per-connection outbound queue length; slow clients that fill it are closed (default 1024).
     pub outbound_buffer: Option<u32>,
+    /// Inbound rate limit per connection, enforced before frames reach JS.
+    /// Unset: unlimited.
+    pub rate_limit: Option<BrokerRateLimitOptions>,
+}
+
+/// Per-connection inbound rate limit (token bucket).
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct BrokerRateLimitOptions {
+    /// Sustained frames per second (default 100).
+    pub per_second: Option<f64>,
+    /// Frames accepted in a burst (default 200).
+    pub burst: Option<f64>,
+    /// Close with 1008 after this many dropped frames within `floodWindowMs`
+    /// (default 500; 0 = never close).
+    pub close_after: Option<u32>,
+    /// Window for `closeAfter`, in ms (default 10000).
+    pub flood_window_ms: Option<u32>,
+}
+
+impl BrokerRateLimitOptions {
+    fn into_config(self) -> napi::Result<ratelimit::ConnRateLimit> {
+        let mut c = ratelimit::ConnRateLimit::default();
+        if let Some(v) = self.per_second {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(napi::Error::from_reason("rateLimit.perSecond must be > 0"));
+            }
+            c.per_second = v;
+        }
+        if let Some(v) = self.burst {
+            if !(v.is_finite() && v >= 1.0) {
+                return Err(napi::Error::from_reason("rateLimit.burst must be >= 1"));
+            }
+            c.burst = v;
+        }
+        if let Some(v) = self.close_after {
+            c.close_after = v;
+        }
+        if let Some(v) = positive("rateLimit.floodWindowMs", self.flood_window_ms)? {
+            c.flood_window = Duration::from_millis(v.into());
+        }
+        Ok(c)
+    }
 }
 
 fn positive(name: &str, v: Option<u32>) -> napi::Result<Option<u32>> {
@@ -213,6 +257,9 @@ impl BrokerOptions {
         }
         if let Some(v) = positive("outboundBuffer", self.outbound_buffer)? {
             c.outbound_buffer = v as usize;
+        }
+        if let Some(rl) = self.rate_limit {
+            c.rate_limit = Some(rl.into_config()?);
         }
         Ok(c)
     }
@@ -367,6 +414,14 @@ impl LiveTSWebSocketBroker {
     #[napi(getter)]
     pub fn connection_count(&self) -> u32 {
         self.connections.connection_count() as u32
+    }
+
+    /// Close a connection with a WebSocket close code (e.g. 1008 policy
+    /// violation) and reason. Returns false if the connection is unknown.
+    #[napi]
+    pub fn close_connection(&self, connection_id: String, code: u16, reason: String) -> bool {
+        self.connections
+            .close_connection(&connection_id, code, &reason)
     }
 
     /// Send a JSON-stringified message to a specific connection (non-blocking).

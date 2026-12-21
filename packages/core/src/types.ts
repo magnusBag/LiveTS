@@ -5,6 +5,8 @@
 import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { StateStore } from './state-store';
+import type { RateLimitOptions } from './rate-limit';
+import type { MetricsSink } from './metrics';
 
 export interface LiveViewState {
   [key: string]: any;
@@ -80,6 +82,22 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+
+  // ----- Production hardening -----
+
+  /**
+   * Rate limits. On by default: per connection (in the Rust broker), joins
+   * and uploads per client IP. Per-handler limits come from
+   * `@Event({ rateLimit })` or `rateLimit.event`. `false` disables all of them.
+   */
+  rateLimit?: RateLimitOptions | false;
+  /**
+   * Receives a MetricsEvent for connections, joins, events (with handler,
+   * render and diff time and patch bytes), errors, rate-limit hits and queue
+   * depth. See `prometheusMetrics()` and `openTelemetryMetrics()`. Unset: no
+   * metrics work is done at all.
+   */
+  metrics?: MetricsSink | MetricsSink[];
 }
 
 export interface DrainOptions {

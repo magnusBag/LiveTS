@@ -17,7 +17,8 @@ import {
   summarize,
   round,
   emit,
-  argValue
+  argValue,
+  serverFeatures
 } from './lib/common.mjs';
 import { startServer, openClient } from './lib/client.mjs';
 
@@ -55,6 +56,7 @@ try {
     version: L.version,
     root: path.basename(root),
     rev: gitRev(root),
+    features: serverFeatures(),
     n: N,
     warmup: WARMUP,
     latencyMs: {

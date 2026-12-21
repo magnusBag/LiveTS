@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { LiveTSServer } from '@magnusbag/livets-core';
+import { LiveTSServer, prometheusMetrics } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { RateLimitFixture } from './fixtures/ratelimit-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -19,7 +20,11 @@ const PORT = Number(process.env.PORT ?? 3000);
 // In production set LIVETS_SECRET (same value on every node / across restarts)
 // so clients are recovered after a deploy instead of reloaded. `healthPath`
 // answers 503 while draining, so a load balancer stops routing here.
-const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz' });
+// Rate limits are on by default (per connection, joins and uploads per IP);
+// `metrics` feeds a Prometheus collector scraped at /metrics.
+const prom = prometheusMetrics();
+const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz', metrics: prom });
+app.get('/metrics', prom.handler);
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -84,6 +89,9 @@ app.get('/fixtures/upload/preview/:key', c => {
     'X-Content-Type-Options': 'nosniff'
   });
 });
+
+// Rate limiting (see e2e/ratelimit.spec.ts)
+server.registerComponent('/fixtures/ratelimit', RateLimitFixture, { title: 'Rate limit fixture' });
 
 // Start the Hono server
 const httpServer = serve({
