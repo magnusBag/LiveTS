@@ -3,8 +3,12 @@
  */
 
 import { randomUUID } from 'crypto';
-import { escapeHtml } from './utils';
-import { getDecoratedEventMethod } from './decorators';
+import { escapeHtml, HandlerRef } from './utils';
+import {
+  getDecoratedEventMethod,
+  getDecoratedEventName,
+  getDecoratedEventMethods
+} from './decorators';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import {
   resolveUploadConfig,
@@ -52,10 +56,36 @@ export interface LiveViewHost {
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
-export abstract class LiveView {
-  protected state: LiveViewState = {};
+/** Public members of LiveView itself, which are never event handlers. */
+export type LiveViewMember = keyof LiveView<any, any>;
+
+/**
+ * Base class of every LiveTS component.
+ *
+ * ```ts
+ * interface State { count: number }
+ *
+ * class Counter extends LiveView<State> {
+ *   mount() { this.setState({ count: 0 }); }
+ *   render() {
+ *     return html`<button ts-on:click=${this.handler('increment')}>${this.state.count}</button>`;
+ *   }
+ *   @Event() increment() { this.setState({ count: this.state.count + 1 }); }
+ * }
+ * ```
+ *
+ * @typeParam State shape of `this.state`; `setState` accepts a `Partial<State>`.
+ * @typeParam Props shape of `this.props` (from the page's query string, so
+ *   string values that may be missing).
+ */
+export abstract class LiveView<
+  State extends object = LiveViewState,
+  Props extends object = ComponentProps
+> {
+  /** Set it in `mount()` with `setState`, or initialise it in the class body. */
+  protected state: State = {} as State;
   protected readonly componentId: ComponentId;
-  protected props: ComponentProps;
+  protected props: Props;
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
   private joinToken?: string;
@@ -68,7 +98,7 @@ export abstract class LiveView {
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
 
-  constructor(props: ComponentProps = {}) {
+  constructor(props: Props = {} as Props) {
     // Component IDs are always server-generated; never derived from props/query.
     this.componentId = randomUUID();
     this.props = props;
@@ -114,7 +144,7 @@ export abstract class LiveView {
    * callbacks) on a joined component, the server re-renders and pushes the
    * patches; several calls in a row are batched into one render.
    */
-  protected setState(updates: Partial<LiveViewState>): void {
+  protected setState(updates: Partial<State>): void {
     this.state = { ...this.state, ...updates };
 
     if (this.metadata.mounted && !this._disposed) {
@@ -132,20 +162,84 @@ export abstract class LiveView {
   /**
    * Gets the current state (read-only)
    */
-  protected getState(): Readonly<LiveViewState> {
+  protected getState(): Readonly<State> {
     return Object.freeze({ ...this.state });
   }
 
   // ===== Event Handling =====
 
   /**
+   * References an event handler in a template, so a misspelled name is a
+   * compile error:
+   *
+   * ```ts
+   * html`<button ts-on:click=${this.handler('increment')}>+</button>`
+   * ```
+   *
+   * renders `ts-on:click="increment"` (the `@Event('alias')` alias if the
+   * method has one). `name` must be a public method of the component marked
+   * with `@Event()`; if it is not, rendering throws an error that names the
+   * fix and lists the component's handlers.
+   */
+  handler<K extends keyof this & string>(
+    name: K,
+    // LiveView's own members and `_` names are never handlers: demand an impossible 2nd argument
+    ...notAnEventHandler: K extends LiveViewMember | `_${string}` ? [notAnEventHandler: never] : []
+  ): HandlerRef {
+    void notAnEventHandler;
+    const eventName = this.eventNameForMethod(name);
+    if (eventName === undefined) {
+      throw new Error(this.describeMissingHandler(name));
+    }
+    return new HandlerRef(eventName);
+  }
+
+  /** Client-facing event name of an allowlisted handler method, if it is one. */
+  private eventNameForMethod(methodName: string): string | undefined {
+    if (!LiveView.isAllowedEventName(methodName)) return undefined;
+    if (typeof (this as Record<string, unknown>)[methodName] !== 'function') return undefined;
+    const decorated = getDecoratedEventName(this, methodName);
+    if (decorated !== undefined) return decorated;
+    // Deprecated forms: a static `events` entry or `this.on()` under the method's name
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    const listed = Array.isArray(staticEvents) && staticEvents.includes(methodName);
+    return listed || this.eventHandlers.has(methodName) ? methodName : undefined;
+  }
+
+  private describeMissingHandler(name: string): string {
+    const component = this.constructor.name || 'component';
+    const handlers = this.eventHandlerMethods();
+    const list = handlers.length > 0 ? handlers.join(', ') : '(none)';
+    let problem: string;
+    if (typeof (this as Record<string, unknown>)[name] !== 'function') {
+      problem = `${component} has no method '${name}'`;
+    } else if (!LiveView.isAllowedEventName(name)) {
+      problem = `'${name}' cannot be an event handler (LiveView methods and names starting with '_' are reserved)`;
+    } else {
+      problem = `${component}.${name} is not an event handler; mark it with @Event()`;
+    }
+    return `this.handler('${name}'): ${problem}. Event handlers on ${component}: ${list}.`;
+  }
+
+  /** Method names that are allowlisted event handlers (for error messages). */
+  private eventHandlerMethods(): string[] {
+    const names = new Set(getDecoratedEventMethods(this));
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    for (const name of this.eventHandlers.keys()) names.add(name);
+    return [...names].filter(LiveView.isAllowedEventName).sort();
+  }
+
+  /**
    * Handles events from the client.
    *
    * Only explicitly allowed handlers are invoked, in this order:
-   *  1. handlers registered with `this.on(event, handler)`
+   *  1. handlers registered with `this.on(event, handler)` (deprecated)
    *  2. methods decorated with `@Event()` / `@Event('name')`
    *  3. methods listed in a static `events` array on the component class
-   *     (`static events = ['increment', 'decrement']`)
+   *     (`static events = ['increment', 'decrement']`, deprecated)
    *
    * Event names starting with '_', lifecycle names (mount, render, updated,
    * unmount, constructor) and any LiveView base-class / Object.prototype member
@@ -213,14 +307,19 @@ export abstract class LiveView {
   }
 
   /**
-   * Registers an event handler
+   * Registers an event handler.
+   *
+   * @deprecated Mark a method with `@Event()` instead and bind it with
+   * `ts-on:click=${this.handler('name')}`. Still works.
    */
   protected on(event: string, handler: EventHandler): void {
     this.eventHandlers.set(event, handler);
   }
 
   /**
-   * Removes an event handler
+   * Removes an event handler registered with `on`.
+   *
+   * @deprecated Use `@Event()` handlers; see `on`.
    */
   protected off(event: string): void {
     this.eventHandlers.delete(event);
@@ -558,7 +657,7 @@ export abstract class LiveView {
   /**
    * Gets the component props
    */
-  getProps(): Readonly<ComponentProps> {
+  getProps(): Readonly<Props> {
     return Object.freeze({ ...this.props });
   }
 
@@ -596,7 +695,7 @@ export abstract class LiveView {
    */
   protected restoreState(saved: unknown): void {
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-      this.state = { ...this.state, ...(saved as LiveViewState) };
+      this.state = { ...this.state, ...(saved as Partial<State>) };
     }
   }
 

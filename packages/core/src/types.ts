@@ -6,16 +6,60 @@ import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { StateStore } from './state-store';
 
+/**
+ * State of a component that does not declare its own state type. Declare one
+ * instead: `class Counter extends LiveView<{ count: number }>`.
+ */
 export interface LiveViewState {
   [key: string]: any;
 }
 
+/**
+ * Untyped event payload. Annotate `ts-on:` handlers with `LiveEvent` instead,
+ * and hook-event handlers (`pushEvent` from a client hook) with the shape the
+ * hook sends.
+ */
 export interface EventPayload {
   [key: string]: any;
 }
 
+/**
+ * Props of a component that does not declare its own props type. Props come
+ * from the page's query string, so their values are strings (or missing).
+ */
 export interface ComponentProps {
   [key: string]: any;
+}
+
+/** The element a `ts-on:` event fired on, as sent by the browser. */
+export interface LiveEventTarget {
+  /** Lower-case tag name, e.g. `'button'`, `'input'`, `'form'`. */
+  tagName: string;
+  /** The element's `value` (`''` for elements without one). */
+  value: string;
+  /** The element's `checked` state (`false` for elements without one). */
+  checked: boolean;
+  /** Always empty for now (reserved). */
+  dataset: Record<string, string>;
+}
+
+/**
+ * Payload a handler bound with `ts-on:<event>` receives:
+ *
+ * ```ts
+ * @Event() setStep(event: LiveEvent) {
+ *   this.setState({ step: Number(event.target.value) });
+ * }
+ * ```
+ *
+ * New event details (e.g. keyboard keys) are added here as optional fields;
+ * an app can add its own with declaration merging
+ * (`declare module '@magnusbag/livets-core' { interface LiveEvent { ... } }`).
+ */
+export interface LiveEvent {
+  /** The event (handler) name the client sent, e.g. `'increment'`. */
+  type: string;
+  target: LiveEventTarget;
 }
 
 export type ComponentId = string;
@@ -104,6 +148,7 @@ export interface RenderOptions {
   styles?: string[];
 }
 
+/** Handler registered with the deprecated `LiveView#on`. */
 export type EventHandler = (event: string, payload: EventPayload) => void | Promise<void>;
 
 export interface LiveViewMetadata {
