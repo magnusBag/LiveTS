@@ -14,39 +14,191 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - 🎯 **TypeScript-first**: full type safety, `html` templates that escape by default
 - 🔒 **Secure by default**: signed join tokens, allowlisted event handlers, one connection per component
 - 👥 **Presence**: who is online in a room, per tab, across nodes and deploys
+- 🛂 **Declared effects**: handlers say what they may touch (`net:api.stripe.com`, `db:todos.write`); undeclared I/O fails in development and is blocked in production ([Effects](#effects))
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
+- 🛒 **Shared stores**: one value per browser session, user or app, shown by every component that uses it
+- ⏪ **Session replay**: every session is a replayable trace; a bug report becomes a failing test
 - ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
 - 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
 ## Quick Start
 
-### Installation
+### Create an app
+
+```bash
+npm create livets my-app
+cd my-app
+npm install
+npm run dev     # http://localhost:3000
+```
+
+It asks for a template, or pass one: `npm create livets my-app -- --template app`.
+
+- `counter`: one live component, the smallest app.
+- `app`: a few pages with `ts-nav` live navigation, a counter shared by every
+  visitor and a chat, both over pub/sub.
+
+Each comes with a `tsconfig.json`, `dev`, `build`, `start` and `check` scripts
+and a short README.
+
+### Check your app: `livets check`
+
+`@magnusbag/livets-core` ships a `livets` command. `livets check` gives one
+pass/fail answer for a project, which is what coding agents (and CI, and a
+pre-commit hook) need:
+
+```bash
+npx livets check              # human-readable, exit code 0 or 1
+npx livets check --json       # machine-readable
+npx livets check --fail-fast  # stop at the first failing step
+```
+
+It runs, in order:
+
+1. **typecheck**: the project's `tsconfig.json`, like `tsc --noEmit`
+   (`-p <file>` picks another one);
+2. **tests**: `npm test`, if `package.json` has a `test` script (`--no-tests`
+   skips it);
+3. **livets**: static checks that need no running server:
+
+| Code        | Error or warning | What                                                                        |
+| ----------- | ---------------- | --------------------------------------------------------------------------- |
+| `LIVETS001` | error            | `ts-on:click="name"` names no handler on the component (suggests a fix)     |
+| `LIVETS002` | error            | it names a method that is not allowlisted (`@Event()`), so it is refused    |
+| `LIVETS004` | error            | empty handler name, or one starting with `_`                                |
+| `LIVETS005` | error            | an event type the connector never sends (only click, input, change, submit) |
+| `LIVETS010` | error            | the same route registered twice on one server                               |
+| `LIVETS011` | error            | a route path without a leading `/`                                          |
+| `LIVETS003` | warning          | the handler name is interpolated (`ts-on:click="${name}"`), not checked     |
+| `LIVETS006` | warning          | `ts-on:` in an `html` template outside a `LiveView` class, not checked      |
+| `LIVETS007` | warning          | unknown modifier (`.prevent`, `.stop` and `.once` exist)                    |
+| `LIVETS012` | warning          | `registerComponent()` gets something not known to be a `LiveView` class     |
+
+When a component inherits from a base class the check cannot see, or adds
+handlers with a non-literal `this.on(name)`, handler problems are warnings
+instead of errors. Warnings never fail the check.
+
+`--json` prints:
+
+```json
+{
+  "ok": false,
+  "steps": [
+    { "name": "typecheck", "ok": true, "durationMs": 610, "errors": [], "warnings": [] },
+    { "name": "tests", "ok": true, "durationMs": 0, "errors": [], "warnings": [], "skipped": "no test script in package.json" },
+    {
+      "name": "livets",
+      "ok": false,
+      "durationMs": 2,
+      "errors": [
+        {
+          "file": "src/counter.ts",
+          "line": 27,
+          "code": "LIVETS001",
+          "message": "ts-on:click=\"incremnt\": Counter has no event handler named incremnt (handlers: decrement, increment, reset, setStep)",
+          "fix": "Did you mean \"increment\"? Rename the attribute to ts-on:click=\"increment\""
+        }
+      ],
+      "warnings": []
+    }
+  ]
+}
+```
+
+Type errors have `code` `TS<number>`; a failing test script gives one
+`TESTS_FAILED` error with the end of its output.
+
+### One dev server per project: `.livets/dev.json`
+
+In development, `LiveTSServer` writes `.livets/dev.json` in the project root
+(the nearest `package.json` from the working directory) before it binds any
+port:
+
+```json
+{
+  "pid": 41235,
+  "port": 3000,
+  "wsPort": 3001,
+  "url": "http://localhost:3000",
+  "logPath": "/tmp/dev.log",
+  "startedAt": "2026-12-21T14:03:11.000Z",
+  "cwd": "/home/me/my-app",
+  "token": "…"
+}
+```
+
+A second start on the same port in the same project prints
+
+```
+LiveTS dev server already running at http://localhost:3000 (pid 41235). Stop it with: kill 41235
+```
+
+and exits with code 1, instead of failing with `EADDRINUSE`. So an agent that
+runs `npm run dev` again learns where the app already is. Details:
+
+- `logPath` is the file stdout is redirected to (`npm run dev > dev.log`), on
+  Linux; otherwise `null`.
+- The lock is removed by `close()`, `drain()` and a normal process exit.
+  A lock whose pid is no longer running (`kill -9`, a crash) is stale and
+  replaced. A restart by `tsx watch` waits up to 2 s for the old process.
+- A server on a different `PORT` is not refused; it runs, unrecorded.
+- `.livets/` gets its own `.gitignore`, so it is never committed.
+- It is off with `NODE_ENV=production` or `test`, under `node --test`, with
+  `LIVETS_DEV_LOCK=0`, or with `new LiveTSServer({ devLock: false })`.
+  `devLock: { root }` picks the directory.
+
+### Building with an AI coding agent
+
+`@magnusbag/livets-core` ships its docs for coding agents in
+`node_modules/@magnusbag/livets-core/docs/`, matched to the installed
+version. `npm create livets` writes an `AGENTS.md` (and a `CLAUDE.md` that
+imports it) with a compact index of the rules, the wrong guesses to avoid
+(`phx-click`, `@click`, `hx-post`, …) and links to those docs. In an existing
+project, or after upgrading LiveTS, run:
+
+```bash
+npx livets agents-md          # create or refresh the block in AGENTS.md
+npx livets agents-md --check  # exit 1 if it is out of date (CI)
+```
+
+Only the text between `<!-- BEGIN:livets-agent-rules -->` and
+`<!-- END:livets-agent-rules -->` is rewritten; the rest of AGENTS.md is yours.
+`--json` prints the result as JSON. [`llms.txt`](llms.txt) links the same docs.
+
+### Add to an existing project
 
 ```bash
 npm install @magnusbag/livets-core @magnusbag/livets-client @magnusbag/livets-rust-core
+npm install --save-dev @magnusbag/livets-testing   # optional: component tests, see below
 ```
 
 ### Basic Counter Example
 
 ```typescript
 // counter-component.ts
-import { LiveView, Event, html } from '@magnusbag/livets-core';
+import { LiveView, Event, html, type LiveEvent } from '@magnusbag/livets-core';
 
-export class CounterComponent extends LiveView {
+interface CounterState {
+  count: number;
+  step: number;
+}
+
+export class CounterComponent extends LiveView<CounterState> {
   mount() {
     this.setState({ count: 0, step: 1 });
   }
 
   render() {
     const { count, step } = this.state;
+    // this.handler('name') renders the name; a misspelled name fails to compile
     return html`
       <div class="counter">
         <h1>Count: ${count}</h1>
-        <button ts-on:click="increment">+${step}</button>
-        <button ts-on:click="decrement">-${step}</button>
-        <input type="range" min="1" max="10" value="${step}" ts-on:input="setStep" />
+        <button ts-on:click=${this.handler('increment')}>+${step}</button>
+        <button ts-on:click=${this.handler('decrement')}>-${step}</button>
+        <input type="range" min="1" max="10" value="${step}" ts-on:input=${this.handler('setStep')} />
       </div>
     `;
   }
@@ -60,8 +212,8 @@ export class CounterComponent extends LiveView {
     this.setState({ count: this.state.count - this.state.step });
   }
 
-  @Event() setStep(payload: any) {
-    const step = parseInt(payload.target.value, 10);
+  @Event() setStep(event: LiveEvent) {
+    const step = parseInt(event.target.value, 10);
     if (step > 0) this.setState({ step });
   }
 }
@@ -134,22 +286,30 @@ Server-initiated updates (timers, pub/sub) take the same path from
 Every WebSocket frame is a JSON array. You only need this when debugging in the
 browser's network tab; `packages/core/src/protocol.ts` is the reference.
 
-| Direction       | Frame                                         | Meaning                                             |
-| --------------- | --------------------------------------------- | --------------------------------------------------- |
-| client → server | `["j", id, token]`                            | join a rendered component (signed token)            |
-| client → server | `["e", id, event, value, checked, tag, ref?]` | DOM event; `ref` drives loading states              |
-| client → server | `["h", id, event, payload]`                   | event from a client hook                            |
-| client → server | `["l", id]`                                   | leave (navigated away or tab closed)                |
-| client → server | `["p"]`                                       | ping                                                |
-| server → client | `["p", id, patches, ref?]`                    | patches, with the ref of the event that caused them |
-| server → client | `["a", id, ref]`                              | event done, nothing to patch                        |
-| server → client | `["h", id, event, payload]`                   | push to client hooks                                |
-| server → client | `["n", {to, kind, replace?}]`                 | navigate (`live` or `full`)                         |
-| server → client | `["d", reconnectWindowMs]`                    | server draining: reconnect, no reload               |
-| server → client | `["r"]`                                       | reload (component unknown and not recoverable)      |
+| Direction       | Frame                                                | Meaning                                                                          |
+| --------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- |
+| client → server | `["j", id, token]`                                   | join a rendered component (signed token)                                         |
+| client → server | `["e", id, event, value, checked, tag, ref?, meta?]` | DOM event; `ref` drives loading states, `meta` (keyboard events) carries the key |
+| client → server | `["h", id, event, payload]`                          | event from a client hook                                                         |
+| client → server | `["l", id]`                                          | leave (navigated away or tab closed)                                             |
+| client → server | `["p"]`                                              | ping                                                                             |
+| server → client | `["p", id, patches, ref?]`                           | patches, with the ref of the event that caused them                              |
+| server → client | `["a", id, ref]`                                     | event done, nothing to patch                                                     |
+| server → client | `["h", id, event, payload]`                          | push to client hooks                                                             |
+| server → client | `["n", {to, kind, replace?}]`                        | navigate (`live` or `full`)                                                      |
+| server → client | `["d", reconnectWindowMs]`                           | server draining: reconnect, no reload                                            |
+| server → client | `["r"]`                                              | reload (component unknown and not recoverable)                                   |
+| server → client | `["x", {kind, componentId, component, ...}]`         | dev only: error for the browser overlay                                          |
+
+`meta` is optional and only valid after a `ref`: an object
+`{key, ctrlKey?, shiftKey?, altKey?, metaKey?}` (missing modifiers mean
+`false`, unknown fields are ignored). The client sends it for `keydown` and
+`keyup` only, so frames for other events keep the 7-element shape older
+servers accept.
 
 A patch is `[op, target, ...args]`, where `target` is the path of element-child
-indices from the component root (`""` is the root): `t` text, `a` set
+indices from the component root (`""` is the root; see [Templates](#one-root-element-or-a-wrapper)
+for what the root is): `t` text, `a` set
 attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
 `i` `[parent, index, html]` insert, `x` remove, `m` `[parent, from, to]` move.
 
@@ -157,28 +317,44 @@ attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
 
 ### Components
 
-LiveTS components are TypeScript classes that extend `LiveView`:
+LiveTS components are TypeScript classes that extend `LiveView<State, Props>`:
 
 ```typescript
-export class MyComponent extends LiveView {
+interface State {
+  text: string;
+  clicks: number;
+}
+
+interface Props {
+  room?: string; // props come from the query string: strings, possibly missing
+}
+
+export class MyComponent extends LiveView<State, Props> {
   mount() {
-    /* initialize state with this.setState(...) */
+    this.setState({ text: '', clicks: 0 }); // setState takes a Partial<State>
   }
   render(): string {
-    return html`...`;
+    return html`<div>
+      <button ts-on:click=${this.handler('handleClick')}>${this.state.clicks}</button>
+      <input ts-on:input=${this.handler('handleInput')} />
+    </div>`;
   }
 
   // Event handlers callable from the browser
   @Event() handleClick() {
-    /* ... */
+    this.setState({ clicks: this.state.clicks + 1 });
   }
-  @Event('input') handleInput(payload: any) {
-    /* payload.target.value, payload.target.checked, ... */
+  @Event() handleInput(event: LiveEvent) {
+    this.setState({ text: event.target.value }); // also .checked, .tagName
   }
 }
 ```
 
-Handlers can also be listed in `static events = ['handleClick']` or registered with `this.on(name, fn)`. Any other method, including everything on `LiveView` itself and names starting with `_`, is refused.
+Both type parameters are optional. Without them `state` and `props` are untyped (`any` values), as in earlier versions.
+
+**One way to declare a handler:** mark a public method with `@Event()` (or `@Event('alias')` for a different client-facing name). Any other method, including everything on `LiveView` itself and names starting with `_`, is refused. The older `static events = ['handleClick']` array and `this.on(name, fn)` still work but are deprecated.
+
+**Typed handler references.** `${this.handler('name')}` renders the handler's event name (its `@Event('alias')` if it has one) and makes a misspelled name a compile error. `ts-on:click=${this.handler('save')}` and `ts-on:click="${this.handler('save')}"` both render `ts-on:click="save"`, the same HTML as the plain string, so modifiers (`ts-on:click.prevent=...`) and the client are unchanged. If the method exists but has no `@Event()`, rendering throws an error that says so and lists the component's handlers. Plain string attributes (`ts-on:click="save"`) keep working; they are only checked when the event arrives.
 
 ### Templates
 
@@ -195,7 +371,7 @@ render(): string {
       <ul>
         ${todos.map(t => html`<li>${t.text}</li>`)}
       </ul>
-      ${isAdmin && html`<button ts-on:click="clear">Clear</button>`}
+      ${isAdmin && html`<button ts-on:click=${this.handler('clear')}>Clear</button>`}
       ${raw(trustedMarkup)}
     </section>
   `;
@@ -217,6 +393,37 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 `classNames` accepts strings, `{ className: condition }` objects and nested arrays, and skips falsy values.
 
+#### One root element, or a wrapper
+
+Patches address elements by path from the component root, so every component
+has exactly one root element:
+
+- When `render()` returns **one element** (whitespace and comments around it
+  are fine), that element is the root: it gets `data-livets-id` and nothing
+  is added to your markup.
+- Otherwise (**several top-level elements**, text only, text next to an
+  element, or nothing), LiveTS wraps the output in
+  `<div data-livets-id="…" data-livets-root style="display:contents">`. The
+  wrapper takes no box of its own, so `<nav>…</nav><main>…</main>` lays out
+  as if both were direct children of the parent, and both update.
+
+```typescript
+render(): string {
+  // Two roots: wrapped, both <nav> and <main> are patched.
+  return html`<nav>${this.state.page}</nav><main>${this.state.count}</main>`;
+}
+```
+
+A component can switch between one root and several from render to render;
+the root is then replaced (`["e", "", html]`), so client state inside it
+(focus, hook-created DOM) starts over. Things to know about the wrapper:
+
+- CSS that relies on the exact parent, such as `body > nav` or `.grid > *`,
+  sees the wrapper as the parent. Render one element when that matters.
+- Use one root element where a `<div>` is not allowed, for example a
+  component that renders table rows: put the `<tr>`s in a `<tbody>`.
+- `ts-update="ignore"` and hooks go on your own elements, never the wrapper.
+
 ### State Management
 
 - Components manage their own state with `setState()`
@@ -225,16 +432,104 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 ### Event Handling
 
-Use `ts-on:` attributes to bind events:
+Use `ts-on:` attributes to bind events, with `this.handler(...)` for the handler name:
 
-```html
-<button ts-on:click="handleClick">Click me</button>
-<input ts-on:input="handleInput" />
-<form ts-on:submit="handleSubmit">...</form>
-<a href="/x" ts-on:click.prevent="open">Open</a>
+```ts
+html`
+  <button ts-on:click=${this.handler('handleClick')}>Click me</button>
+  <input ts-on:input=${this.handler('handleInput')} />
+  <form ts-on:submit=${this.handler('handleSubmit')}>...</form>
+  <a href="/x" ts-on:click.prevent=${this.handler('open')}>Open</a>
+`;
 ```
 
-Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+Supported events:
+
+| Binding         | Fires on                                  | Extra payload fields                              |
+| --------------- | ----------------------------------------- | ------------------------------------------------- |
+| `ts-on:click`   | `click`                                   |                                                   |
+| `ts-on:input`   | `input` (every change of a field's value) |                                                   |
+| `ts-on:change`  | `change` (committed value)                |                                                   |
+| `ts-on:submit`  | `submit` (always prevents the default)    |                                                   |
+| `ts-on:keydown` | `keydown`                                 | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:keyup`   | `keyup`                                   | `key`, `ctrlKey`, `shiftKey`, `altKey`, `metaKey` |
+| `ts-on:focus`   | the element itself gaining focus          |                                                   |
+| `ts-on:blur`    | the element itself losing focus           |                                                   |
+
+Handlers of `ts-on:` events receive a `LiveEvent`: `payload.type` (the
+handler name) and `payload.target` (`tagName`, `value`, `checked`, `dataset`
+of the bound element). Keyboard handlers also
+get the pressed `key` (as in `KeyboardEvent.key`, e.g. `"a"`, `"Enter"`,
+`"Escape"`) and the modifier state:
+
+```typescript
+// <input ts-on:keydown="keydown" />
+@Event() keydown(payload: any) {
+  if (payload.key === 'Enter' && !payload.shiftKey) this.search(payload.target.value);
+}
+```
+
+`keydown` fires before the key changes the field, so `payload.target.value`
+is the value before that key. Like the other events, keyboard bindings are
+found from the event target upwards, so a binding on a container hears keys
+typed in any field inside it. `focus` and `blur` don't bubble in the DOM, and
+their bindings only match the element that gained or lost focus (the client
+listens for `focusin`/`focusout` to delegate them).
+
+#### Event modifiers
+
+Modifiers follow the event name, dot-separated, in any order:
+
+```html
+<input ts-on:keydown.enter="search" ts-on:keydown.escape="clear" />
+<textarea ts-on:keydown.ctrl.enter="submit"></textarea>
+<input ts-on:keydown.shift.s.exact="saveAs" />
+<div ts-on:click.capture="track">...</div>
+<a href="/x" ts-on:click.prevent.once="open">Open</a>
+```
+
+| Modifier                             | Effect                                                                                       |
+| ------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `.prevent`                           | `preventDefault()` (`submit` always prevents the default)                                    |
+| `.once`                              | fire once, then the binding is removed until the server renders it again                     |
+| `.ctrl`, `.shift`, `.alt`, `.meta`   | only while that key is held (keyboard and mouse events)                                      |
+| `.exact`                             | no system modifier other than the listed ones may be held (`.enter.exact`: Enter on its own) |
+| key filters (`keydown`/`keyup` only) | only for that key; see below                                                                 |
+| `.capture`                           | fire in the capture phase: before any binding on elements inside, outermost first            |
+| `.stop`                              | after this binding, no other LiveTS binding fires for the event; see below                   |
+
+**Key filters** compare with `KeyboardEvent.key`, ignoring case: `.enter`,
+`.escape`, `.tab`, `.backspace`, `.delete`, `.f1`, `.pageup`, a single letter
+or digit (`.s`, `.k`, `.1`; `.s` also matches `S` with Shift held), plus the
+aliases `.space`, `.up`, `.down`, `.left`, `.right`, `.esc`, `.del`. Several
+key filters on one binding match any of them (`.enter.tab`). Filtering happens
+in the browser: a key that matches no binding is never sent to the server.
+
+System modifiers are a minimum, as in Vue: `ts-on:keydown.ctrl.enter` also
+fires for Ctrl+Shift+Enter, and `ts-on:keydown.enter` also fires for
+Ctrl+Enter. Add `.exact` to rule out other held modifiers.
+
+**Which bindings fire.** An element may carry several bindings for the same
+event (`ts-on:keydown.enter` and `ts-on:keydown.escape`); each one whose
+filters match fires, in attribute order. For one DOM event, LiveTS fires:
+
+1. `.capture` bindings on the target and its ancestors, outermost first;
+2. then the bindings of the _closest_ element, from the target upwards, that
+   has a matching (non-capture) binding. Outer elements' bindings don't fire
+   too, so a button inside a clickable row only triggers the button. A
+   filtered-out binding doesn't count: with `ts-on:keydown.enter` on a field
+   and `ts-on:keydown` on its form, Enter goes to the field and other keys to
+   the form.
+
+`.stop` ends this list after its binding, and calls `stopPropagation()` on the
+DOM event in the phase the binding fired in. On a `.capture` binding that
+means the event never reaches the elements inside: no bubble binding fires and
+the page's own listeners in there don't see it (nor do `ts-nav` links or
+`ts-upload` inputs inside). On a normal binding, which is already the last to
+fire, it only keeps the event from listeners on `window`.
+
+Mouse movement, touch, drag, clipboard and media events are not delegated;
+use a [client hook](#client-hooks-js-interop) for those.
 
 ### Server-initiated updates
 
@@ -244,9 +539,9 @@ The server re-renders the component and pushes the patches over the
 component's WebSocket.
 
 ```typescript
-import { LiveView, Event, html } from '@magnusbag/livets-core';
+import { LiveView, Event, html, type LiveEvent } from '@magnusbag/livets-core';
 
-export class Clock extends LiveView {
+export class Clock extends LiveView<{ now: string }> {
   mount() {
     this.setState({ now: new Date().toISOString() });
     // Cleared automatically when the component goes away
@@ -257,22 +552,22 @@ export class Clock extends LiveView {
   }
 }
 
-export class Chat extends LiveView {
+export class Chat extends LiveView<{ messages: string[]; draft: string }> {
   mount() {
     this.setState({ messages: [], draft: '' });
     // Unsubscribed automatically when the component goes away
     this.subscribe('chat:lobby', message => {
-      this.setState({ messages: [...this.state.messages, message] });
+      this.setState({ messages: [...this.state.messages, String(message)] });
     });
   }
   render() {
     return html`<ul>
-        ${this.state.messages.map((m: string) => html`<li>${m}</li>`)}
+        ${this.state.messages.map(m => html`<li>${m}</li>`)}
       </ul>
-      <input value="${this.state.draft}" ts-on:input="draft" />
-      <button ts-on:click="send">Send</button>`;
+      <input value="${this.state.draft}" ts-on:input=${this.handler('draft')} />
+      <button ts-on:click=${this.handler('send')}>Send</button>`;
   }
-  @Event() draft(e: any) {
+  @Event() draft(e: LiveEvent) {
     this.setState({ draft: e.target.value });
   }
   @Event() async send() {
@@ -457,6 +752,86 @@ Tune it with `new LiveTSServer({ presence: { heartbeatMs, ttlMs, batchMs,
 maxMetaBytes, maxEntriesPerTopic, handoffMs } })`. The model, its trade-offs
 and the message format are in [docs/design/presence.md](docs/design/presence.md).
 
+### Shared stores
+
+A store is state that several components show: a cart in the header and on
+the cart page, a count everyone sees, feature flags. Define it once, `use` it
+in `mount()`, change it through its actions; every component that uses it
+re-renders, in every tab and on every node. Design notes:
+[docs/design/stores.md](docs/design/stores.md).
+
+```typescript
+import { defineStore, LiveView, Event, html, type StoreHandle } from '@magnusbag/livets-core';
+
+export const cart = defineStore('cart', {
+  scope: 'session', // 'session' | 'user' | 'global'
+  initial: { items: [] as string[] },
+  actions: {
+    // Pure and synchronous: return the new value, never mutate `state`
+    add: (state, sku: string) => ({ items: [...state.items, sku] }),
+    clear: () => ({ items: [] })
+  }
+});
+
+export class CartBadge extends LiveView {
+  private cart!: StoreHandle<typeof cart>;
+  mount() {
+    this.cart = this.use(cart); // the first render waits until it is loaded
+  }
+  render() {
+    return html`<a href="/cart">Cart (${this.cart.state.items.length})</a>
+      <button ts-on:click="add" value="apple">Add an apple</button>`;
+  }
+  @Event() add(e: any) {
+    this.cart.actions.add(e.target.value); // re-renders every component using this cart
+  }
+}
+```
+
+| Scope     | One value per                  | Identity                                                     |
+| --------- | ------------------------------ | ------------------------------------------------------------ |
+| `session` | browser session (all its tabs) | `livets_sid` cookie (`HttpOnly`, `SameSite=Lax`), set on use |
+| `user`    | user, across browsers          | your `resolveUser(c)` server option                          |
+| `global`  | the whole app                  | none                                                         |
+
+```typescript
+const server = new LiveTSServer({
+  app,
+  resolveUser: c => c.get('userId'), // from your auth middleware; undefined = anonymous
+  stateStore, // optional: store values survive restarts and are shared with new nodes
+  storeIdleMs: 30 * 60_000 // drop unused session/user values from memory (default 30 min)
+});
+
+// Global stores outside components, e.g. an admin route
+app.post('/admin/flags/beta', async c => {
+  (await server.store(flags)).actions.enable('beta');
+  return c.json({ ok: true });
+});
+```
+
+Rules:
+
+- **Actions are the only way to change a value.** `handle.actions.x(...)`
+  runs the reducer synchronously and throws if it throws (the value is then
+  unchanged). Do async work (database calls) in the event handler first.
+- **Values are JSON**, deep-frozen. They are round-tripped through JSON when
+  set, so every node holds the same thing.
+- **`use()` in `mount()`.** `use` of a `user` store on a page rendered without
+  a user throws.
+- **Only keyed hashes of the session id and user id** reach the page (in the
+  join token, so a recovered component finds its stores after a restart) or
+  the StateStore.
+- **Several nodes: last writer wins.** A change applies at once on its node,
+  is written to the `stateStore` and published as the whole value with a
+  version. Every node keeps the highest `(version, node)`, so all nodes
+  converge. Two actions that run on *different* nodes at the same moment
+  can lose one of them; actions on one node never do. Keep values that must
+  not lose updates (money, stock) in a database.
+- **Cleanup.** A component releases its stores on unmount. A session or user
+  value nobody on the node uses is dropped after `storeIdleMs` (re-read from
+  the `stateStore` on next use, or back to `initial` without one). Global
+  values stay. `server.getStats().stores` counts values in memory.
+
 ### Client hooks (JS interop)
 
 Hooks attach small JS widgets (charts, date pickers, maps) to server-rendered elements without the differ wiping them. A full example is `examples/counter/src/fixtures/hooks-component.ts` (route `/fixtures/hooks`).
@@ -468,7 +843,7 @@ render() {
   return html`<div>
     <h2>Visitors: ${this.state.total}</h2>
     <div id="chart" ts-hook="Chart" ts-update="ignore" data-unit="${this.state.unit}"></div>
-    <button ts-on:click="refresh">Refresh</button>
+    <button ts-on:click=${this.handler('refresh')}>Refresh</button>
   </div>`;
 }
 ```
@@ -533,7 +908,7 @@ refresh() {
 **Hook → server.** `this.pushEvent(name, payload)` in a hook goes through the same checks as a `ts-on:` event:
 
 - the connection must have joined the component;
-- `name` must be an allowlisted handler (`@Event()`, `static events` or `this.on()`);
+- `name` must be an allowlisted handler (an `@Event()` method; deprecated: `static events` or `this.on()`);
 - it runs in the component's event queue, and is followed by a re-render and patch.
 
 The handler receives the hook's payload as-is (a `null` payload arrives as `{}`). Validate it, because it is client input:
@@ -714,6 +1089,476 @@ Security notes:
   MIME type, both of which the client controls. Check the content (e.g. image
   magic bytes) in `handleUpload` if it matters, and never serve uploads back
   with a type taken from the client.
+
+### Errors in development
+
+`LiveTSServer` takes a `dev` option. It defaults to
+`process.env.NODE_ENV !== 'production'`, so set `NODE_ENV=production` (or pass
+`dev: false`) when you deploy.
+
+```ts
+const server = new LiveTSServer({ app, port: 3000, dev: true });
+```
+
+With `dev` on, errors also reach the browser, not just the server log:
+
+- **Handler and render errors** (in a `ts-on:` / hook handler, in
+  `handleUpload`, or in `render()` after an event, a timer, a pub/sub message
+  or a join) are sent as an `["x", {...}]` frame with the component id and
+  class, the event name, the message and the server stack. The client shows
+  them in a small dismissible overlay (newest first, up to five, close with
+  ×) and logs them to the browser console.
+- **An event with no handler** (a `ts-on:` name that is not an `@Event()`
+  method, in `static events`, or registered with `this.on()`) shows the same
+  overlay with the fix, instead of only a server warning.
+- **A failed initial page render** answers with a 500 page showing the error
+  and stack instead of a bare `Internal Server Error`.
+
+The event's loading state still clears: the event's ref is acknowledged after
+the error frame, as for any event.
+
+In production (`dev: false`) the browser gets nothing beyond the ack: no
+message, no stack, no overlay; the initial render error is a plain 500. The
+server log is the same in both modes.
+
+### Error codes
+
+Every error and warning LiveTS reports has a code (`LTS0001` ...) and the
+same shape in the server log, the overlay, the JSONL log and thrown
+`LiveTSError`s: what happened (component class, event, attribute, route and
+source file where known), the fix, the valid options where there is a finite
+set, and a link to its section in
+[`packages/core/docs/errors.md`](packages/core/docs/errors.md):
+
+```text
+[LTS0001] Counter has no event handler 'incremnet'; the event was ignored.
+  Fix: Declare it on Counter: decorate the method with @Event(), add 'incremnet' to static events, ...
+  Valid handlers on Counter: increment, decrement, setStep. Did you mean 'increment'?
+  Docs: https://github.com/magnusbag/livets/blob/main/packages/core/docs/errors.md#lts0001
+```
+
+**JSON-lines log (dev only).** With `dev` on, every coded error is also
+appended to `.livets/errors.jsonl` (relative to the working directory), one
+JSON object per line with `code`, `level`, `title`, `message`, `fix`, `docs`
+and, where known, `component`, `event`, `attribute`, `file`, `options`,
+`didYouMean`, `stack`. Coding agents and scripts can read it without a
+browser. Set `errorLog: 'path/to/file.jsonl'` to move it or `errorLog: false`
+to turn it off; production servers never write it.
+
+**Template checks (dev only).** After each render the server scans the HTML
+for attributes LiveTS ignores and warns once per component class and
+attribute: `phx-*`, `hx-*`, `@click`, `v-on:`, `x-on:`, `on:click`, `wire:`
+(LTS0102, naming the LiveTS equivalent), `onclick="increment"` (LTS0106),
+`ts-on:` with an unknown event type or modifier (LTS0103, LTS0104), and
+`ts-on:click="name"` where `name` is not an allowlisted handler (LTS0105),
+so a typo shows up when the page renders, not when someone clicks.
+
+| Code | Level | Title |
+| --- | --- | --- |
+| [LTS0001](packages/core/docs/errors.md#lts0001) | warn | Event has no handler |
+| [LTS0002](packages/core/docs/errors.md#lts0002) | error | Error in event handler |
+| [LTS0003](packages/core/docs/errors.md#lts0003) | error | Error in render() |
+| [LTS0004](packages/core/docs/errors.md#lts0004) | error | Page failed to render |
+| [LTS0005](packages/core/docs/errors.md#lts0005) | error | Error in mount() |
+| [LTS0006](packages/core/docs/errors.md#lts0006) | error | Error in upload handler |
+| [LTS0007](packages/core/docs/errors.md#lts0007) | error | Error in unmount() |
+| [LTS0008](packages/core/docs/errors.md#lts0008) | error | Error in updated() |
+| [LTS0009](packages/core/docs/errors.md#lts0009) | error | Error in timer callback |
+| [LTS0010](packages/core/docs/errors.md#lts0010) | error | Error in pub/sub handler |
+| [LTS0011](packages/core/docs/errors.md#lts0011) | error | Subscribe failed |
+| [LTS0012](packages/core/docs/errors.md#lts0012) | error | Broadcast failed |
+| [LTS0013](packages/core/docs/errors.md#lts0013) | error | Unsubscribe failed |
+| [LTS0014](packages/core/docs/errors.md#lts0014) | warn | Call on an unmounted component |
+| [LTS0015](packages/core/docs/errors.md#lts0015) | error | Server feature used outside a LiveTSServer |
+| [LTS0016](packages/core/docs/errors.md#lts0016) | error | Invalid navigation target |
+| [LTS0017](packages/core/docs/errors.md#lts0017) | error | Invalid pushEvent name |
+| [LTS0018](packages/core/docs/errors.md#lts0018) | error | Invalid @Event usage |
+| [LTS0019](packages/core/docs/errors.md#lts0019) | error | Invalid upload config |
+| [LTS0020](packages/core/docs/errors.md#lts0020) | error | Rendered an unmounted component |
+| [LTS0021](packages/core/docs/errors.md#lts0021) | error | Error in component queue |
+| [LTS0102](packages/core/docs/errors.md#lts0102) | warn | Attribute from another framework |
+| [LTS0103](packages/core/docs/errors.md#lts0103) | warn | Unknown ts-on event type |
+| [LTS0104](packages/core/docs/errors.md#lts0104) | warn | Unknown ts-on modifier |
+| [LTS0105](packages/core/docs/errors.md#lts0105) | warn | ts-on names no handler |
+| [LTS0106](packages/core/docs/errors.md#lts0106) | warn | Inline on* attribute is not a LiveTS binding |
+| [LTS0201](packages/core/docs/errors.md#lts0201) | warn | Join rejected: invalid token |
+| [LTS0202](packages/core/docs/errors.md#lts0202) | warn | Join rejected: already joined |
+| [LTS0203](packages/core/docs/errors.md#lts0203) | warn | Unknown component: token not valid here |
+| [LTS0204](packages/core/docs/errors.md#lts0204) | warn | Unknown component: route not registered |
+| [LTS0205](packages/core/docs/errors.md#lts0205) | warn | Unknown component: token too old |
+| [LTS0206](packages/core/docs/errors.md#lts0206) | error | Component recovery failed |
+| [LTS0207](packages/core/docs/errors.md#lts0207) | warn | Event for a component not joined on this connection |
+| [LTS0208](packages/core/docs/errors.md#lts0208) | warn | Malformed client frame |
+| [LTS0209](packages/core/docs/errors.md#lts0209) | warn | Malformed broker event |
+| [LTS0210](packages/core/docs/errors.md#lts0210) | error | Error in broker event handler |
+| [LTS0211](packages/core/docs/errors.md#lts0211) | error | Send failed |
+| [LTS0212](packages/core/docs/errors.md#lts0212) | warn | Component cannot be recovered |
+| [LTS0301](packages/core/docs/errors.md#lts0301) | warn | Rust core not available |
+| [LTS0302](packages/core/docs/errors.md#lts0302) | error | Rust broker failed to start |
+| [LTS0303](packages/core/docs/errors.md#lts0303) | error | Rust broker failed to stop |
+| [LTS0304](packages/core/docs/errors.md#lts0304) | warn | No secret in production |
+| [LTS0305](packages/core/docs/errors.md#lts0305) | warn | Secret too short |
+| [LTS0306](packages/core/docs/errors.md#lts0306) | error | Connector script missing |
+| [LTS0307](packages/core/docs/errors.md#lts0307) | warn | Rust diff failed |
+| [LTS0401](packages/core/docs/errors.md#lts0401) | error | StateStore.get failed |
+| [LTS0402](packages/core/docs/errors.md#lts0402) | warn | Persisted state unreadable |
+| [LTS0403](packages/core/docs/errors.md#lts0403) | error | State not serializable |
+| [LTS0404](packages/core/docs/errors.md#lts0404) | error | StateStore.set failed |
+| [LTS0405](packages/core/docs/errors.md#lts0405) | error | Upload failed |
+| [LTS0406](packages/core/docs/errors.md#lts0406) | warn | Upload temp dir not removed |
+
+## Effects
+
+An `@Event()` handler can be called by the client; a declared effect says
+what it may **do** once it runs. LiveTS checks every call against the
+declaration, so a wrong line written by an agent (or a person) cannot quietly
+reach a new host, write to another table or read a secret.
+
+```typescript
+import { LiveView, Event, Effects, html, type MemoryTable } from '@magnusbag/livets-core';
+
+class Checkout extends LiveView<State> {
+  static effects = ['db:orders.read']; // every handler, mount and timer of this class
+
+  @Event({ effects: ['db:orders.write', 'net:api.stripe.com'] })
+  async pay() {
+    const res = await this.fx.fetch('https://api.stripe.com/v1/charges', { method: 'POST' });
+    await this.fx.db<MemoryTable<Order>>('orders').update(this.state.id, { paid: res.ok });
+  }
+
+  @Effects(['timer']) // lifecycle methods use @Effects
+  async mount() {
+    this.setState({ orders: await this.fx.db<MemoryTable<Order>>('orders').list() });
+    this.setInterval(() => this.refresh(), 5000, { effects: ['net:api.stripe.com'] });
+  }
+}
+
+new LiveTSServer({ app, effects: { db: new MemoryDb() /* or your adapter */, strict: true } });
+```
+
+An undeclared effect throws `EffectViolationError` before any I/O happens. In
+development the message says what to add:
+
+```
+LTS0601: Checkout.pay used net:evil.example (via this.fx.fetch) without declaring it.
+Fix: declare it, e.g. @Event({ effects: ['net:evil.example'] }) on pay(), or add it to static effects. Declared for pay: db:orders.read, db:orders.write, net:api.stripe.com.
+```
+
+In production (`NODE_ENV=production`, or `effects: { production: true }`) the
+call is blocked the same way, the error is short
+(`LTS0601 effect blocked: net:evil.example in Checkout.pay`), and one
+structured line per handler and effect is logged. `mode: 'report'` blocks
+nothing and only logs, for rolling the feature out on an existing app.
+
+### Vocabulary
+
+| Effect                                  | Allows                                     | Checked at                                               |
+| --------------------------------------- | ------------------------------------------ | -------------------------------------------------------- |
+| `net:<host>`, `net:<host>:<port>`       | connecting to the host                     | `this.fx.fetch`; global `fetch`, `http(s)`, `net`, `tls` |
+| `db:<table>.read` / `.write`            | the `db` adapter's read / write operations | `this.fx.db(name).<op>()`                                |
+| `<kind>:<name>.<action>`                | any other adapter (`kv:sessions.read`)     | `this.fx.resource(kind, name).<op>()`                    |
+| `fs:<path>.read` / `.write`             | files under the path                       | `this.fx.fs.*`; `fs`, `fs/promises`                      |
+| `env:<NAME>`                            | one environment variable                   | `this.fx.env(name)`; `process.env`                       |
+| `pubsub:<topic>.publish` / `.subscribe` | `this.broadcast` / `this.subscribe`        | LiveView                                                 |
+| `timer`                                 | `this.setTimeout` / `this.setInterval`     | LiveView                                                 |
+| `proc:<command>`, `proc:worker`         | starting a child process / worker          | `child_process`, `new Worker`                            |
+| anything else (`mail:send`)             | what your app says it means                | `this.fx.run('mail:send', fn)`                           |
+
+`*` matches within a segment (`net:*.stripe.com`, `db:todos.*`), `**` across
+`/` (`fs:./uploads/**.write`). A bare `*` is rejected, and so is a typo like
+`db:todos.writ`, when the class is defined (`LTS0603`). A handler may use
+`static effects` plus its own declaration. Timer and subscription callbacks
+get `static effects` plus their own `{ effects }` option, not the effects of
+the handler that created them. `render()` may use nothing (`LTS0602`).
+
+Only components that declare something are checked. Set `strict: true` in
+production so that a component declaring nothing may also do nothing;
+otherwise deleting a declaration also deletes the check.
+
+### Resources
+
+`this.fx.db(name)` and `this.fx.resource(kind, name)` hand out the adapters
+you pass to the server. An adapter says which effect each operation needs, and
+only those operations are reachable:
+
+```typescript
+interface ResourceAdapter<Client> {
+  operations: Record<string, string>; // e.g. { list: 'read', get: 'read', insert: 'write' }
+  open(name: string): Client;         // the client for one table / bucket
+}
+```
+
+`MemoryDb` (in core) is an in-memory example. Adapters are trusted: the I/O
+they do inside a call (their own database socket) is not checked, but
+callbacks you pass into them run in your handler's scope and are.
+
+### What is guaranteed, and what is not
+
+**Guaranteed:** every call through `this.fx`, `this.setTimeout`/`setInterval`,
+`this.subscribe` and `this.broadcast` is checked against the running
+handler's declaration before it does anything. Code that only ever receives
+`this.fx` cannot reach a database, host or file it did not declare.
+
+**Best effort (defense in depth, not a sandbox):** once a checked component
+runs, LiveTS also patches global `fetch`, `http(s).request/get`, `net`/`tls`
+sockets, common `fs` functions, `process.env`, `child_process` and
+`worker_threads.Worker`, and checks them while a handler, `mount()`, timer
+or subscription callback runs (tracked with `AsyncLocalStorage`, so promise
+continuations and timers started by a handler stay checked). This catches the
+likely mistake of calling `fetch` or `fs` directly. It does **not** catch:
+
+- references captured before the patch (`const { readFileSync } = require('fs')`
+  at import time; call `installAmbientInterception()` first thing at start-up
+  to narrow this);
+- work handed to code running outside the handler's async context (a queue or
+  pool created at import time, an `AsyncResource` created outside);
+- what a child process or worker does once started, native addons, and APIs
+  not on the list (`dns`, `dgram`, `http2`, `fs.lstat`, `fs.realpath`, ...);
+- a component that overrides `handleEvent`.
+
+These are tested as bypasses in `packages/core/src/__tests__/effects-ambient.test.ts`.
+For a hard boundary, run Node with its permission model as well
+(`node --permission --allow-net=... --allow-fs-read=...`). It is enforced
+below JavaScript but process-wide; declared effects narrow it per handler.
+
+Not checked at all: code outside components (HTTP routes, `server.broadcast`,
+start-up code), and unchecked components.
+
+### Testing
+
+```typescript
+const view = await mount(Checkout, {}, {
+  effects: { db: new MemoryDb(), fetch: async () => Response.json({ ok: true }) }
+});
+await view.event('pay');
+assert.deepEqual(view.effects(), ['net:api.stripe.com', 'db:orders.write']);
+```
+
+`view.effects()` lists what the last event used, `view.violations()` every
+undeclared effect. A blocked effect fails `view.event()` even when the handler
+catches the error. `EffectsOptions.around(call, proceed)` wraps every
+`this.fx` call, for recording and replaying sessions.
+
+Cost: one `AsyncLocalStorage` scope per event of a checked component, about
+0.6 µs per event on the benchmark machine (~0.4% of an event round trip) (`node bench/effects.mjs`,
+[results](bench/RESULTS.md#6-declared-effects-scope-cost-per-event)); unchecked components pay
+nothing. Design and rationale: [docs/design/effects.md](docs/design/effects.md).
+Example: `examples/counter/src/todo-component.ts`.
+
+## Testing components
+
+`@magnusbag/livets-testing` runs a component without a browser or a server.
+It drives the real `LiveView` lifecycle the way `LiveTSServer` does: `mount()`
+and the first render, client events through the same allowlist and the same
+per-component queue (handler, then render, then diff), renders triggered by
+`setState` outside an event (timers, pub/sub), hook pushes, navigation and
+`unmount()`. Patches come from the same Rust differ the server uses. It works
+with any test runner (`node:test`, Vitest, Jest...); failures are plain
+thrown errors.
+
+```bash
+npm install --save-dev @magnusbag/livets-testing
+```
+
+```typescript
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mount } from '@magnusbag/livets-testing';
+import { CounterComponent } from '../counter-component';
+
+test('increments', async () => {
+  const view = await mount(CounterComponent, { start: 0 }); // props
+  await view.event('increment'); // optional payload: view.event('setStep', { target: { value: '5' } })
+  assert.match(view.html(), /Count is positive/);
+  assert.equal(view.state.count, 1);
+});
+```
+
+What a `TestView` gives you:
+
+| | |
+|---|---|
+| `view.event(name, payload?)` | Sends a client event and waits for its render. Throws if `name` is not a declared handler (the server would log and ignore it) and rethrows handler errors. |
+| `view.html()` | The component HTML the client has now (root element with `data-livets-id`). |
+| `view.state` | Read-only snapshot of the component state. |
+| `view.patches()` | The patch list of the last render, as `[op, target, ...args]` (wire protocol v2). Empty if nothing changed. |
+| `view.pushed()` | Every `this.pushEvent(name, payload)` the client received, JSON round-tripped. Pushes made during `mount()` are dropped, as on the server. |
+| `view.navigatedTo()` / `view.navigation()` | Target (or full frame) of the last `navigate()`/`redirect()`. |
+| `view.advanceTime(ms)` | Managed timers (`this.setTimeout`/`this.setInterval`) use a fake clock by default: this runs every timer due within `ms`, in order, and waits for the renders they cause. `view.clock.pending()` counts live timers. |
+| `view.broadcast(topic, payload)` / `view.settle()` | Publish on the view's pub/sub, or wait for pending renders after async work. |
+| `view.unmount()` | Unmounts like the server does when the client leaves (runs `unmount()`, clears timers and subscriptions). |
+| `view.component` | The component instance. |
+
+Options (third argument of `mount`): `pubsub` to share one adapter between
+views (two chat windows talking to each other), `timers: 'real'` to use the
+global timers, and `effects` to stub `this.fx` (`{ db, fetch, resources }`)
+and pick the mode. `view.effects()` lists the effects the last event used, and
+`view.violations()` every undeclared one (see [Effects](#effects)). See `examples/counter/src/__tests__/components.test.ts` for
+tests of every example component.
+
+### Components as state machines: schemas, invariants, explore()
+
+A component can declare the shape of its state, the shape of each event's
+payload and the rules that must always hold. LiveTS then checks them on every
+event, and `explore()` sends random event sequences at the component to find
+a sequence that breaks one of them. A failure comes back shrunk to the
+shortest sequence. Schemas are any [Standard Schema](https://standardschema.dev)
+(zod, valibot, arktype), and LiveTS core depends on none of them.
+
+```typescript
+import { LiveView, Event, html, type InferOutput, type Invariants } from '@magnusbag/livets-core';
+import { z } from 'zod';
+
+const State = z.object({ todos: z.array(z.object({ id: z.number(), text: z.string() })), draft: z.string() });
+type State = InferOutput<typeof State>;
+
+const DraftInput = z.object({ target: z.object({ value: z.string().max(120) }) });
+
+export class Todos extends LiveView<State> {
+  static stateSchema = State;                       // checked after every handler (dev, tests)
+  static invariants: Invariants<State> = {          // ditto; names appear in errors
+    noBlankTodos: s => s.todos.every(t => t.text.trim() !== '')
+  };
+
+  // Validated before the handler runs, in every environment; the parameter type
+  // must accept the schema's output, or the decorator fails to compile.
+  @Event({ payload: DraftInput }) updateDraft(e: InferOutput<typeof DraftInput>) { ... }
+  @Event() add() { ... }
+}
+```
+
+| Check | When | On failure |
+| --- | --- | --- |
+| Payload against `@Event({ payload })` (or `@Event('alias', { payload })`) | Every event, also in production. The handler gets the schema's output (coerced, transformed). | The handler does not run. The server logs the error; tests throw. |
+| State against `static stateSchema` | After `mount()` and every handler or server-initiated update, in dev and tests | `LiveTSCheckError` |
+| `static invariants` | Same as the state schema | `LiveTSCheckError` |
+| Pure `render()` | Every render in dev and tests: renders twice and compares, and checks that render neither changes the state nor calls `setState` | `LiveTSCheckError` |
+
+"Dev" means `NODE_ENV !== 'production'`; `LIVETS_CHECKS=1` or `0` overrides it.
+`@magnusbag/livets-testing` always turns the checks on. A `LiveTSCheckError`
+has `kind` (`payload`, `state`, `invariant` or `impure-render`),
+`component`, `event`, `invariant` and `issues` (`{ path, message }`). Its
+message names all of them plus a one-line fix:
+
+```
+Todos: invariant 'noBlankTodos' failed after event 'add' (state: {"todos":[{"id":1,"text":" "}],"draft":""})
+  - (root): invariant 'noBlankTodos' is false
+  Fix: change event 'add' so 'noBlankTodos' holds, or fix the invariant if the rule changed
+```
+
+**Exploring.** `explore()` mounts the component through the same path as
+`mount()`, with a fake clock and the real differ. It then sends random
+sequences of its `@Event()` handlers. Payloads are generated from the
+payload schemas, using the JSON Schema the library exposes through Standard
+JSON Schema (zod ≥ 4.2 and arktype do), and strings include blank, padded and
+numeric edge cases. Any check failure, or any error a handler throws, counts
+as a failure.
+
+```typescript
+import { explore, assertExplore } from '@magnusbag/livets-testing';
+
+test('Todos keeps its invariants', async () => {
+  await assertExplore(Todos, { runs: 200, maxSteps: 20, seed: 1 }); // throws the report on failure
+});
+
+const result = await explore(Todos, { seed: 1 });
+result.ok;          // false
+result.failure;     // { kind, invariant, steps: [{ event, payload }], stateBefore, stateAfter, seed, message }
+result.report();    // readable report, below
+JSON.stringify(result); // the same as JSON
+```
+
+```
+explore(Todos): invariant 'noBlankTodos' broken after 2 steps (seed 1, 179 sequences tried, shrunk)
+
+Steps:
+  1. updateDraft {"target":{"value":" "}}
+  2. add {"type":"add","target":{"tagName":"button","value":"","checked":false,"dataset":{}}}
+
+State before step 2: {"todos":[],"draft":" "}
+State after step 2:  {"todos":[{"id":1,"text":" "}],"draft":""}
+
+Error: ...
+
+Replay as a test:
+  const view = await mount(Todos);
+  await view.event("updateDraft", {"target":{"value":" "}});
+  await view.event("add", {"type":"add", ...});
+```
+
+Options: `runs` (default 100), `maxSteps` (20), `seed` (random; the
+report always prints the one it used), `props`, `events` (send only these),
+`payloads` (fast-check arbitraries by event name; these override the schema,
+for example to aim ids at existing items or for a schema without JSON Schema
+support), `time: { maxMs }` (also mix in `@time` steps that fire timers), and
+`quiet` (default `true`, silences the component's console while exploring).
+Handlers without a payload schema get a `ts-on:click` payload with an empty
+value. Limits: one component at a time, no pub/sub messages or uploads,
+async handlers run one after another, and `Math.random()` in handlers makes
+results hard to reproduce. `examples/counter/src/todo-machine-component.ts` and
+`src/__tests__/explore.test.ts` show a full example, and
+[docs/design/state-machines.md](docs/design/state-machines.md) explains the
+design.
+
+## Session replay
+
+Component state lives on the server and every change to it goes through a
+handler, so LiveTS can record a session and run it again. Outside production,
+`LiveTSServer` writes one JSONL trace per component to `.livets/traces/`: mount
+props, every event with its payload, managed-timer fires, pub/sub messages,
+upload completions, and the values of `this.ctx.now()`, `this.ctx.random()` and
+`this.ctx.id()`. After each step it records a checksum of the state and the
+HTML (plus the state itself, to show a diff). Format, privacy and limits:
+[docs/design/session-replay.md](docs/design/session-replay.md).
+
+Take time, randomness and ids from `this.ctx` so replays are exact. In
+development LiveTS warns once per component when component code calls
+`Date.now()`, `new Date()` or `Math.random()` directly:
+
+```typescript
+@Event() roll() {
+  this.setState({ value: this.ctx.randomInt(1, 6), at: this.ctx.now(), id: this.ctx.id() });
+}
+```
+
+Get a trace with `server.exportTrace(componentId)`, `server.getTracePath(id)`,
+or (in development) `GET /livets/trace/<componentId>` with the component's join
+token in the `X-LiveTS-Token` header. When a handler throws, the server logs the
+path of the trace. Then replay it in Node:
+
+```typescript
+import { replay, toRegressionTest } from '@magnusbag/livets-testing';
+
+const result = await replay('.livets/traces/<id>.jsonl', { components: [CounterComponent] });
+if (!result.ok) console.log(result.divergence!.message);
+// Step 5 (event 'decrement'): state differs from the recording
+//   count: recorded -3, replay 1
+```
+
+`replay()` mounts the component through the same path as `mount()`, adopts the
+recorded component id, fires timers in the recorded order, delivers the
+recorded pub/sub messages and feeds `this.ctx` the recorded values. It stops at
+the first step whose state or HTML differs from the recording, or that throws
+when the recording did not (or the reverse), and reports the step and a diff.
+
+Once the bug is fixed, turn the trace into a test that pins the fixed behaviour:
+
+```bash
+npx tsx node_modules/.bin/livets trace to-test bug.jsonl \
+  --import src/counter-component.ts#CounterComponent --out src/__tests__/bug.test.ts
+npx tsx node_modules/.bin/livets trace replay bug.jsonl --import src/counter-component.ts
+npx livets trace show bug.jsonl   # list the steps
+```
+
+`toRegressionTest(trace, { importFrom, components })` does the same from code.
+
+Options (`new LiveTSServer({ record: { ... } })`): `dir`, `sample` (0..1 of
+components), `redact` (key names, default `password`, `token`, `secret`,
+`cookie`, `cvv` and similar, or a function), `snapshots` (`'hash'`, `'state'`
+default, `'full'` adds the HTML), `maxBytes` per trace (5 MB) and `maxFiles`
+(500). `record: false` or `LIVETS_RECORD=0` turns recording off; in production
+it is off unless you set `record` or `LIVETS_RECORD=1`. Recording costs about
+10 µs of server CPU per event (see the pull request's bench numbers).
 
 ## Performance
 
@@ -915,6 +1760,7 @@ described above. See `examples/counter/src/index.ts`.
 Check out the `examples/` directory for complete working examples:
 
 - **Counter** (`/`): basic state and events.
+- **Todos (state machine)** (`/todo-machine`): a component with state and payload schemas and invariants, explored by `src/__tests__/explore.test.ts`.
 - **Fixtures** used by the e2e suite, each a small working example:
   - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat with a "who's online" list (open it in two browsers)
   - `/fixtures/hooks`: a client hook drawing a widget inside `ts-update="ignore"`
@@ -942,9 +1788,25 @@ npm run build
 ### Running tests
 
 ```bash
-npm test                          # Rust tests
-cd packages/core && npm test      # TypeScript tests (node:test via tsx)
+npm test                          # Rust tests, then the TypeScript unit tests below
+cd packages/core && npm test      # core tests (node:test via tsx)
+cd packages/testing && npm test   # @magnusbag/livets-testing
+cd examples/counter && npm run test:unit  # example component tests (no browser)
+npm run test:e2e                  # Playwright suite (examples/counter/e2e)
+npm run test:create               # npm create livets end to end (after npm run build)
 ```
+
+`test:create` packs the workspace packages, scaffolds both templates with the
+packed CLI, installs them from the tarballs, then type-checks, builds and
+starts each app. It needs network access for the templates' other
+dependencies (hono, tsx, typescript).
+
+### Agent evals
+
+`evals/` holds tasks that measure how well AI coding agents build with LiveTS
+(for example with and without an `AGENTS.md`). `npm run eval:reference` checks
+the graders against reference solutions and runs in CI; agent runs are manual
+and cost money. See [`evals/README.md`](evals/README.md).
 
 ### Running examples
 

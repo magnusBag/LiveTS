@@ -62,6 +62,17 @@ module.exports = {
         '@typescript-eslint/no-explicit-any': 'off',
         '@typescript-eslint/no-non-null-assertion': 'off'
       }
+    },
+    {
+      // Eval runner and graders: Node scripts that also pass callbacks to the browser.
+      files: ['evals/**/*.mjs'],
+      env: { browser: true, node: true, es2022: true },
+      parserOptions: { ecmaVersion: 2022 }
+    },
+    {
+      // Reference solutions read untyped LiveView state, like the apps agents write.
+      files: ['evals/**/*.ts'],
+      rules: { '@typescript-eslint/no-explicit-any': 'off' }
     }
   ]
 };

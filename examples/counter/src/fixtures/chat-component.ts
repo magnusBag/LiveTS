@@ -38,11 +38,17 @@ function isChatMessage(value: unknown): value is ChatMessage {
   return typeof v?.from === 'string' && typeof v?.text === 'string';
 }
 
-export class ChatFixture extends LiveView {
+/** Props come from the query string (`?room=...&name=...`). */
+interface ChatProps {
+  room?: string;
+  name?: string;
+}
+
+export class ChatFixture extends LiveView<ChatState, ChatProps> {
   protected state: ChatState = { messages: [], draft: '', notice: '' };
 
   private get room(): string {
-    return String(this.props.room ?? 'lobby').slice(0, 64);
+    return (this.props.room ?? 'lobby').slice(0, 64);
   }
 
   private get name(): string {
@@ -94,8 +100,8 @@ export class ChatFixture extends LiveView {
             html`<li class="chat-message"><b class="from">${m.from}</b>: <span class="text">${m.text}</span></li>`
         )}
       </ul>
-      <input id="chat-input" type="text" value="${draft}" ts-on:input="draft" />
-      <button id="chat-send" ts-on:click="send">Send</button>
+      <input id="chat-input" type="text" value="${draft}" ts-on:input=${this.handler('draft')} />
+      <button id="chat-send" ts-on:click=${this.handler('send')}>Send</button>
     </div>`;
   }
 

@@ -2,7 +2,8 @@
  * LiveTS Client Connector - minimal browser runtime for LiveTS applications
  *
  * Speaks wire protocol v2: every WebSocket frame is a JSON array.
- *   client → server: ["e", componentId, eventName, value, checked, tagName, ref]
+ *   client → server: ["e", componentId, eventName, value, checked, tagName, ref, meta?]
+ *                    (meta = {key, ctrlKey, shiftKey, altKey, metaKey}, keyboard events only)
  *                    ["j", componentId, joinToken]
  *                    ["h", componentId, eventName, payload]  (hook pushEvent)
  *                    ["p"]
@@ -21,6 +22,8 @@
  * Patch targets are element-child index paths from the component root
  * ([data-livets-id=componentId]); "" is the root itself. See below.
  */
+
+import { planDispatch, type Binding, type EventLike } from './bindings';
 
 const str = (value: unknown): string => (value == null ? '' : String(value));
 
@@ -427,16 +430,43 @@ function startHooks(transport: (json: string) => void): void {
   document.querySelectorAll('[data-livets-id]').forEach(root => mountHooksIn(root));
 }
 
-/** Events handled via event delegation. */
-const DELEGATED_EVENTS = ['click', 'input', 'change', 'submit'];
+/**
+ * Events handled via event delegation on `document`: DOM event listened for →
+ * the `ts-on:` binding it triggers. `focus` and `blur` don't bubble, so their
+ * bubbling twins `focusin`/`focusout` stand in for them.
+ */
+const DELEGATED_EVENTS: Record<string, string> = {
+  click: 'click',
+  input: 'input',
+  change: 'change',
+  submit: 'submit',
+  keydown: 'keydown',
+  keyup: 'keyup',
+  focusin: 'focus',
+  focusout: 'blur'
+};
 
-/** Matches ts-on:<type> with optional modifiers, e.g. ts-on:click.prevent.stop */
-const EVENT_ATTR = /^ts-on:([a-z]+)((?:\.[a-z]+)*)$/;
+/** Bindings that only match on the event target itself, like the DOM events. */
+const TARGET_ONLY_EVENTS = new Set(['focus', 'blur']);
 
-interface Binding {
-  attrName: string;
-  handler: string;
-  modifiers: Set<string>;
+/** Event details sent as the 8th element of an event frame (keyboard events). */
+interface EventMeta {
+  key: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
+
+function eventMeta(event: Event): EventMeta | undefined {
+  if (!(event instanceof KeyboardEvent)) return undefined;
+  return {
+    key: event.key,
+    ctrlKey: event.ctrlKey,
+    shiftKey: event.shiftKey,
+    altKey: event.altKey,
+    metaKey: event.metaKey
+  };
 }
 
 // ===== Live navigation =====
@@ -625,6 +655,111 @@ function showConnectionLost(): void {
   document.body.appendChild(banner);
 }
 
+// ===== Development error overlay (["x", DevError], only sent by dev servers) =====
+
+const DEV_OVERLAY_ID = 'livets-dev-errors';
+const DEV_OVERLAY_MAX = 5;
+
+const DEV_ERROR_TITLES: Record<string, string> = {
+  handler: 'Error in event handler',
+  render: 'Error in render()',
+  'event-not-allowed': 'Event has no handler',
+  upload: 'Error in upload handler'
+};
+
+function devEl(tag: string, css: string, text?: string): HTMLElement {
+  const el = document.createElement(tag);
+  el.style.cssText = css;
+  if (text) el.textContent = text; // never innerHTML: messages come from the server
+  return el;
+}
+
+/** Returns the overlay's error list, creating the overlay if needed. */
+function devOverlayList(): Element {
+  const existing = document.getElementById(DEV_OVERLAY_ID)?.lastElementChild;
+  if (existing) return existing;
+  const overlay = devEl(
+    'div',
+    'position:fixed;top:12px;right:12px;left:12px;max-width:760px;margin-left:auto;' +
+      'max-height:80vh;overflow:auto;z-index:2147483647;background:#1e1e1e;color:#eee;' +
+      'border-top:4px solid #e5484d;border-radius:6px;box-shadow:0 4px 24px rgba(0,0,0,.4);' +
+      'font:13px/1.45 system-ui,sans-serif;text-align:left'
+  );
+  overlay.id = DEV_OVERLAY_ID;
+  overlay.setAttribute('role', 'alert');
+  const close = devEl(
+    'button',
+    'float:right;margin:6px;padding:2px 10px;border:0;border-radius:4px;background:#333;' +
+      'color:#eee;font:16px/1.4 system-ui,sans-serif;cursor:pointer',
+    '\u00d7'
+  );
+  close.setAttribute('type', 'button');
+  close.setAttribute('aria-label', 'Dismiss LiveTS errors');
+  close.setAttribute('data-livets-dev-close', '');
+  close.addEventListener('click', () => overlay.remove());
+  overlay.appendChild(close);
+  const list = devEl('div', 'padding:4px 14px 10px');
+  overlay.appendChild(list);
+  document.body.appendChild(overlay);
+  return list;
+}
+
+/** Shows a server error in a dismissible overlay (newest first, at most 5). */
+function showDevError(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const err = raw as Record<string, unknown>;
+  console.error('LiveTS:', err);
+  const item = devEl('section', 'padding:8px 0;border-bottom:1px solid #333');
+  const where = [str(err.component), err.event != null ? `event '${str(err.event)}'` : '']
+    .filter(Boolean)
+    .join(' \u00b7 ');
+  const title = str(err.title) || DEV_ERROR_TITLES[str(err.kind)] || 'Error';
+  const code = err.code ? `${str(err.code)} ` : '';
+  item.appendChild(
+    devEl(
+      'div',
+      'color:#ff8a8a;font-weight:600',
+      where ? `${code}${title} \u2014 ${where}` : `${code}${title}`
+    )
+  );
+  item.appendChild(devEl('div', 'margin-top:4px;white-space:pre-wrap', str(err.message)));
+  if (err.file) {
+    item.appendChild(devEl('div', 'margin-top:4px;color:#aaa', `at ${str(err.file)}`));
+  }
+  const fix = err.fix ?? err.hint;
+  if (fix) item.appendChild(devEl('div', 'margin-top:4px;color:#9fd3a0', `Fix: ${str(fix)}`));
+  const options: string[] = [];
+  if (Array.isArray(err.options)) {
+    const list = err.options.map(str).join(', ') || '(none)';
+    options.push(`${str(err.optionsLabel) || 'Valid options'}: ${list}.`);
+  }
+  if (err.didYouMean) options.push(`Did you mean '${str(err.didYouMean)}'?`);
+  if (options.length > 0) {
+    item.appendChild(devEl('div', 'margin-top:4px;color:#f5d77a', options.join(' ')));
+  }
+  const docs = str(err.docs);
+  if (/^https:\/\//.test(docs)) {
+    const link = devEl('a', 'display:inline-block;margin-top:4px;color:#8ab4ff', 'Docs');
+    link.setAttribute('href', docs);
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    item.appendChild(link);
+  }
+  if (err.stack) {
+    item.appendChild(
+      devEl(
+        'pre',
+        'margin:6px 0 0;padding:8px;background:#111;border-radius:4px;overflow:auto;' +
+          'font:12px/1.4 ui-monospace,monospace;color:#bbb;white-space:pre',
+        str(err.stack)
+      )
+    );
+  }
+  const list = devOverlayList();
+  list.insertBefore(item, list.firstChild);
+  while (list.children.length > DEV_OVERLAY_MAX) list.lastElementChild?.remove();
+}
+
 class LiveTSConnector {
   private ws: WebSocket | null = null;
   private reconnectAttempts = 0;
@@ -644,8 +779,9 @@ class LiveTSConnector {
   private nextRef = 0;
   private pending: Map<number, PendingEvent> = new Map();
   private loadingCounts: Map<Element, number> = new Map();
-  private debounceTimers: WeakMap<Element, number> = new WeakMap();
-  private throttleState: WeakMap<Element, { last: number; timer: number | null }> = new WeakMap();
+  private debounceTimers: WeakMap<Element, Map<string, number>> = new WeakMap();
+  private throttleState: WeakMap<Element, Map<string, { last: number; timer: number | null }>> =
+    new WeakMap();
 
   constructor() {
     startHooks(json => this.sendHookFrame(json));
@@ -809,6 +945,9 @@ class LiveTSConnector {
       case 'n':
         this.onNavigateFrame(frame[1]);
         break;
+      case 'x':
+        showDevError(frame[1]);
+        break;
       default:
         console.warn('LiveTS: unknown server frame', frame[0]);
     }
@@ -837,73 +976,82 @@ class LiveTSConnector {
 
   // ----- Outgoing events -----
 
+  /**
+   * Two document listeners per delegated event: one in the capture phase for
+   * `.capture` bindings (they fire before the event reaches the target), one
+   * in the bubble phase for the others. See planDispatch in bindings.ts.
+   */
   private setupEventDelegation(): void {
-    for (const type of DELEGATED_EVENTS) {
-      document.addEventListener(type, e => this.handleEvent(e));
+    for (const domType of Object.keys(DELEGATED_EVENTS)) {
+      document.addEventListener(domType, e => this.handleEvent(e, true), true);
+      document.addEventListener(domType, e => this.handleEvent(e, false));
     }
   }
 
-  /** Finds the closest element (from the event target up) bound to this event type. */
-  private findBinding(start: Element | null, type: string): [Element, Binding] | null {
-    for (let el = start; el; el = el.parentElement) {
-      for (const attr of Array.from(el.attributes)) {
-        const match = EVENT_ATTR.exec(attr.name);
-        if (match && match[1] === type) {
-          return [
-            el,
-            {
-              attrName: attr.name,
-              handler: attr.value,
-              modifiers: new Set(match[2]!.split('.').filter(Boolean))
-            }
-          ];
-        }
+  private handleEvent(event: Event, capturePhase: boolean): void {
+    if (!capturePhase && event.type === 'change') this.maybeUpload(event.target);
+
+    const type = DELEGATED_EVENTS[event.type];
+    if (!type) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const plan = planDispatch(target, type, event as EventLike, TARGET_ONLY_EVENTS.has(type));
+    for (const { element, binding } of plan) {
+      if (binding.modifiers.has('capture') !== capturePhase) continue;
+      this.fireBinding(event, type, element, binding);
+      if (binding.modifiers.has('stop')) {
+        // Like stopPropagation() in a DOM listener of this phase: a capture
+        // binding keeps the event from reaching the elements inside it
+        // (bubble bindings included); a bubble binding keeps it from window.
+        event.stopPropagation();
+        return;
       }
     }
-    return null;
   }
 
-  private handleEvent(event: Event): void {
-    if (event.type === 'change') this.maybeUpload(event.target);
-
-    const found = this.findBinding(event.target as Element | null, event.type);
-    if (!found) return;
-    const [element, binding] = found;
-
+  private fireBinding(event: Event, type: string, element: Element, binding: Binding): void {
     const componentElement = element.closest<HTMLElement>('[data-livets-id]');
     const componentId = componentElement?.dataset.livetsId;
     if (!binding.handler || !componentId) return;
 
-    if (event.type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
-    if (binding.modifiers.has('stop')) event.stopPropagation();
+    if (type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
     if (binding.modifiers.has('once')) element.removeAttribute(binding.attrName);
 
-    const submitter = event.type === 'submit' ? ((event as SubmitEvent).submitter ?? null) : null;
+    const submitter = type === 'submit' ? ((event as SubmitEvent).submitter ?? null) : null;
     const root = componentElement as HTMLElement;
-    const fire = () => this.sendEvent(element, root, binding.handler, submitter);
+    const meta = eventMeta(event);
+    const fire = () => this.sendEvent(element, root, binding.handler, submitter, meta);
 
-    if (event.type === 'input') {
+    if (type === 'input') {
       const debounce = msAttr(element, 'ts-debounce');
       if (debounce !== null) {
-        window.clearTimeout(this.debounceTimers.get(element));
-        this.debounceTimers.set(element, window.setTimeout(fire, debounce));
+        const timers = this.timersFor(this.debounceTimers, element);
+        window.clearTimeout(timers.get(binding.attrName));
+        timers.set(binding.attrName, window.setTimeout(fire, debounce));
         return;
       }
       const throttle = msAttr(element, 'ts-throttle');
       if (throttle !== null) {
-        this.throttle(element, throttle, fire);
+        this.throttle(element, binding.attrName, throttle, fire);
         return;
       }
     }
     fire();
   }
 
+  /** Per-element, per-binding state (one element may carry several bindings). */
+  private timersFor<T>(map: WeakMap<Element, Map<string, T>>, element: Element): Map<string, T> {
+    let timers = map.get(element);
+    if (!timers) map.set(element, (timers = new Map()));
+    return timers;
+  }
+
   /** Leading + trailing throttle: at most one send per `ms` for this element. */
-  private throttle(element: Element, ms: number, fire: () => void): void {
-    let state = this.throttleState.get(element);
+  private throttle(element: Element, attrName: string, ms: number, fire: () => void): void {
+    const states = this.timersFor(this.throttleState, element);
+    let state = states.get(attrName);
     if (!state) {
       state = { last: -Infinity, timer: null };
-      this.throttleState.set(element, state);
+      states.set(attrName, state);
     }
     const now = Date.now();
     if (now - state.last >= ms && state.timer === null) {
@@ -928,7 +1076,8 @@ class LiveTSConnector {
     element: Element,
     root: HTMLElement,
     handler: string,
-    submitter: HTMLElement | null
+    submitter: HTMLElement | null,
+    meta?: EventMeta
   ): void {
     const componentId = root.dataset.livetsId;
     if (!componentId || !root.isConnected) return;
@@ -941,7 +1090,9 @@ class LiveTSConnector {
       typeof input.value === 'string' ? input.value : '',
       input.checked === true,
       element.tagName.toLowerCase(),
-      ref
+      ref,
+      // Only keyboard events carry meta, so other frames stay readable by older servers.
+      ...(meta ? [meta] : [])
     ]);
     if (sent) this.beginEvent(ref, element, root, submitter);
   }
