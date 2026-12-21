@@ -9,7 +9,8 @@ import { defineConfig, devices } from '@playwright/test';
  *
  * Prerequisite: `npm run build` at the repo root (native module, core, client).
  */
-const PORT = 3000;
+// E2E_PORT lets several checkouts run the suite at once (WS broker uses PORT+1).
+const PORT = Number(process.env.E2E_PORT ?? 3000);
 const isCI = !!process.env.CI;
 
 export default defineConfig({
@@ -46,8 +47,10 @@ export default defineConfig({
 
   webServer: {
     command: 'npm run dev',
+    env: { PORT: String(PORT) },
     url: `http://localhost:${PORT}/api/status`,
-    reuseExistingServer: !isCI,
+    // Only reuse a server on the default port: with E2E_PORT set, always boot our own.
+    reuseExistingServer: !isCI && !process.env.E2E_PORT,
     timeout: 60_000,
     stdout: 'ignore',
     stderr: 'pipe'

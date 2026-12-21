@@ -8,7 +8,8 @@ import { serve } from '@hono/node-server';
 // Create your own Hono app
 const app = new Hono();
 // Create LiveTSServer with your Hono app
-const server = new LiveTSServer({ app });
+const PORT = Number(process.env.PORT ?? 3000);
+const server = new LiveTSServer({ app, port: PORT });
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -27,8 +28,8 @@ server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' 
 // Start the Hono server
 serve({
   fetch: app.fetch,
-  port: 3000,
+  port: PORT,
   hostname: 'localhost'
 });
 
-console.log('🚀 Simple counter running on http://localhost:3000');
+console.log(`🚀 Simple counter running on http://localhost:${PORT}`);
