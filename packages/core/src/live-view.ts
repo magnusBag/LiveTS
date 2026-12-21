@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from 'crypto';
-import { escapeHtml } from './utils';
+import { escapeHtml, html, raw, type Html } from './utils';
 import { getDecoratedEventMethod } from './decorators';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import {
@@ -37,6 +37,47 @@ const RESERVED_EVENT_NAMES = new Set([
 ]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
+/** Upper bound for a child-scoped event name (`@path/to/child:event`). */
+const MAX_SCOPED_EVENT_LENGTH = 1024;
+
+/** Marks a persisted snapshot that also holds children's state. */
+const TREE_MARKER = '$livetsTree';
+
+/**
+ * `ts-on:<type>[.modifiers]="value"` in rendered markup (either quote style).
+ * Used to scope a child's event handlers to that child.
+ */
+const EVENT_ATTR_VALUE = /(\sts-on:[a-z]+(?:\.[a-z]+)*\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+
+/** The opening tag of a render's root element, after optional whitespace. */
+const ROOT_TAG = /^(\s*)<(\w+)([^>]*)>/;
+
+let slotNonceCounter = 0;
+
+/** Identity of a stateful child among its parent's children (see LiveView#child). */
+export interface ChildKey {
+  /** Unique among the direct children of one parent; reused across renders. */
+  id: string | number;
+}
+
+/**
+ * What a slot can hold: an `html` fragment (inserted as-is) or a plain value
+ * (escaped, like any `html` interpolation). `null`/`undefined`/`false` = empty.
+ */
+export type SlotContent = Html | string | number | null | undefined | false;
+
+/** Slot contents passed to `this.child(...)`, keyed by slot name. */
+export type Slots<S extends string = 'default'> = Partial<Record<S, SlotContent>>;
+
+/** A LiveComponent subclass, as passed to `this.child(...)`. */
+export type LiveComponentClass<P extends object, S extends string> = new (
+  props: P & ChildKey
+) => LiveComponent<P, S>;
+
+interface ChildEntry {
+  Component: LiveComponentClass<any, any>;
+  instance: LiveComponent<any, any>;
+}
 
 /**
  * What a component needs from the server that renders it (internal; set by
@@ -67,6 +108,15 @@ export abstract class LiveView {
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Composition (stateful children, see child()) -----
+  // encoded child id -> child, kept across renders
+  private _children: Map<string, ChildEntry> = new Map();
+  // ids rendered by the render() currently running; undefined outside render()
+  private _seenChildren?: Set<string>;
+  // path of this component from the root ('' for a root LiveView)
+  private _childPath = '';
+  // children's snapshots restored with a persisted root, applied on creation
+  private _pendingChildSnapshots?: Record<string, unknown>;
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -173,6 +223,9 @@ export abstract class LiveView {
   private resolveEventHandler(
     event: string
   ): ((payload: EventPayload) => void | Promise<void>) | undefined {
+    if (typeof event === 'string' && event.startsWith('@')) {
+      return this.resolveChildEventHandler(event);
+    }
     if (!LiveView.isAllowedEventName(event)) {
       return undefined;
     }
@@ -201,6 +254,29 @@ export abstract class LiveView {
     return payload => method.call(this, payload);
   }
 
+  /**
+   * Resolves `@<path>:<event>`, the name a child's `ts-on:` attributes are
+   * rendered with: `<path>` is the child ids from this (root) component,
+   * joined with '/'. The child's own allowlist applies to `<event>`.
+   */
+  private resolveChildEventHandler(
+    event: string
+  ): ((payload: EventPayload) => void | Promise<void>) | undefined {
+    if (event.length > MAX_SCOPED_EVENT_LENGTH) return undefined;
+    const colon = event.indexOf(':');
+    if (colon < 2) return undefined;
+    const name = event.slice(colon + 1);
+    if (name.startsWith('@')) return undefined;
+    let children = this._children;
+    let target: LiveView | undefined;
+    for (const segment of event.slice(1, colon).split('/')) {
+      target = children.get(segment)?.instance;
+      if (!target) return undefined;
+      children = target._children;
+    }
+    return target?.resolveEventHandler(name);
+  }
+
   private static isAllowedEventName(name: unknown): name is string {
     return (
       typeof name === 'string' &&
@@ -208,7 +284,8 @@ export abstract class LiveView {
       name.length <= MAX_EVENT_NAME_LENGTH &&
       !name.startsWith('_') &&
       !RESERVED_EVENT_NAMES.has(name) &&
-      !(name in LiveView.prototype)
+      !(name in LiveView.prototype) &&
+      !(name in LiveComponent.prototype)
     );
   }
 
@@ -270,8 +347,13 @@ export abstract class LiveView {
 
   /** Returns and clears the navigation requested by the last handler (internal use). */
   _takeNavigation(): NavigateFrame | undefined {
-    const nav = this.pendingNavigation;
+    let nav = this.pendingNavigation;
     this.pendingNavigation = undefined;
+    // navigate()/redirect() called by a child is sent by its root
+    for (const { instance } of this._children.values()) {
+      const childNav = instance._takeNavigation();
+      nav ??= childNav;
+    }
     return nav;
   }
 
@@ -387,7 +469,14 @@ export abstract class LiveView {
 
   /** Number of live managed timers and subscriptions (diagnostics; internal). */
   _resourceCounts(): { timers: number; subscriptions: number } {
-    return { timers: this._timers.size, subscriptions: this._subscriptions.size };
+    let timers = this._timers.size;
+    let subscriptions = this._subscriptions.size;
+    for (const { instance } of this._children.values()) {
+      const counts = instance._resourceCounts();
+      timers += counts.timers;
+      subscriptions += counts.subscriptions;
+    }
+    return { timers, subscriptions };
   }
 
   /** Connects the component to the server that renders it (internal use). */
@@ -398,6 +487,9 @@ export abstract class LiveView {
   /** Clears every managed timer and subscription; idempotent (internal use). */
   _disposeResources(): void {
     this._disposed = true;
+    for (const { instance } of this._children.values()) {
+      instance._disposeResources();
+    }
     for (const handle of this._timers) {
       clearTimeout(handle);
       clearInterval(handle);
@@ -507,6 +599,7 @@ export abstract class LiveView {
    * Unmounts the component (internal use)
    */
   async _unmount(): Promise<void> {
+    await this.unmountChildren();
     if (!this.metadata.mounted) {
       this._disposeResources();
       return;
@@ -539,7 +632,7 @@ export abstract class LiveView {
     try {
       // Patches address elements by child-index path from the root, so no
       // per-element selector attributes are injected.
-      return this.wrapWithComponentId(String(this.render()));
+      return this.wrapWithComponentId(this._renderTracked());
     } catch (error) {
       console.error(`Error rendering component ${this.componentId}:`, error);
       throw error;
@@ -602,12 +695,42 @@ export abstract class LiveView {
 
   /** JSON of serializeState() (internal use, called by the server). */
   _snapshotState(): string {
-    return JSON.stringify(this.serializeState());
+    return JSON.stringify(this.snapshotTree());
   }
 
   /** Applies a JSON snapshot (internal use, called by the server). */
   _restoreState(json: string): void {
-    this.restoreState(JSON.parse(json));
+    this.restoreTree(JSON.parse(json));
+  }
+
+  /**
+   * serializeState(), plus the children's snapshots (by id) when there are
+   * children. Without children the format is exactly serializeState().
+   */
+  private snapshotTree(): unknown {
+    const state = this.serializeState();
+    if (this._children.size === 0) return state;
+    const children: Record<string, unknown> = {};
+    for (const [key, { instance }] of this._children) {
+      children[key] = instance.snapshotTree();
+    }
+    return { [TREE_MARKER]: 1, state, children };
+  }
+
+  private restoreTree(saved: unknown): void {
+    const tree = saved as { [TREE_MARKER]?: unknown; state?: unknown; children?: unknown } | null;
+    if (
+      tree &&
+      typeof tree === 'object' &&
+      tree[TREE_MARKER] === 1 &&
+      tree.children &&
+      typeof tree.children === 'object'
+    ) {
+      this.restoreState(tree.state);
+      this._pendingChildSnapshots = { ...(tree.children as Record<string, unknown>) };
+      return;
+    }
+    this.restoreState(saved);
   }
 
   /**
@@ -631,19 +754,283 @@ export abstract class LiveView {
     if (this.joinToken) {
       attrs += ` data-livets-token="${escapeHtml(this.joinToken)}"`;
     }
-
-    // Handle leading whitespace by finding the first tag
-    const rootTag = /^(\s*)<(\w+)([^>]*)>/;
-    if (!rootTag.test(html)) {
-      return `<div${attrs}>${html}</div>`;
-    }
-    // Function replacer so '$' sequences in values are never interpreted
-    return html.replace(rootTag, (_m, ws, tag, rest: string) =>
-      rest.endsWith('/')
-        ? `${ws}<${tag}${rest.slice(0, -1)}${attrs} />`
-        : `${ws}<${tag}${rest}${attrs}>`
-    );
+    return addRootAttributes(html, () => attrs);
   }
+
+  // ===== Composition: stateful children =====
+
+  /**
+   * Renders a stateful child component. Call it in `render()`:
+   *
+   *   ${this.state.todos.map(t =>
+   *     this.child(TodoItem, { id: t.id, todo: t, onRemove: id => this.remove(id) })
+   *   )}
+   *
+   * - `props.id` is required and unique among this component's children. The
+   *   same id on the next render reuses the instance (its state survives) with
+   *   the new props; an id no longer rendered is unmounted after the render.
+   * - Events flow up through callback props (`onRemove` above).
+   * - `slots` fills the child's `this.slot()` (`default`) and named slots;
+   *   `ts-on:` handlers in slot content belong to this component.
+   */
+  protected child<P extends object, S extends string = 'default'>(
+    Component: LiveComponentClass<P, S>,
+    props: P & ChildKey,
+    slots?: Slots<S>
+  ): Html {
+    const seen = this._seenChildren;
+    if (!seen) {
+      throw new Error('child() can only be called while render() runs');
+    }
+    if (typeof Component !== 'function' || !(Component.prototype instanceof LiveComponent)) {
+      throw new Error('child() takes a class that extends LiveComponent');
+    }
+    const id = (props as Partial<ChildKey> | undefined)?.id;
+    if ((typeof id !== 'string' && typeof id !== 'number') || String(id) === '') {
+      throw new Error(`child(${Component.name}) needs a non-empty string or number \`id\` prop`);
+    }
+    // URI-encoded, and no quotes, so it is safe in paths and attribute values
+    const key = encodeURIComponent(String(id)).replace(/'/g, '%27');
+    if (seen.has(key)) {
+      throw new Error(
+        `Duplicate child id ${JSON.stringify(String(id))} in ${this.constructor.name}.render()`
+      );
+    }
+    seen.add(key);
+
+    let entry = this._children.get(key);
+    if (entry && entry.Component !== Component) {
+      // Same id, different class: a different component
+      this._children.delete(key);
+      LiveView.unmountChild(entry.instance);
+      entry = undefined;
+    }
+    if (entry) {
+      entry.instance._setChildProps(props);
+    } else {
+      const instance = new Component(props);
+      instance._attachToParent(this, this._childPath ? `${this._childPath}/${key}` : key);
+      const snapshot = this._pendingChildSnapshots?.[key];
+      if (this._pendingChildSnapshots) delete this._pendingChildSnapshots[key];
+      instance._mountAsChild(snapshot);
+      entry = { Component, instance };
+      this._children.set(key, entry);
+    }
+    return raw(entry.instance._renderAsChild(slots ?? {}));
+  }
+
+  /**
+   * Runs render() while tracking which children it renders, then unmounts
+   * the children it no longer renders. Nothing is unmounted if render throws
+   * (internal use).
+   */
+  _renderTracked(): string {
+    const seen = new Set<string>();
+    const outer = this._seenChildren;
+    this._seenChildren = seen;
+    let out: string;
+    try {
+      out = String(this.render());
+    } finally {
+      this._seenChildren = outer;
+    }
+    for (const [key, { instance }] of this._children) {
+      if (!seen.has(key)) {
+        this._children.delete(key);
+        LiveView.unmountChild(instance);
+      }
+    }
+    // Snapshots of children the first render did not re-create are stale
+    this._pendingChildSnapshots = undefined;
+    return out;
+  }
+
+  /** Path of this component from its root ('' for a root LiveView; internal). */
+  _getChildPath(): string {
+    return this._childPath;
+  }
+
+  /** Wires a new child to its parent (internal, called by child()). */
+  _attachToParent(parent: LiveView, path: string): void {
+    this._childPath = path;
+    // setState in the child re-renders the root (through each ancestor's host)
+    this._attachHost({
+      requestRender: () => parent._host?.requestRender(parent.componentId),
+      get pubsub(): PubSubAdapter {
+        return parent.requireHost('subscribe').pubsub;
+      }
+    });
+    this._setHookPushSink((name, payload) => parent.pushEvent(name, payload));
+  }
+
+  private async unmountChildren(): Promise<void> {
+    const children = [...this._children.values()];
+    this._children.clear();
+    for (const { instance } of children) {
+      try {
+        await instance._unmount();
+      } catch (error) {
+        console.error(`Error unmounting child component ${instance.componentId}:`, error);
+      }
+    }
+  }
+
+  private static unmountChild(instance: LiveView): void {
+    void instance._unmount().catch(error => {
+      console.error(`Error unmounting child component ${instance.componentId}:`, error);
+    });
+  }
+}
+
+/**
+ * A stateful child component, rendered by a parent with `this.child(...)`.
+ * It has its own state, `@Event()` handlers, timers and subscriptions, and
+ * lives (in the same process and render) as long as its parent keeps
+ * rendering its `id`. `P` types its props, `S` names its slots.
+ *
+ *   class TodoItem extends LiveComponent<{ todo: Todo; onRemove: (id: string) => void }> {
+ *     mount() { this.setState({ editing: false }); }
+ *     render() {
+ *       return html`<li>${this.props.todo.text}<button ts-on:click="remove">×</button></li>`;
+ *     }
+ *     @Event() remove() { this.props.onRemove(this.props.todo.id); }
+ *   }
+ *
+ * See docs/design/composition.md.
+ */
+export abstract class LiveComponent<
+  P extends object = object,
+  S extends string = 'default'
+> extends LiveView {
+  /** The props from the parent's latest render (replaced on every render). */
+  declare protected props: Readonly<P & ChildKey>;
+  // Type-only markers so child() can infer P and S from the class
+  declare readonly __livetsProps?: P;
+  declare readonly __livetsSlots?: S;
+  private _slotContent?: Slots<S>;
+  private _slotNonce = 0;
+  private _slotNames: string[] = [];
+
+  constructor(props: P & ChildKey) {
+    super(props as unknown as ComponentProps);
+    if (!props || typeof props !== 'object') {
+      throw new Error(`${new.target.name} needs props with an \`id\``);
+    }
+  }
+
+  /**
+   * Called once, synchronously, when the parent first renders this child's
+   * id. `this.props` is already set, so seed local state from it here. It
+   * must not be async: load data in the parent and pass it down.
+   */
+  mount(): void {}
+
+  /**
+   * The content the parent passed for slot `name` (default: `'default'`), or
+   * an empty string. Handlers (`ts-on:`) in it belong to the parent.
+   */
+  protected slot(name: S = 'default' as S): Html {
+    if (!this._slotContent) return raw('');
+    let index = this._slotNames.indexOf(name);
+    if (index === -1) index = this._slotNames.push(name) - 1;
+    return raw(`<!--livets-slot:${this._slotNonce}:${index}-->`);
+  }
+
+  /** True if the parent passed non-empty content for slot `name`. */
+  protected hasSlot(name: S = 'default' as S): boolean {
+    const value = this._slotContent?.[name];
+    return value !== undefined && value !== null && value !== false && String(value) !== '';
+  }
+
+  /** Replaces the props on a re-render by the parent (internal use). */
+  _setChildProps(props: P & ChildKey): void {
+    this.props = props;
+  }
+
+  /** Mounts the child synchronously, inside its parent's render (internal use). */
+  _mountAsChild(snapshot: unknown): void {
+    let result: unknown;
+    try {
+      result = this.mount();
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        (result as Promise<void>).then(undefined, () => {});
+        throw new Error(
+          `${this.constructor.name}.mount() must be synchronous: load data in the parent and pass it as props`
+        );
+      }
+      if (snapshot !== undefined) this._restoreState(JSON.stringify(snapshot));
+    } catch (error) {
+      this._disposeResources();
+      throw error;
+    }
+    this.metadata.mounted = true;
+  }
+
+  /**
+   * Renders the child for its parent's markup (internal use): scopes its
+   * `ts-on:` handlers to it, then fills its slots (whose handlers stay with
+   * the parent) and marks its root element.
+   */
+  _renderAsChild(slots: Slots<S>): string {
+    const path = this._getChildPath();
+    const nonce = ++slotNonceCounter;
+    const outerContent = this._slotContent;
+    const outerNonce = this._slotNonce;
+    this._slotContent = slots;
+    this._slotNonce = nonce;
+    this._slotNames = [];
+    let out: string;
+    try {
+      out = this.renderOwn();
+    } finally {
+      this._slotContent = outerContent;
+      this._slotNonce = outerNonce;
+    }
+    out = out.replace(EVENT_ATTR_VALUE, (match, prefix: string, dq?: string, sq?: string) => {
+      const value = dq ?? sq ?? '';
+      // '' is not a handler; '@...' was already scoped by a nested child
+      if (value === '' || value.startsWith('@')) return match;
+      const quote = dq !== undefined ? '"' : "'";
+      return `${prefix}${quote}@${path}:${value}${quote}`;
+    });
+    const names = this._slotNames;
+    out = out.replace(
+      new RegExp(`<!--livets-slot:${nonce}:(\\d+)-->`, 'g'),
+      (_m, index: string) => {
+        const name = names[Number(index)] as S;
+        return String(html`${slots[name]}`);
+      }
+    );
+    return addRootAttributes(out, rest => {
+      let attrs = ` data-livets-child="${escapeHtml(path)}"`;
+      if (!/\sts-key\s*=/.test(rest)) attrs += ` ts-key="${escapeHtml(path)}"`;
+      return attrs;
+    });
+  }
+
+  private renderOwn(): string {
+    if (!this.isMounted()) {
+      throw new Error(`Cannot render unmounted child component ${this.getComponentId()}`);
+    }
+    return this._renderTracked();
+  }
+}
+
+/**
+ * Adds attributes to the first element of `markup`, or wraps it in a `<div>`
+ * if it does not start with an element. `attrs` gets the root tag's
+ * existing attribute text.
+ */
+function addRootAttributes(markup: string, attrs: (existing: string) => string): string {
+  if (!ROOT_TAG.test(markup)) {
+    return `<div${attrs('')}>${markup}</div>`;
+  }
+  // Function replacer so '$' sequences in values are never interpreted
+  return markup.replace(ROOT_TAG, (_m, ws, tag, rest: string) =>
+    rest.endsWith('/')
+      ? `${ws}<${tag}${rest.slice(0, -1)}${attrs(rest)} />`
+      : `${ws}<${tag}${rest}${attrs(rest)}>`
+  );
 }
 
 /**

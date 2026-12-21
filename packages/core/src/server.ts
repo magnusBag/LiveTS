@@ -7,7 +7,7 @@ import { readFileSync } from 'fs';
 import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { LiveView, type LiveViewHost } from './live-view';
+import { LiveView, LiveComponent, type LiveViewHost } from './live-view';
 import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
 import { renderLayout } from './renderer';
 import {
@@ -183,6 +183,11 @@ export class LiveTSServer {
     ComponentClass: new (props?: ComponentProps) => T,
     options?: RenderOptions
   ): void {
+    if (ComponentClass.prototype instanceof LiveComponent) {
+      throw new Error(
+        `${ComponentClass.name} is a LiveComponent: render it from a LiveView with this.child(...), not as a route`
+      );
+    }
     this.components.set(path, ComponentClass);
 
     this.app.get(path, async c => {

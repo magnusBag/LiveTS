@@ -5,8 +5,8 @@
  * including the LiveView base class, server setup, and utilities.
  */
 
-export { LiveView } from './live-view';
-export type { TimerHandle } from './live-view';
+export { LiveView, LiveComponent } from './live-view';
+export type { TimerHandle, ChildKey, SlotContent, Slots, LiveComponentClass } from './live-view';
 export * from './pubsub';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';
