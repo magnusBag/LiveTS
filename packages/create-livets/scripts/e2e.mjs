@@ -156,6 +156,10 @@ async function smoke(template, cwd, command, args, port) {
     console.error(output);
     throw err;
   } finally {
+    const exited =
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise(resolve => child.once('exit', resolve));
     try {
       if (child.exitCode === null) {
         if (process.platform === 'win32') child.kill();
@@ -164,6 +168,9 @@ async function smoke(template, cwd, command, args, port) {
     } catch {
       // already gone
     }
+    // Wait for the server to finish shutting down (it drains and flushes its
+    // session traces) before the next step or the cleanup touches its files
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 15_000))]);
   }
 }
 
