@@ -1,7 +1,7 @@
 {
   "name": "@magnusbag/livets-testing",
   "version": "0.1.4",
-  "description": "Test LiveTS components without a browser: mount, send events, inspect HTML, patches and hook pushes",
+  "description": "Test LiveTS components without a browser: mount, send events, inspect HTML, patches and hook pushes; replay recorded sessions",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "repository": {
@@ -26,7 +26,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && chmod +x dist/cli.js",
     "build:watch": "tsc --watch",
     "clean": "rm -rf dist",
     "test": "tsx --test src/__tests__/*.test.ts"
@@ -38,5 +38,8 @@
     "@magnusbag/livets-core": "*",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
+  },
+  "bin": {
+    "livets": "dist/cli.js"
   }
 }

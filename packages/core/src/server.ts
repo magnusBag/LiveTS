@@ -44,6 +44,14 @@ import {
 import { ComponentTaskQueue } from './component-queue';
 import { RustBroker, createRustEngine, buildPatchFrame } from './native';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
+import {
+  TraceRecorder,
+  isProduction,
+  resolveRecordOptions,
+  type ComponentTrace,
+  type MountRecord
+} from './trace';
+import { installNondeterminismGuard, runInComponentScope } from './event-context';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
@@ -106,6 +114,8 @@ export class LiveTSServer {
   private draining = false;
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
+  // ----- Session recording (see docs/design/session-replay.md) -----
+  private readonly recorder?: TraceRecorder;
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -121,6 +131,10 @@ export class LiveTSServer {
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    const record = resolveRecordOptions(options.record);
+    if (record) this.recorder = new TraceRecorder(record);
+    // Warn about Date.now()/new Date()/Math.random() in component code
+    if (!isProduction()) installNondeterminismGuard();
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
       pubsub: this.pubsub
@@ -184,18 +198,28 @@ export class LiveTSServer {
         component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
         this.attachHookPushSink(component);
         component._attachHost(this.liveViewHost);
+        const trace = this.startTrace(component, path);
+        const seq = trace?.begin({ t: 'mount', props });
 
-        // Mount the component
-        await component._mount();
-
-        // Render the component
         let html: string;
         try {
-          html = component._render();
+          // Mount the component
+          await component._mount();
+
+          // Render the component
+          try {
+            html = component._render();
+          } catch (e) {
+            await component._unmount().catch(() => {});
+            throw e;
+          }
         } catch (e) {
-          await component._unmount().catch(() => {});
+          this.traceFailed(trace, seq, e);
+          if (trace) void this.recorder!.finish(componentId);
           throw e;
         }
+        trace?.end();
+        trace?.check(seq!, html);
 
         // Store active component; reap it if no client joins it in time
         this.activeComponents.set(componentId, component);
@@ -247,6 +271,7 @@ export class LiveTSServer {
     for (const componentId of [...this.activeComponents.keys()]) {
       await this.destroyComponent(componentId);
     }
+    await this.recorder?.flushAll();
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
     this.componentConnection.clear();
@@ -708,16 +733,29 @@ export class LiveTSServer {
     component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
     this.attachHookPushSink(component);
     component._attachHost(this.liveViewHost);
-    await component._mount();
+    const trace = this.startTrace(component, route);
+    const mountRecord: Omit<MountRecord, 'seq' | 'ts'> = { t: 'mount', props };
+    const seq = trace?.begin(mountRecord);
 
     let html: string;
     try {
-      await this.restoreState(component, ComponentClass);
-      html = component._render();
+      await component._mount();
+      try {
+        const restored = await this.restoreState(component, ComponentClass);
+        // Replay applies the same persisted state before the first render
+        if (restored !== undefined) mountRecord.restore = restored;
+        html = component._render();
+      } catch (e) {
+        await component._unmount().catch(() => {});
+        throw e;
+      }
     } catch (e) {
-      await component._unmount().catch(() => {});
+      this.traceFailed(trace, seq, e);
+      if (trace) void this.recorder!.finish(componentId);
       throw e;
     }
+    trace?.end();
+    trace?.check(seq!, html);
 
     // Defensive: a drain started (or the id appeared) while we were mounting
     if (this.activeComponents.has(componentId) || this.draining) {
@@ -743,10 +781,11 @@ export class LiveTSServer {
     return true;
   }
 
+  /** Applies persisted state, if any; returns the JSON it applied. */
   private async restoreState(
     component: AnyLiveView,
     ComponentClass: ComponentClass
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     if (!this.stateStore || ComponentClass.persist !== true) return;
     const key = STATE_KEY_PREFIX + component.getComponentId();
     let saved: string | undefined;
@@ -759,9 +798,11 @@ export class LiveTSServer {
     if (saved === undefined) return;
     try {
       component._restoreState(saved);
+      return saved;
     } catch (e) {
       console.warn(`Discarding unreadable persisted state for ${key}:`, e);
       await this.stateStore.delete(key).catch(() => {});
+      return undefined;
     }
   }
 
@@ -828,6 +869,22 @@ export class LiveTSServer {
         c.req.param('name') ?? ''
       )
     );
+
+    // Session traces (dev): GET /livets/trace/:componentId with the join token
+    if (this.recorder?.options.http) {
+      this.app.get(LiveTSServer.TRACE_PATH + '/:componentId', async c => {
+        const componentId = c.req.param('componentId') ?? '';
+        const token = c.req.header('x-livets-token') ?? c.req.query('token');
+        if (!this.isValidComponentToken(componentId, token)) {
+          return c.json({ error: 'Forbidden' }, 403);
+        }
+        const text = await this.exportTrace(componentId);
+        if (text === undefined) return c.json({ error: 'No trace for this component' }, 404);
+        c.header('Cache-Control', 'no-store');
+        c.header('Content-Disposition', `attachment; filename="${componentId}.jsonl"`);
+        return c.body(text, 200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+      });
+    }
 
     // LiveTS connector script - serve the built client
     this.app.get('/livets/connector.js', c => {
@@ -985,6 +1042,13 @@ export class LiveTSServer {
 
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
+    // Only events that reach a handler are inputs worth replaying
+    const trace = this.recorder?.get(componentId);
+    const seq =
+      trace && component.canHandleEvent(eventName)
+        ? trace.begin({ t: 'event', name: eventName, payload })
+        : undefined;
+
     let newHtml: string;
     // setState inside the handler is covered by this render; no extra push
     this.componentsInEvent.add(componentId);
@@ -993,10 +1057,15 @@ export class LiveTSServer {
       newHtml = component._render();
     } catch (e) {
       console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
+      this.traceFailed(seq === undefined ? undefined : trace, seq, e);
       component._takeNavigation(); // a failed handler does not navigate
       return false;
     } finally {
       this.componentsInEvent.delete(componentId);
+    }
+    if (seq !== undefined) {
+      trace!.end();
+      trace!.check(seq, newHtml);
     }
 
     this.setCachedHtml(componentId, newHtml);
@@ -1020,6 +1089,7 @@ export class LiveTSServer {
   // ----- File uploads (see uploads.ts) -----
 
   static readonly UPLOAD_PATH = '/livets/upload';
+  static readonly TRACE_PATH = '/livets/trace';
   /** Per component; bounds temp disk use to this many × the upload's max body. */
   private static readonly MAX_CONCURRENT_UPLOADS = 4;
 
@@ -1092,17 +1162,30 @@ export class LiveTSServer {
         // handler, hook pushes after the patch, persisted state, navigation.
         await this.withHookPushBuffer(componentId, async () => {
           const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+          const trace = this.recorder?.get(componentId);
+          const seq = trace?.begin({
+            t: 'upload',
+            name,
+            files: files.map(f => ({ name: f.name, size: f.size, type: f.type }))
+          });
           let newHtml: string;
           this.componentsInEvent.add(componentId);
           try {
-            await Promise.resolve(component.handleUpload!(name, files));
+            await Promise.resolve(
+              runInComponentScope(component, 'upload', name, () =>
+                component.handleUpload!(name, files)
+              )
+            );
             newHtml = component._render();
           } catch (e) {
+            this.traceFailed(trace, seq, e);
             component._takeNavigation(); // a failed handler does not navigate
             throw e;
           } finally {
             this.componentsInEvent.delete(componentId);
           }
+          trace?.end();
+          trace?.check(seq!, newHtml);
           this.setCachedHtml(componentId, newHtml);
           const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
           if (message) this.send(connectionId, message);
@@ -1291,15 +1374,73 @@ export class LiveTSServer {
     }
 
     if (component) {
+      const trace = this.recorder?.get(componentId);
+      const seq = component.isMounted() ? trace?.begin({ t: 'unmount' }) : undefined;
       try {
         await component._unmount();
       } catch (e) {
         console.error(`Error unmounting component ${componentId}:`, e);
+        this.traceFailed(trace, seq, e);
       } finally {
         // Belt and braces: _unmount already does this, even when it throws
         component._disposeResources();
+        if (seq !== undefined) trace!.end();
+        await this.recorder?.finish(componentId);
       }
     }
+  }
+
+  // ===== Session recording =====
+
+  /** Starts recording a component that is about to mount (unless sampled out). */
+  private startTrace(component: AnyLiveView, route: string): ComponentTrace | undefined {
+    const trace = this.recorder?.start(component, {
+      component: component.constructor.name || 'LiveView',
+      route
+    });
+    component._setInputTap(trace);
+    return trace;
+  }
+
+  /** Records a failed step and tells the developer where the reproduction is. */
+  private traceFailed(
+    trace: ComponentTrace | undefined,
+    seq: number | undefined,
+    error: unknown
+  ): void {
+    if (!trace || seq === undefined) return;
+    trace.end();
+    trace.error(seq, error);
+    console.error(
+      `LiveTS: session trace of this component: ${trace.path} ` +
+        `(replay it with replay() from @magnusbag/livets-testing)`
+    );
+  }
+
+  /** Path of a component's session trace file, if it was recorded. */
+  getTracePath(componentId: string): string | undefined {
+    return this.recorder?.pathOf(componentId);
+  }
+
+  /**
+   * The JSONL session trace of a component (flushed first), or undefined if
+   * it was not recorded. Feed it to `replay()` from @magnusbag/livets-testing.
+   */
+  exportTrace(componentId: string): Promise<string | undefined> {
+    return this.recorder ? this.recorder.export(componentId) : Promise.resolve(undefined);
+  }
+
+  /** Adds a note to a component's trace (e.g. "user reported the bug here"). */
+  markTrace(componentId: string, note: string): boolean {
+    const trace = this.recorder?.get(componentId);
+    if (!trace) return false;
+    trace.mark(String(note).slice(0, 1000));
+    return true;
+  }
+
+  /** Writes every buffered trace record to disk. */
+  async flushTraces(): Promise<void> {
+    await this.recorder?.flushAll();
   }
 
   /**

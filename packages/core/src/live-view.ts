@@ -25,6 +25,7 @@ import type {
   ComponentId
 } from './types';
 import type { NavigateFrame } from './protocol';
+import { EventContext, runInComponentScope, type InputTap } from './event-context';
 
 /**
  * Names that can never be invoked as client events, regardless of how they are
@@ -119,6 +120,11 @@ export abstract class LiveView<
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Session recording / replay -----
+  private _inputTap?: InputTap;
+  private _ctx?: EventContext;
+  /** Managed timers created so far (their index in traces). */
+  private _timerCount = 0;
 
   constructor(props: Props = {} as Props) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -175,9 +181,11 @@ export abstract class LiveView<
 
     // Call updated lifecycle hook if it exists (only once mounted)
     if (this.metadata.mounted && this.updated) {
-      Promise.resolve(this.updated()).catch(error => {
-        console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
-      });
+      Promise.resolve(runInComponentScope(this, 'updated', undefined, () => this.updated!())).catch(
+        error => {
+          console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
+        }
+      );
     }
   }
 
@@ -186,6 +194,36 @@ export abstract class LiveView<
    */
   protected getState(): Readonly<State> {
     return Object.freeze({ ...this.state });
+  }
+
+  // ===== Deterministic context =====
+
+  /**
+   * Time, randomness and ids for handlers and `render()`: `this.ctx.now()`,
+   * `this.ctx.date()`, `this.ctx.random()`, `this.ctx.randomInt(min, max)`,
+   * `this.ctx.id()`. Recorded in session traces and fed back on replay, so a
+   * recorded bug reproduces exactly. Use them instead of `Date.now()`,
+   * `new Date()` and `Math.random()` (in development LiveTS warns when
+   * component code calls those directly).
+   */
+  protected get ctx(): EventContext {
+    if (!this._ctx) this._ctx = new EventContext(this);
+    return this._ctx;
+  }
+
+  /** Where `this.ctx` values come from (internal: recorder or replay). */
+  _setInputTap(tap: InputTap | undefined): void {
+    this._inputTap = tap;
+  }
+
+  /** @internal */
+  _getInputTap(): InputTap | undefined {
+    return this._inputTap;
+  }
+
+  /** The full state, for trace checksums (internal use). */
+  _getStateForTrace(): unknown {
+    return this.state;
   }
 
   // ===== Event Handling =====
@@ -295,7 +333,7 @@ export abstract class LiveView<
 
     const handler = this.eventHandlers.get(event);
     if (handler) {
-      return payload => handler(event, payload);
+      return payload => runInComponentScope(this, 'event', event, () => handler(event, payload));
     }
 
     let methodName = getDecoratedEventMethod(this, event);
@@ -314,7 +352,7 @@ export abstract class LiveView<
     if (typeof method !== 'function') {
       return undefined;
     }
-    return payload => method.call(this, payload);
+    return payload => runInComponentScope(this, 'event', event, () => method.call(this, payload));
   }
 
   private static isAllowedEventName(name: unknown): name is string {
@@ -419,9 +457,10 @@ export abstract class LiveView<
    */
   protected setTimeout(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
     if (!this.canAcquireResource('setTimeout')) return undefined;
+    const index = ++this._timerCount;
     const handle: TimerHandle = this.clock.setTimeout(() => {
       this._timers.delete(handle);
-      this.runGuarded('setTimeout callback', fn);
+      this.runGuarded('setTimeout callback', this.tapTimer(index, fn));
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -435,8 +474,9 @@ export abstract class LiveView<
    */
   protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
     if (!this.canAcquireResource('setInterval')) return undefined;
+    const index = ++this._timerCount;
     const handle: TimerHandle = this.clock.setInterval(() => {
-      this.runGuarded('setInterval callback', fn);
+      this.runGuarded('setInterval callback', this.tapTimer(index, fn));
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -461,7 +501,12 @@ export abstract class LiveView<
     const pubsub = this.requireHost('subscribe').pubsub;
     const guarded: PubSubHandler = (payload, t) => {
       if (this._disposed) return;
-      this.runGuarded(`pub/sub handler for '${t}'`, () => handler(payload, t));
+      const tap = this._inputTap;
+      const run = (): void | Promise<void> => handler(payload, t);
+      this.runGuarded(
+        `pub/sub handler for '${t}'`,
+        tap?.message ? () => tap.message!(t, payload, run) : run
+      );
     };
 
     const subscription: Promise<Unsubscribe | undefined> = Promise.resolve()
@@ -561,10 +606,18 @@ export abstract class LiveView<
     return this._host;
   }
 
+  /** Lets the input tap see a managed timer fire (session recording). */
+  private tapTimer(index: number, fn: () => void | Promise<void>): () => void | Promise<void> {
+    return () => {
+      const tap = this._inputTap;
+      return tap?.timer ? tap.timer(index, fn) : fn();
+    };
+  }
+
   private runGuarded(what: string, fn: () => void | Promise<void>): void {
     if (this._disposed) return;
     try {
-      const result = fn();
+      const result = runInComponentScope(this, what, undefined, fn);
       if (result && typeof (result as Promise<void>).catch === 'function') {
         (result as Promise<void>).catch(error => {
           console.error(`Error in ${what} of component ${this.componentId}:`, error);
@@ -616,7 +669,7 @@ export abstract class LiveView<
     }
 
     try {
-      await Promise.resolve(this.mount());
+      await Promise.resolve(runInComponentScope(this, 'mount', undefined, () => this.mount()));
       this.metadata.mounted = true;
     } catch (error) {
       // Timers/subscriptions started before the failure must not outlive it
@@ -638,7 +691,9 @@ export abstract class LiveView<
     try {
       // Call unmount lifecycle hook if it exists
       if (this.unmount) {
-        await Promise.resolve(this.unmount());
+        await Promise.resolve(
+          runInComponentScope(this, 'unmount', undefined, () => this.unmount!())
+        );
       }
 
       this.metadata.mounted = false;
@@ -662,7 +717,9 @@ export abstract class LiveView<
     try {
       // Patches address elements by child-index path from the root, so no
       // per-element selector attributes are injected.
-      return this.wrapWithComponentId(String(this.render()));
+      return this.wrapWithComponentId(
+        String(runInComponentScope(this, 'render', undefined, () => this.render()))
+      );
     } catch (error) {
       console.error(`Error rendering component ${this.componentId}:`, error);
       throw error;

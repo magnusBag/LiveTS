@@ -5,6 +5,7 @@
 import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { StateStore } from './state-store';
+import type { RecordOptions } from './trace';
 
 /**
  * State of a component that does not declare its own state type. Declare one
@@ -124,6 +125,17 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+
+  // ----- Session recording (docs/design/session-replay.md) -----
+
+  /**
+   * Records every component's inputs (mount props, events, timer fires,
+   * pub/sub messages, uploads, `this.ctx` values) to a JSONL trace per
+   * component, which `replay()` from @magnusbag/livets-testing runs again.
+   * Default: on outside production (`.livets/traces`), off in production.
+   * `false` turns it off; `LIVETS_RECORD=0|1` changes the default.
+   */
+  record?: false | RecordOptions;
 }
 
 export interface DrainOptions {

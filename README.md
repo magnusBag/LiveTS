@@ -16,6 +16,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
+- ⏪ **Session replay**: every session is a replayable trace; a bug report becomes a failing test
 - ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
 - 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
@@ -738,6 +739,66 @@ Options (third argument of `mount`): `pubsub` to share one adapter between
 views (two chat windows talking to each other), and `timers: 'real'` to use the
 global timers. See `examples/counter/src/__tests__/components.test.ts` for
 tests of every example component.
+
+## Session replay
+
+Component state lives on the server and every change to it goes through a
+handler, so LiveTS can record a session and run it again. Outside production,
+`LiveTSServer` writes one JSONL trace per component to `.livets/traces/`: mount
+props, every event with its payload, managed-timer fires, pub/sub messages,
+upload completions, and the values of `this.ctx.now()`, `this.ctx.random()` and
+`this.ctx.id()`. After each step it records a checksum of the state and the
+HTML (plus the state itself, to show a diff). Format, privacy and limits:
+[docs/design/session-replay.md](docs/design/session-replay.md).
+
+Take time, randomness and ids from `this.ctx` so replays are exact. In
+development LiveTS warns once per component when component code calls
+`Date.now()`, `new Date()` or `Math.random()` directly:
+
+```typescript
+@Event() roll() {
+  this.setState({ value: this.ctx.randomInt(1, 6), at: this.ctx.now(), id: this.ctx.id() });
+}
+```
+
+Get a trace with `server.exportTrace(componentId)`, `server.getTracePath(id)`,
+or (in development) `GET /livets/trace/<componentId>` with the component's join
+token in the `X-LiveTS-Token` header. When a handler throws, the server logs the
+path of the trace. Then replay it in Node:
+
+```typescript
+import { replay, toRegressionTest } from '@magnusbag/livets-testing';
+
+const result = await replay('.livets/traces/<id>.jsonl', { components: [CounterComponent] });
+if (!result.ok) console.log(result.divergence!.message);
+// Step 5 (event 'decrement'): state differs from the recording
+//   count: recorded -3, replay 1
+```
+
+`replay()` mounts the component through the same path as `mount()`, adopts the
+recorded component id, fires timers in the recorded order, delivers the
+recorded pub/sub messages and feeds `this.ctx` the recorded values. It stops at
+the first step whose state or HTML differs from the recording, or that throws
+when the recording did not (or the reverse), and reports the step and a diff.
+
+Once the bug is fixed, turn the trace into a test that pins the fixed behaviour:
+
+```bash
+npx tsx node_modules/.bin/livets trace to-test bug.jsonl \
+  --import src/counter-component.ts#CounterComponent --out src/__tests__/bug.test.ts
+npx tsx node_modules/.bin/livets trace replay bug.jsonl --import src/counter-component.ts
+npx livets trace show bug.jsonl   # list the steps
+```
+
+`toRegressionTest(trace, { importFrom, components })` does the same from code.
+
+Options (`new LiveTSServer({ record: { ... } })`): `dir`, `sample` (0..1 of
+components), `redact` (key names, default `password`, `token`, `secret`,
+`cookie`, `cvv` and similar, or a function), `snapshots` (`'hash'`, `'state'`
+default, `'full'` adds the HTML), `maxBytes` per trace (5 MB) and `maxFiles`
+(500). `record: false` or `LIVETS_RECORD=0` turns recording off; in production
+it is off unless you set `record` or `LIVETS_RECORD=1`. Recording costs about
+10 µs of server CPU per event (see the pull request's bench numbers).
 
 ## Performance
 

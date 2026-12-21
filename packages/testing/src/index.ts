@@ -22,7 +22,9 @@ import {
   type ComponentProps,
   type EventPayload,
   type LiveView,
+  type LiveViewClock,
   type LiveViewHost,
+  type UploadedFile,
   type LiveViewState,
   type NavigateFrame,
   type PubSubAdapter,
@@ -50,6 +52,11 @@ export interface MountOptions {
    * only run on `view.advanceTime(ms)`. 'real': they use the global timers.
    */
   timers?: 'fake' | 'real';
+  /**
+   * A clock of your own for the managed timers (overrides `timers`); replay()
+   * passes one that fires timers by number.
+   */
+  clock?: LiveViewClock;
 }
 
 type ComponentClass<T extends LiveView> = new (props?: ComponentProps) => T;
@@ -100,20 +107,23 @@ export class TestView<T extends LiveView = LiveView> {
     this.component = component;
     this.componentId = component.getComponentId();
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
-    if ((options.timers ?? 'fake') === 'fake') this.clock = new FakeClock();
+    let clock = options.clock;
+    if (!clock && (options.timers ?? 'fake') === 'fake') clock = new FakeClock();
+    if (clock instanceof FakeClock) this.clock = clock;
     const host: LiveViewHost = {
       requestRender: () => this.requestRender(),
       pubsub: this.pubsub,
-      clock: this.clock
+      clock
     };
     component._attachHost(host);
     component._setHookPushSink((name, payload) => this.onHookPush(name, payload));
   }
 
-  /** @internal Used by mount(). */
-  async _mountAndRender(): Promise<void> {
+  /** @internal Used by mount() and replay(); `beforeRender` runs after mount(). */
+  async _mountAndRender(beforeRender?: () => void): Promise<void> {
     await this.component._mount();
     try {
+      beforeRender?.();
       this.currentHtml = this.component._render();
     } catch (e) {
       await this.component._unmount().catch(() => {});
@@ -205,6 +215,32 @@ export class TestView<T extends LiveView = LiveView> {
     await this.settle();
   }
 
+  /**
+   * Runs `handleUpload(name, files)` the way the server does after an upload
+   * completes: queued, then render → diff. Rethrows errors from the handler.
+   */
+  async upload(name: string, files: UploadedFile[]): Promise<void> {
+    if (!this.joined) {
+      throw new Error(`Cannot upload '${name}': the component is unmounted`);
+    }
+    const handler = this.component.handleUpload;
+    if (typeof handler !== 'function') {
+      throw new Error(`${this.component.constructor.name} has no handleUpload() method`);
+    }
+    let failure: { error: unknown } | undefined;
+    await this.queue.enqueue(this.componentId, `upload '${name}'`, async () => {
+      try {
+        await this.runEvent(name, {} as EventPayload, () =>
+          handler.call(this.component, name, files)
+        );
+      } catch (error) {
+        failure = { error };
+      }
+    });
+    if (failure) throw failure.error;
+    await this.settle();
+  }
+
   /** Publishes on this view's pub/sub, then waits for the renders it caused. */
   async broadcast(topic: string, payload: unknown): Promise<void> {
     await this.pubsub.publish(topic, payload);
@@ -255,13 +291,17 @@ export class TestView<T extends LiveView = LiveView> {
 
   // ===== Server behaviour (mirrors LiveTSServer) =====
 
-  private async runEvent(name: string, payload: EventPayload): Promise<void> {
+  private async runEvent(
+    name: string,
+    payload: EventPayload,
+    run: () => void | Promise<void> = () => this.component.handleEvent(name, payload)
+  ): Promise<void> {
     if (!this.joined) return;
     const buffer: HookPush[] = [];
     this.pushBuffer = buffer;
     this.inEvent = true;
     try {
-      await Promise.resolve(this.component.handleEvent(name, payload));
+      await Promise.resolve(run());
       this.applyRender(this.component._render());
     } catch (error) {
       this.component._takeNavigation(); // a failed handler does not navigate
@@ -331,3 +371,20 @@ function toWire(payload: unknown): unknown {
   if (payload === undefined) return null;
   return JSON.parse(JSON.stringify(payload)) as unknown;
 }
+
+export {
+  replay,
+  assertReplays,
+  loadTrace,
+  describeInput,
+  diffValues,
+  ReplayClock,
+  ReplayPubSub,
+  type ReplayOptions,
+  type ReplayResult,
+  type Divergence,
+  type DivergenceKind,
+  type TraceSource
+} from './replay';
+export type { TraceRecord } from '@magnusbag/livets-core';
+export { toRegressionTest, type RegressionTestOptions } from './regression';

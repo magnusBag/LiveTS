@@ -124,7 +124,9 @@ export class CounterComponent extends LiveView<CounterState> {
 
   @Event()
   random(): void {
-    const newCount = Math.floor(Math.random() * 201) - 100; // Random between -100 and 100
+    // this.ctx.random() instead of Math.random(): recorded in the session trace,
+    // so replaying a session reproduces the same "random" count
+    const newCount = this.ctx.randomInt(-100, 100);
     this.setState({
       count: newCount
     });
