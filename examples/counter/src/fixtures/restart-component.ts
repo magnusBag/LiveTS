@@ -14,7 +14,7 @@ interface RestartState {
   label: string;
 }
 
-export class RestartFixture extends LiveView {
+export class RestartFixture extends LiveView<RestartState> {
   protected state: RestartState = { count: 0, label: '' };
 
   mount(): void {
@@ -27,7 +27,7 @@ export class RestartFixture extends LiveView {
       <h1>Restart fixture</h1>
       <p id="restart-label">${label}</p>
       <p id="restart-count">${count}</p>
-      <button id="restart-increment" ts-on:click="increment">+1</button>
+      <button id="restart-increment" ts-on:click=${this.handler('increment')}>+1</button>
     </div>`;
   }
 

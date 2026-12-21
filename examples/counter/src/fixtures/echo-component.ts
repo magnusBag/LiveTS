@@ -8,6 +8,9 @@
  *
  * Written only against the public API. Handlers carry @Event(...) so they keep
  * working once the server only dispatches explicitly allowed event methods.
+ *
+ * Binds its handler with a plain `ts-on:input="echo"` string on purpose: the
+ * string form keeps working next to the typed `${this.handler(...)}` form.
  */
 
 import { LiveView, html, Event } from '@magnusbag/livets-core';

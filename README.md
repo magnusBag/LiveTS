@@ -31,21 +31,27 @@ npm install @magnusbag/livets-core @magnusbag/livets-client @magnusbag/livets-ru
 
 ```typescript
 // counter-component.ts
-import { LiveView, Event, html } from '@magnusbag/livets-core';
+import { LiveView, Event, html, type LiveEvent } from '@magnusbag/livets-core';
 
-export class CounterComponent extends LiveView {
+interface CounterState {
+  count: number;
+  step: number;
+}
+
+export class CounterComponent extends LiveView<CounterState> {
   mount() {
     this.setState({ count: 0, step: 1 });
   }
 
   render() {
     const { count, step } = this.state;
+    // this.handler('name') renders the name; a misspelled name fails to compile
     return html`
       <div class="counter">
         <h1>Count: ${count}</h1>
-        <button ts-on:click="increment">+${step}</button>
-        <button ts-on:click="decrement">-${step}</button>
-        <input type="range" min="1" max="10" value="${step}" ts-on:input="setStep" />
+        <button ts-on:click=${this.handler('increment')}>+${step}</button>
+        <button ts-on:click=${this.handler('decrement')}>-${step}</button>
+        <input type="range" min="1" max="10" value="${step}" ts-on:input=${this.handler('setStep')} />
       </div>
     `;
   }
@@ -59,8 +65,8 @@ export class CounterComponent extends LiveView {
     this.setState({ count: this.state.count - this.state.step });
   }
 
-  @Event() setStep(payload: any) {
-    const step = parseInt(payload.target.value, 10);
+  @Event() setStep(event: LiveEvent) {
+    const step = parseInt(event.target.value, 10);
     if (step > 0) this.setState({ step });
   }
 }
@@ -156,28 +162,44 @@ attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
 
 ### Components
 
-LiveTS components are TypeScript classes that extend `LiveView`:
+LiveTS components are TypeScript classes that extend `LiveView<State, Props>`:
 
 ```typescript
-export class MyComponent extends LiveView {
+interface State {
+  text: string;
+  clicks: number;
+}
+
+interface Props {
+  room?: string; // props come from the query string: strings, possibly missing
+}
+
+export class MyComponent extends LiveView<State, Props> {
   mount() {
-    /* initialize state with this.setState(...) */
+    this.setState({ text: '', clicks: 0 }); // setState takes a Partial<State>
   }
   render(): string {
-    return html`...`;
+    return html`<div>
+      <button ts-on:click=${this.handler('handleClick')}>${this.state.clicks}</button>
+      <input ts-on:input=${this.handler('handleInput')} />
+    </div>`;
   }
 
   // Event handlers callable from the browser
   @Event() handleClick() {
-    /* ... */
+    this.setState({ clicks: this.state.clicks + 1 });
   }
-  @Event('input') handleInput(payload: any) {
-    /* payload.target.value, payload.target.checked, ... */
+  @Event() handleInput(event: LiveEvent) {
+    this.setState({ text: event.target.value }); // also .checked, .tagName
   }
 }
 ```
 
-Handlers can also be listed in `static events = ['handleClick']` or registered with `this.on(name, fn)`. Any other method, including everything on `LiveView` itself and names starting with `_`, is refused.
+Both type parameters are optional. Without them `state` and `props` are untyped (`any` values), as in earlier versions.
+
+**One way to declare a handler:** mark a public method with `@Event()` (or `@Event('alias')` for a different client-facing name). Any other method, including everything on `LiveView` itself and names starting with `_`, is refused. The older `static events = ['handleClick']` array and `this.on(name, fn)` still work but are deprecated.
+
+**Typed handler references.** `${this.handler('name')}` renders the handler's event name (its `@Event('alias')` if it has one) and makes a misspelled name a compile error. `ts-on:click=${this.handler('save')}` and `ts-on:click="${this.handler('save')}"` both render `ts-on:click="save"`, the same HTML as the plain string, so modifiers (`ts-on:click.prevent=...`) and the client are unchanged. If the method exists but has no `@Event()`, rendering throws an error that says so and lists the component's handlers. Plain string attributes (`ts-on:click="save"`) keep working; they are only checked when the event arrives.
 
 ### Templates
 
@@ -194,7 +216,7 @@ render(): string {
       <ul>
         ${todos.map(t => html`<li>${t.text}</li>`)}
       </ul>
-      ${isAdmin && html`<button ts-on:click="clear">Clear</button>`}
+      ${isAdmin && html`<button ts-on:click=${this.handler('clear')}>Clear</button>`}
       ${raw(trustedMarkup)}
     </section>
   `;
@@ -224,14 +246,18 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 ### Event Handling
 
-Use `ts-on:` attributes to bind events:
+Use `ts-on:` attributes to bind events, with `this.handler(...)` for the handler name:
 
-```html
-<button ts-on:click="handleClick">Click me</button>
-<input ts-on:input="handleInput" />
-<form ts-on:submit="handleSubmit">...</form>
-<a href="/x" ts-on:click.prevent="open">Open</a>
+```ts
+html`
+  <button ts-on:click=${this.handler('handleClick')}>Click me</button>
+  <input ts-on:input=${this.handler('handleInput')} />
+  <form ts-on:submit=${this.handler('handleSubmit')}>...</form>
+  <a href="/x" ts-on:click.prevent=${this.handler('open')}>Open</a>
+`;
 ```
+
+Handlers of `ts-on:` events receive a `LiveEvent`: `{ type, target: { tagName, value, checked, dataset } }`.
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
 
@@ -243,9 +269,9 @@ The server re-renders the component and pushes the patches over the
 component's WebSocket.
 
 ```typescript
-import { LiveView, Event, html } from '@magnusbag/livets-core';
+import { LiveView, Event, html, type LiveEvent } from '@magnusbag/livets-core';
 
-export class Clock extends LiveView {
+export class Clock extends LiveView<{ now: string }> {
   mount() {
     this.setState({ now: new Date().toISOString() });
     // Cleared automatically when the component goes away
@@ -256,22 +282,22 @@ export class Clock extends LiveView {
   }
 }
 
-export class Chat extends LiveView {
+export class Chat extends LiveView<{ messages: string[]; draft: string }> {
   mount() {
     this.setState({ messages: [], draft: '' });
     // Unsubscribed automatically when the component goes away
     this.subscribe('chat:lobby', message => {
-      this.setState({ messages: [...this.state.messages, message] });
+      this.setState({ messages: [...this.state.messages, String(message)] });
     });
   }
   render() {
     return html`<ul>
-        ${this.state.messages.map((m: string) => html`<li>${m}</li>`)}
+        ${this.state.messages.map(m => html`<li>${m}</li>`)}
       </ul>
-      <input value="${this.state.draft}" ts-on:input="draft" />
-      <button ts-on:click="send">Send</button>`;
+      <input value="${this.state.draft}" ts-on:input=${this.handler('draft')} />
+      <button ts-on:click=${this.handler('send')}>Send</button>`;
   }
-  @Event() draft(e: any) {
+  @Event() draft(e: LiveEvent) {
     this.setState({ draft: e.target.value });
   }
   @Event() async send() {
@@ -416,7 +442,7 @@ render() {
   return html`<div>
     <h2>Visitors: ${this.state.total}</h2>
     <div id="chart" ts-hook="Chart" ts-update="ignore" data-unit="${this.state.unit}"></div>
-    <button ts-on:click="refresh">Refresh</button>
+    <button ts-on:click=${this.handler('refresh')}>Refresh</button>
   </div>`;
 }
 ```
@@ -481,7 +507,7 @@ refresh() {
 **Hook → server.** `this.pushEvent(name, payload)` in a hook goes through the same checks as a `ts-on:` event:
 
 - the connection must have joined the component;
-- `name` must be an allowlisted handler (`@Event()`, `static events` or `this.on()`);
+- `name` must be an allowlisted handler (an `@Event()` method; deprecated: `static events` or `this.on()`);
 - it runs in the component's event queue, and is followed by a re-render and patch.
 
 The handler receives the hook's payload as-is (a `null` payload arrives as `{}`). Validate it, because it is client input:
