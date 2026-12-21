@@ -1,0 +1,1306 @@
+{
+  "bench": "async-diff",
+  "version": "v2",
+  "root": "t3-800a460a-ad840cc7d3fe20cb",
+  "rev": "8403f9b",
+  "uvThreadpoolSize": 4,
+  "cost": [
+    {
+      "case": "counter",
+      "htmlChars": 1666,
+      "renderUs": 3.6,
+      "syncUs": 59.9,
+      "syncP99Us": 95.1,
+      "asyncMainUs": 3.7,
+      "asyncLatencyUs": 81.6,
+      "asyncLatencyP99Us": 139.3,
+      "asyncDiffsPerSec": 58308
+    },
+    {
+      "case": "list 10",
+      "htmlChars": 398,
+      "renderUs": 3.1,
+      "syncUs": 27.5,
+      "syncP99Us": 38.1,
+      "asyncMainUs": 3.4,
+      "asyncLatencyUs": 47.1,
+      "asyncLatencyP99Us": 84.4,
+      "asyncDiffsPerSec": 113018
+    },
+    {
+      "case": "list 30",
+      "htmlChars": 937,
+      "renderUs": 4.7,
+      "syncUs": 64.5,
+      "syncP99Us": 85.1,
+      "asyncMainUs": 3.7,
+      "asyncLatencyUs": 86.3,
+      "asyncLatencyP99Us": 138.9,
+      "asyncDiffsPerSec": 51721
+    },
+    {
+      "case": "list 100",
+      "htmlChars": 2827,
+      "renderUs": 10.3,
+      "syncUs": 193.4,
+      "syncP99Us": 241.3,
+      "asyncMainUs": 4.7,
+      "asyncLatencyUs": 217.8,
+      "asyncLatencyP99Us": 276.6,
+      "asyncDiffsPerSec": 17988
+    },
+    {
+      "case": "list 300",
+      "htmlChars": 8426,
+      "renderUs": 24.8,
+      "syncUs": 544.3,
+      "syncP99Us": 682,
+      "asyncMainUs": 6.2,
+      "asyncLatencyUs": 619.8,
+      "asyncLatencyP99Us": 832.2,
+      "asyncDiffsPerSec": 6419
+    },
+    {
+      "case": "list 1000",
+      "htmlChars": 28026,
+      "renderUs": 78,
+      "syncUs": 1740.4,
+      "syncP99Us": 1809.9,
+      "asyncMainUs": 27.5,
+      "asyncLatencyUs": 1908,
+      "asyncLatencyP99Us": 2386.4,
+      "asyncDiffsPerSec": 1978
+    },
+    {
+      "case": "list 3000",
+      "htmlChars": 86025,
+      "renderUs": 229.8,
+      "syncUs": 5182.6,
+      "syncP99Us": 5666,
+      "asyncMainUs": 65.6,
+      "asyncLatencyUs": 5655,
+      "asyncLatencyP99Us": 8070,
+      "asyncDiffsPerSec": 618
+    },
+    {
+      "case": "list 10000",
+      "htmlChars": 289025,
+      "renderUs": 769.1,
+      "syncUs": 18605.7,
+      "syncP99Us": 23097.6,
+      "asyncMainUs": 184.6,
+      "asyncLatencyUs": 18647.7,
+      "asyncLatencyP99Us": 19645.2,
+      "asyncDiffsPerSec": 176
+    },
+    {
+      "case": "page ~50KB",
+      "htmlChars": 50155,
+      "renderUs": 68.6,
+      "syncUs": 3377.3,
+      "syncP99Us": 3476.2,
+      "asyncMainUs": 16.3,
+      "asyncLatencyUs": 3623,
+      "asyncLatencyP99Us": 4541.2,
+      "asyncDiffsPerSec": 943
+    }
+  ],
+  "crossover": [
+    {
+      "size": "counter",
+      "clients": 1,
+      "threshold": "Infinity",
+      "updatesPerSec": 5897,
+      "latencyMs": {
+        "p50": 0.16,
+        "p99": 0.24,
+        "max": 0.73
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1.01,
+        "p99": 1.16,
+        "max": 1.37
+      },
+      "eventLoopUtilization": 0.59,
+      "serverCpuPct": 95,
+      "errors": 0
+    },
+    {
+      "size": "counter",
+      "clients": 1,
+      "threshold": 0,
+      "updatesPerSec": 5249,
+      "latencyMs": {
+        "p50": 0.18,
+        "p99": 0.27,
+        "max": 0.86
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.1,
+        "max": 1.39
+      },
+      "eventLoopUtilization": 0.19,
+      "serverCpuPct": 97,
+      "errors": 0
+    },
+    {
+      "size": "counter",
+      "clients": 4,
+      "threshold": "Infinity",
+      "updatesPerSec": 12715,
+      "latencyMs": {
+        "p50": 0.3,
+        "p99": 0.48,
+        "max": 1.01
+      },
+      "eventLoopDelayMs": {
+        "mean": 64.43,
+        "p50": 77.4,
+        "p99": 82.51,
+        "max": 82.97
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 169,
+      "errors": 0
+    },
+    {
+      "size": "counter",
+      "clients": 4,
+      "threshold": 0,
+      "updatesPerSec": 19419,
+      "latencyMs": {
+        "p50": 0.19,
+        "p99": 0.34,
+        "max": 1.74
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.13,
+        "max": 2
+      },
+      "eventLoopUtilization": 0.55,
+      "serverCpuPct": 328,
+      "errors": 0
+    },
+    {
+      "size": "counter",
+      "clients": 16,
+      "threshold": "Infinity",
+      "updatesPerSec": 12981,
+      "latencyMs": {
+        "p50": 1.21,
+        "p99": 1.46,
+        "max": 2.7
+      },
+      "eventLoopDelayMs": {
+        "mean": 76.92,
+        "p50": 76.81,
+        "p99": 79.17,
+        "max": 80.67
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 169,
+      "errors": 0
+    },
+    {
+      "size": "counter",
+      "clients": 16,
+      "threshold": 0,
+      "updatesPerSec": 43915,
+      "latencyMs": {
+        "p50": 0.35,
+        "p99": 0.69,
+        "max": 2.84
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.32,
+        "max": 1.71
+      },
+      "eventLoopUtilization": 0.85,
+      "serverCpuPct": 581,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 1,
+      "threshold": "Infinity",
+      "updatesPerSec": 6012,
+      "latencyMs": {
+        "p50": 0.16,
+        "p99": 0.25,
+        "max": 0.82
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1.02,
+        "p99": 1.15,
+        "max": 1.49
+      },
+      "eventLoopUtilization": 0.6,
+      "serverCpuPct": 96,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 1,
+      "threshold": 0,
+      "updatesPerSec": 4828,
+      "latencyMs": {
+        "p50": 0.19,
+        "p99": 0.29,
+        "max": 0.82
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.11,
+        "max": 1.38
+      },
+      "eventLoopUtilization": 0.19,
+      "serverCpuPct": 97,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 4,
+      "threshold": "Infinity",
+      "updatesPerSec": 11975,
+      "latencyMs": {
+        "p50": 0.32,
+        "p99": 0.49,
+        "max": 0.81
+      },
+      "eventLoopDelayMs": {
+        "mean": 79.43,
+        "p50": 82.97,
+        "p99": 86.64,
+        "max": 88.08
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 165,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 4,
+      "threshold": 0,
+      "updatesPerSec": 18357,
+      "latencyMs": {
+        "p50": 0.21,
+        "p99": 0.37,
+        "max": 1.87
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.13,
+        "max": 1.57
+      },
+      "eventLoopUtilization": 0.55,
+      "serverCpuPct": 330,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 16,
+      "threshold": "Infinity",
+      "updatesPerSec": 11753,
+      "latencyMs": {
+        "p50": 1.33,
+        "p99": 1.85,
+        "max": 3.79
+      },
+      "eventLoopDelayMs": {
+        "mean": 85.06,
+        "p50": 84.48,
+        "p99": 92.41,
+        "max": 93.13
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 166,
+      "errors": 0
+    },
+    {
+      "size": "list30",
+      "clients": 16,
+      "threshold": 0,
+      "updatesPerSec": 36117,
+      "latencyMs": {
+        "p50": 0.43,
+        "p99": 0.77,
+        "max": 2.18
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.34,
+        "max": 2.02
+      },
+      "eventLoopUtilization": 0.86,
+      "serverCpuPct": 586,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 1,
+      "threshold": "Infinity",
+      "updatesPerSec": 3141,
+      "latencyMs": {
+        "p50": 0.3,
+        "p99": 0.42,
+        "max": 0.93
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 0.96,
+        "p99": 1.29,
+        "max": 1.56
+      },
+      "eventLoopUtilization": 0.77,
+      "serverCpuPct": 97,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 1,
+      "threshold": 0,
+      "updatesPerSec": 2894,
+      "latencyMs": {
+        "p50": 0.33,
+        "p99": 0.5,
+        "max": 1.84
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.2,
+        "max": 1.52
+      },
+      "eventLoopUtilization": 0.14,
+      "serverCpuPct": 98,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 4,
+      "threshold": "Infinity",
+      "updatesPerSec": 4479,
+      "latencyMs": {
+        "p50": 0.87,
+        "p99": 1.12,
+        "max": 3.33
+      },
+      "eventLoopDelayMs": {
+        "mean": 223.52,
+        "p50": 222.17,
+        "p99": 234.09,
+        "max": 234.09
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 140,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 4,
+      "threshold": 0,
+      "updatesPerSec": 10111,
+      "latencyMs": {
+        "p50": 0.38,
+        "p99": 0.58,
+        "max": 1.46
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.15,
+        "max": 1.46
+      },
+      "eventLoopUtilization": 0.43,
+      "serverCpuPct": 365,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 16,
+      "threshold": "Infinity",
+      "updatesPerSec": 4450,
+      "latencyMs": {
+        "p50": 3.51,
+        "p99": 4.62,
+        "max": 6.58
+      },
+      "eventLoopDelayMs": {
+        "mean": 224.79,
+        "p50": 222.04,
+        "p99": 242.75,
+        "max": 242.75
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 141,
+      "errors": 0
+    },
+    {
+      "size": "list100",
+      "clients": 16,
+      "threshold": 0,
+      "updatesPerSec": 15356,
+      "latencyMs": {
+        "p50": 1.03,
+        "p99": 1.43,
+        "max": 2.55
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.24,
+        "max": 2.31
+      },
+      "eventLoopUtilization": 0.65,
+      "serverCpuPct": 549,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 1,
+      "threshold": "Infinity",
+      "updatesPerSec": 1314,
+      "latencyMs": {
+        "p50": 0.71,
+        "p99": 1,
+        "max": 4.25
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 0.88,
+        "p99": 1.77,
+        "max": 2.12
+      },
+      "eventLoopUtilization": 0.89,
+      "serverCpuPct": 98,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 1,
+      "threshold": 0,
+      "updatesPerSec": 1211,
+      "latencyMs": {
+        "p50": 0.78,
+        "p99": 1.27,
+        "max": 10.64
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 0.91,
+        "p99": 1.69,
+        "max": 1.94
+      },
+      "eventLoopUtilization": 0.1,
+      "serverCpuPct": 98,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 4,
+      "threshold": "Infinity",
+      "updatesPerSec": 1640,
+      "latencyMs": {
+        "p50": 2.39,
+        "p99": 3.22,
+        "max": 4.65
+      },
+      "eventLoopDelayMs": {
+        "mean": 611.79,
+        "p50": 601.88,
+        "p99": 664.27,
+        "max": 664.27
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 147,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 4,
+      "threshold": 0,
+      "updatesPerSec": 4760,
+      "latencyMs": {
+        "p50": 0.8,
+        "p99": 1.26,
+        "max": 2.32
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.32,
+        "max": 1.62
+      },
+      "eventLoopUtilization": 0.35,
+      "serverCpuPct": 383,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 16,
+      "threshold": "Infinity",
+      "updatesPerSec": 1633,
+      "latencyMs": {
+        "p50": 9.67,
+        "p99": 11.16,
+        "max": 12.48
+      },
+      "eventLoopDelayMs": {
+        "mean": 612.26,
+        "p50": 612.89,
+        "p99": 623.38,
+        "max": 623.38
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 148,
+      "errors": 0
+    },
+    {
+      "size": "list300",
+      "clients": 16,
+      "threshold": 0,
+      "updatesPerSec": 5998,
+      "latencyMs": {
+        "p50": 2.63,
+        "p99": 3.44,
+        "max": 4.98
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.27,
+        "max": 2.59
+      },
+      "eventLoopUtilization": 0.48,
+      "serverCpuPct": 490,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 1,
+      "threshold": "Infinity",
+      "updatesPerSec": 483,
+      "latencyMs": {
+        "p50": 2.01,
+        "p99": 2.57,
+        "max": 4
+      },
+      "eventLoopDelayMs": {
+        "mean": 2.06,
+        "p50": 2.02,
+        "p99": 2.61,
+        "max": 3.99
+      },
+      "eventLoopUtilization": 0.95,
+      "serverCpuPct": 99,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 1,
+      "threshold": 0,
+      "updatesPerSec": 449,
+      "latencyMs": {
+        "p50": 2.15,
+        "p99": 3.06,
+        "max": 3.97
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.04,
+        "p50": 1.07,
+        "p99": 1.71,
+        "max": 2.06
+      },
+      "eventLoopUtilization": 0.08,
+      "serverCpuPct": 101,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 4,
+      "threshold": "Infinity",
+      "updatesPerSec": 519,
+      "latencyMs": {
+        "p50": 7.63,
+        "p99": 8.65,
+        "max": 10.34
+      },
+      "eventLoopDelayMs": {
+        "mean": 1924.14,
+        "p50": 1920.99,
+        "p99": 1930.43,
+        "max": 1930.43
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 200,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 4,
+      "threshold": 0,
+      "updatesPerSec": 1785,
+      "latencyMs": {
+        "p50": 2.15,
+        "p99": 3.28,
+        "max": 4.54
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.85,
+        "max": 2
+      },
+      "eventLoopUtilization": 0.31,
+      "serverCpuPct": 390,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 16,
+      "threshold": "Infinity",
+      "updatesPerSec": 519,
+      "latencyMs": {
+        "p50": 30.54,
+        "p99": 33.54,
+        "max": 34.81
+      },
+      "eventLoopDelayMs": {
+        "mean": 1924.14,
+        "p50": 1923.09,
+        "p99": 1934.62,
+        "max": 1934.62
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 200,
+      "errors": 0
+    },
+    {
+      "size": "list1000",
+      "clients": 16,
+      "threshold": 0,
+      "updatesPerSec": 1810,
+      "latencyMs": {
+        "p50": 8.85,
+        "p99": 10.78,
+        "max": 12.99
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1.01,
+        "p99": 1.89,
+        "max": 2.53
+      },
+      "eventLoopUtilization": 0.38,
+      "serverCpuPct": 453,
+      "errors": 0
+    }
+  ],
+  "threshold": 4096,
+  "durationS": 5,
+  "load": [
+    {
+      "heavy": "list1000",
+      "heavyClients": 4,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 489,
+      "heavyLatencyMs": {
+        "p50": 7.93,
+        "p99": 10.74,
+        "max": 15.23
+      },
+      "probeEventsPerSec": 122,
+      "probeLatencyMs": {
+        "p50": 7.93,
+        "p99": 10.93,
+        "max": 12.2
+      },
+      "httpGetsPerSec": 1,
+      "httpLatencyMs": {
+        "p50": 1640.81,
+        "p99": 1660.7,
+        "max": 1660.7
+      },
+      "eventLoopDelayMs": {
+        "mean": 1623.72,
+        "p50": 1630.54,
+        "p99": 1661.99,
+        "max": 1661.99
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 203,
+      "errors": 0
+    },
+    {
+      "heavy": "list1000",
+      "heavyClients": 4,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 1587,
+      "heavyLatencyMs": {
+        "p50": 2.37,
+        "p99": 4.03,
+        "max": 37.12
+      },
+      "probeEventsPerSec": 1431,
+      "probeLatencyMs": {
+        "p50": 0.58,
+        "p99": 1.79,
+        "max": 22.53
+      },
+      "httpGetsPerSec": 4336,
+      "httpLatencyMs": {
+        "p50": 0.19,
+        "p99": 0.63,
+        "max": 22.52
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.47,
+        "max": 23.02
+      },
+      "eventLoopUtilization": 0.8,
+      "serverCpuPct": 452,
+      "errors": 0
+    },
+    {
+      "heavy": "list1000",
+      "heavyClients": 4,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 1401,
+      "heavyLatencyMs": {
+        "p50": 2.74,
+        "p99": 4.42,
+        "max": 12.54
+      },
+      "probeEventsPerSec": 3634,
+      "probeLatencyMs": {
+        "p50": 0.24,
+        "p99": 0.66,
+        "max": 9.66
+      },
+      "httpGetsPerSec": 2885,
+      "httpLatencyMs": {
+        "p50": 0.25,
+        "p99": 0.9,
+        "max": 10.02
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.64,
+        "max": 10.38
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 462,
+      "errors": 0
+    },
+    {
+      "heavy": "list1000",
+      "heavyClients": 16,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 510,
+      "heavyLatencyMs": {
+        "p50": 31.14,
+        "p99": 33.84,
+        "max": 35.13
+      },
+      "probeEventsPerSec": 32,
+      "probeLatencyMs": {
+        "p50": 31.14,
+        "p99": 34.11,
+        "max": 34.57
+      },
+      "httpGetsPerSec": 0,
+      "httpLatencyMs": {
+        "p50": 1845.11,
+        "p99": 1858.67,
+        "max": 1858.67
+      },
+      "eventLoopDelayMs": {
+        "mean": 1841.56,
+        "p50": 1833.96,
+        "p99": 1859.13,
+        "max": 1859.13
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 191,
+      "errors": 0
+    },
+    {
+      "heavy": "list1000",
+      "heavyClients": 16,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 1972,
+      "heavyLatencyMs": {
+        "p50": 7.89,
+        "p99": 10.76,
+        "max": 19.49
+      },
+      "probeEventsPerSec": 151,
+      "probeLatencyMs": {
+        "p50": 6.48,
+        "p99": 8.85,
+        "max": 12.85
+      },
+      "httpGetsPerSec": 4016,
+      "httpLatencyMs": {
+        "p50": 0.2,
+        "p99": 0.78,
+        "max": 11.19
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.56,
+        "max": 11.03
+      },
+      "eventLoopUtilization": 0.83,
+      "serverCpuPct": 508,
+      "errors": 0
+    },
+    {
+      "heavy": "list1000",
+      "heavyClients": 16,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 1848,
+      "heavyLatencyMs": {
+        "p50": 8.6,
+        "p99": 11.11,
+        "max": 14.91
+      },
+      "probeEventsPerSec": 3363,
+      "probeLatencyMs": {
+        "p50": 0.26,
+        "p99": 0.79,
+        "max": 4.64
+      },
+      "httpGetsPerSec": 2367,
+      "httpLatencyMs": {
+        "p50": 0.33,
+        "p99": 1.11,
+        "max": 5.17
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.71,
+        "max": 5.76
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 539,
+      "errors": 0
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 4,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 105,
+      "heavyLatencyMs": {
+        "p50": 38.02,
+        "p99": 41.16,
+        "max": 42.33
+      },
+      "probeEventsPerSec": 26,
+      "probeLatencyMs": {
+        "p50": 38.1,
+        "p99": 40.42,
+        "max": 42.44
+      },
+      "httpGetsPerSec": 0,
+      "httpLatencyMs": {
+        "p50": null,
+        "p99": null
+      },
+      "eventLoopDelayMs": {
+        "mean": 7669.28,
+        "p50": 7671.38,
+        "p99": 7671.38,
+        "max": 7671.38
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 310,
+      "errors": 1
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 4,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 320,
+      "heavyLatencyMs": {
+        "p50": 11.98,
+        "p99": 17.63,
+        "max": 30.29
+      },
+      "probeEventsPerSec": 314,
+      "probeLatencyMs": {
+        "p50": 2.54,
+        "p99": 9.99,
+        "max": 16.22
+      },
+      "httpGetsPerSec": 3752,
+      "httpLatencyMs": {
+        "p50": 0.19,
+        "p99": 1.19,
+        "max": 16.11
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.02,
+        "p50": 1,
+        "p99": 1.94,
+        "max": 15.61
+      },
+      "eventLoopUtilization": 0.73,
+      "serverCpuPct": 458,
+      "errors": 0
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 4,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 317,
+      "heavyLatencyMs": {
+        "p50": 12.24,
+        "p99": 18.74,
+        "max": 26.18
+      },
+      "probeEventsPerSec": 3151,
+      "probeLatencyMs": {
+        "p50": 0.24,
+        "p99": 1.12,
+        "max": 14.22
+      },
+      "httpGetsPerSec": 2949,
+      "httpLatencyMs": {
+        "p50": 0.23,
+        "p99": 1.39,
+        "max": 14.43
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.04,
+        "p50": 1.01,
+        "p99": 2.11,
+        "max": 14.6
+      },
+      "eventLoopUtilization": 0.99,
+      "serverCpuPct": 495,
+      "errors": 0
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 16,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 105,
+      "heavyLatencyMs": {
+        "p50": 152.55,
+        "p99": 157.52,
+        "max": 158.62
+      },
+      "probeEventsPerSec": 7,
+      "probeLatencyMs": {
+        "p50": 152.39,
+        "p99": 155.94,
+        "max": 155.94
+      },
+      "httpGetsPerSec": 0,
+      "httpLatencyMs": {
+        "p50": null,
+        "p99": null
+      },
+      "eventLoopDelayMs": {
+        "mean": 8904.51,
+        "p50": 8908.7,
+        "p99": 8908.7,
+        "max": 8908.7
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 361,
+      "errors": 1
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 16,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 359,
+      "heavyLatencyMs": {
+        "p50": 43.42,
+        "p99": 55.47,
+        "max": 68.31
+      },
+      "probeEventsPerSec": 28,
+      "probeLatencyMs": {
+        "p50": 35.4,
+        "p99": 46.39,
+        "max": 47.06
+      },
+      "httpGetsPerSec": 3092,
+      "httpLatencyMs": {
+        "p50": 0.2,
+        "p99": 1.77,
+        "max": 19.12
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.07,
+        "p50": 1.01,
+        "p99": 2.48,
+        "max": 25.4
+      },
+      "eventLoopUtilization": 0.78,
+      "serverCpuPct": 497,
+      "errors": 0
+    },
+    {
+      "heavy": "list5000",
+      "heavyClients": 16,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 352,
+      "heavyLatencyMs": {
+        "p50": 45.12,
+        "p99": 57.82,
+        "max": 71.4
+      },
+      "probeEventsPerSec": 2669,
+      "probeLatencyMs": {
+        "p50": 0.25,
+        "p99": 1.42,
+        "max": 19.18
+      },
+      "httpGetsPerSec": 2512,
+      "httpLatencyMs": {
+        "p50": 0.24,
+        "p99": 1.93,
+        "max": 19.18
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.09,
+        "p50": 1.01,
+        "p99": 2.62,
+        "max": 19.14
+      },
+      "eventLoopUtilization": 0.99,
+      "serverCpuPct": 529,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 4,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 280,
+      "heavyLatencyMs": {
+        "p50": 14.22,
+        "p99": 15.83,
+        "max": 17.16
+      },
+      "probeEventsPerSec": 70,
+      "probeLatencyMs": {
+        "p50": 14.22,
+        "p99": 15.75,
+        "max": 16.91
+      },
+      "httpGetsPerSec": 0,
+      "httpLatencyMs": {
+        "p50": 2853.3,
+        "p99": 2853.3,
+        "max": 2853.3
+      },
+      "eventLoopDelayMs": {
+        "mean": 2851.78,
+        "p50": 2854.22,
+        "p99": 2854.22,
+        "max": 2854.22
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 234,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 4,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 895,
+      "heavyLatencyMs": {
+        "p50": 4.25,
+        "p99": 6.76,
+        "max": 20.02
+      },
+      "probeEventsPerSec": 857,
+      "probeLatencyMs": {
+        "p50": 0.94,
+        "p99": 3.66,
+        "max": 11.07
+      },
+      "httpGetsPerSec": 4937,
+      "httpLatencyMs": {
+        "p50": 0.17,
+        "p99": 0.48,
+        "max": 11.06
+      },
+      "eventLoopDelayMs": {
+        "mean": 1,
+        "p50": 1,
+        "p99": 1.43,
+        "max": 11.75
+      },
+      "eventLoopUtilization": 0.73,
+      "serverCpuPct": 466,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 4,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 839,
+      "heavyLatencyMs": {
+        "p50": 4.59,
+        "p99": 7.25,
+        "max": 12.78
+      },
+      "probeEventsPerSec": 4070,
+      "probeLatencyMs": {
+        "p50": 0.22,
+        "p99": 0.48,
+        "max": 6.49
+      },
+      "httpGetsPerSec": 3507,
+      "httpLatencyMs": {
+        "p50": 0.22,
+        "p99": 0.75,
+        "max": 6.81
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.02,
+        "p50": 1,
+        "p99": 1.92,
+        "max": 7.18
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 497,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 16,
+      "threshold": "Infinity",
+      "mode": "sync",
+      "heavyUpdatesPerSec": 269,
+      "heavyLatencyMs": {
+        "p50": 56.8,
+        "p99": 86.49,
+        "max": 95.89
+      },
+      "probeEventsPerSec": 17,
+      "probeLatencyMs": {
+        "p50": 56.71,
+        "p99": 92.19,
+        "max": 92.19
+      },
+      "httpGetsPerSec": 0,
+      "httpLatencyMs": {
+        "p50": 3336.43,
+        "p99": 3336.43,
+        "max": 3336.43
+      },
+      "eventLoopDelayMs": {
+        "mean": 3427.79,
+        "p50": 3342.86,
+        "p99": 3605,
+        "max": 3605
+      },
+      "eventLoopUtilization": 1,
+      "serverCpuPct": 281,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 16,
+      "threshold": 0,
+      "mode": "all async",
+      "heavyUpdatesPerSec": 973,
+      "heavyLatencyMs": {
+        "p50": 15.72,
+        "p99": 26.62,
+        "max": 33.09
+      },
+      "probeEventsPerSec": 75,
+      "probeLatencyMs": {
+        "p50": 12.84,
+        "p99": 22.77,
+        "max": 23.8
+      },
+      "httpGetsPerSec": 4525,
+      "httpLatencyMs": {
+        "p50": 0.19,
+        "p99": 0.62,
+        "max": 6.61
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 1,
+        "p99": 1.67,
+        "max": 6.8
+      },
+      "eventLoopUtilization": 0.73,
+      "serverCpuPct": 489,
+      "errors": 0
+    },
+    {
+      "heavy": "page",
+      "heavyClients": 16,
+      "threshold": 4096,
+      "mode": "threshold",
+      "heavyUpdatesPerSec": 955,
+      "heavyLatencyMs": {
+        "p50": 16.48,
+        "p99": 21.2,
+        "max": 34.11
+      },
+      "probeEventsPerSec": 3917,
+      "probeLatencyMs": {
+        "p50": 0.22,
+        "p99": 0.55,
+        "max": 12.2
+      },
+      "httpGetsPerSec": 3357,
+      "httpLatencyMs": {
+        "p50": 0.22,
+        "p99": 0.82,
+        "max": 12.81
+      },
+      "eventLoopDelayMs": {
+        "mean": 1.01,
+        "p50": 0.99,
+        "p99": 1.64,
+        "max": 13.31
+      },
+      "eventLoopUtilization": 0.99,
+      "serverCpuPct": 537,
+      "errors": 0
+    }
+  ]
+}

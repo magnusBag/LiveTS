@@ -1847,10 +1847,30 @@ coalescing cut the frames from 10,000 to 100 and server CPU from 43% to 1%;
 see `bench/RESULTS.md` for the steady-rate and `renderBatchMs` numbers. Those
 two rows were measured on 2026-12-21 on a busier machine than the rows above.
 
-Diff time grows roughly linearly with the component's HTML size, and diffs run
-on the main JS thread, so keep frequently updated components small. Add
-`ts-key` to list items that can be inserted or removed in the middle, so the
-differ sends one insert or remove instead of shifting every row's text.
+Diff time grows roughly linearly with the component's HTML size (about 65 µs
+per 1,000 characters). Components of 4,096 characters or more
+(`asyncDiffThreshold`) are diffed on a libuv worker thread, so they no longer
+block the event loop. Smaller ones stay on the main thread, where a diff takes
+under ~0.3 ms and avoids the thread hop. With four clients updating 1000-row
+lists, this took the server's event-loop delay p99 from 1.66 s to 1.6 ms and
+raised throughput from 489 to 1,401 updates/s. GET `/` p99 went from 1.66 s to
+0.9 ms ([section 6 of the results](bench/RESULTS.md#6-sync-vs-async-diffs-benchasync-diffmjs-v2--8403f9b)).
+
+```ts
+new LiveTSServer({
+  app,
+  asyncDiffThreshold: 4096 // default; 0 = every diff async, Infinity = never
+});
+```
+
+Async diffs use libuv's thread pool (`UV_THREADPOOL_SIZE`, default 4), shared
+with `fs` and `dns.lookup`. A component's diffs still apply in order: each
+render waits for its diff before the component's next event runs.
+Rendering (`render()`, your code) stays on the main thread. For the benchmark
+components it costs 2–6% of the diff, so it is not the bottleneck. If it
+becomes one, run more processes (see below). Add `ts-key` to list items that
+can be inserted or removed in the middle, so the differ sends one insert or
+remove instead of shifting every row's text.
 
 ## Deploying / scaling
 

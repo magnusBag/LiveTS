@@ -8,16 +8,22 @@ import { BENCH_DIR, findPortPair } from './common.mjs';
 /** Forks bench/lib/server-proc.mjs. Resolves once it is listening. */
 // `devtools`: LiveTSServer's devtools option (default false, so the numbers
 // stay comparable with runs from before dev tools existed). `nodeEnv` sets
-// NODE_ENV for the server process (e.g. 'production').
+// NODE_ENV for the server process (e.g. 'production'); `env` adds variables.
 export async function startServer(
   root,
-  { joinTimeoutMs, renderBatchMs, exposeGc = true, devtools = false, nodeEnv } = {}
+  {
+    joinTimeoutMs,
+    renderBatchMs,
+    asyncDiffThreshold,
+    exposeGc = true,
+    devtools = false,
+    nodeEnv,
+    env: extraEnv = {}
+  } = {}
 ) {
   const port = await findPortPair();
-  const env = {
-    ...process.env,
-    BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs, renderBatchMs, devtools })
-  };
+  const cfg = { root, port, joinTimeoutMs, renderBatchMs, asyncDiffThreshold, devtools };
+  const env = { ...process.env, ...extraEnv, BENCH_SERVER: JSON.stringify(cfg) };
   if (nodeEnv !== undefined) env.NODE_ENV = nodeEnv;
   const child = fork(path.join(BENCH_DIR, 'lib/server-proc.mjs'), [], {
     env,
@@ -104,9 +110,11 @@ export function extractIds(body) {
  * `client.send(eventName)` resolves with {ms, outBytes, inBytes, frame} once
  * the patch frame for that event arrives (one outstanding event at a time).
  */
-export async function openClient(L, server, { refs = false } = {}) {
-  const { status, body } = await httpGet(server.port, '/');
-  if (status !== 200) throw new Error(`GET / → ${status}`);
+// `options`: a page path (string), or `{ page, refs }`.
+export async function openClient(L, server, options = {}) {
+  const { page = '/', refs = false } = typeof options === 'string' ? { page: options } : options;
+  const { status, body } = await httpGet(server.port, page);
+  if (status !== 200) throw new Error(`GET ${page} → ${status}`);
   const { id, token } = extractIds(body);
   const v2 = server.version === 'v2';
   // v2 broker only accepts /livets-ws; the original broker accepts any path.

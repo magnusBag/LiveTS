@@ -56,7 +56,7 @@ export {
   type PresenceDiff,
   type PresenceListener
 } from './presence';
-export { LiveTSServer } from './server';
+export { LiveTSServer, DEFAULT_ASYNC_DIFF_THRESHOLD } from './server';
 export { ComponentRenderer } from './renderer';
 export { ComponentTaskQueue } from './component-queue';
 export { buildPatchFrame, createRustEngine } from './native';

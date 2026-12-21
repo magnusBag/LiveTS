@@ -145,8 +145,14 @@ note in an issue.
 
 **Performance**
 
-- Move diffing off the main JS thread for large components (worker or async
-  napi task). The README already notes diffs block the event loop.
+- Skip render when state is unchanged (shallow compare on `setState`).
+- Batch several patches for one component in the same tick into one frame.
+- ~~Move diffing off the main JS thread for large components.~~ Done:
+  `renderComponentMessageAsync` (napi `AsyncTask`) above `asyncDiffThreshold`
+  (default 4096 chars); see bench/RESULTS.md section 6.
+- Deliver broker events to JS in smaller batches. Node runs up to 1000
+  threadsafe-function calls per loop iteration, which stalls timers and HTTP
+  under sustained WebSocket load (RESULTS.md finding 12).
 
 **Components and state**
 

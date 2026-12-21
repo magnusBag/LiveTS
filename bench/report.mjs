@@ -258,4 +258,81 @@ if (pushes[0]) {
   );
 }
 
+// 7. async diffs (current run only)
+const ad = load(curDir, 'async-diff');
+if (ad?.cost) {
+  p('### 7a. Diff cost on the JS thread, sync vs async (µs per diff)');
+  p('');
+  table(
+    [
+      'Case',
+      'HTML chars',
+      'render',
+      'sync diff',
+      'async: JS-thread time',
+      'async: latency',
+      'async latency p99'
+    ],
+    ad.cost.map(c => [
+      c.case,
+      fmt(c.htmlChars),
+      fmt(c.renderUs),
+      fmt(c.syncUs),
+      fmt(c.asyncMainUs),
+      fmt(c.asyncLatencyUs),
+      fmt(c.asyncLatencyP99Us)
+    ])
+  );
+}
+if (ad?.crossover) {
+  p('### 7b. All sync (threshold ∞) vs all async (threshold 0), C clients on one component size');
+  p('');
+  const rows = [];
+  for (let i = 0; i + 1 < ad.crossover.length; i += 2) {
+    const [s, a] = [ad.crossover[i], ad.crossover[i + 1]];
+    rows.push([
+      s.size,
+      s.clients,
+      `${fmt(s.updatesPerSec)} / ${fmt(a.updatesPerSec)}`,
+      `${s.latencyMs.p50} / ${a.latencyMs.p50}`,
+      `${s.latencyMs.p99} / ${a.latencyMs.p99}`,
+      `${s.eventLoopDelayMs.p99} / ${a.eventLoopDelayMs.p99}`
+    ]);
+  }
+  table(
+    ['Size', 'C', 'updates/s sync / async', 'p50 ms', 'p99 ms', 'event-loop delay p99 ms'],
+    rows
+  );
+}
+if (ad?.load) {
+  p(
+    `### 7c. Large components under load + small probes (threshold = ${fmt(ad.threshold)} chars, ${ad.durationS} s)`
+  );
+  p('');
+  table(
+    [
+      'Heavy',
+      'H',
+      'Mode',
+      'heavy upd/s',
+      'heavy p99 ms',
+      'counter probe p50 / p99 ms',
+      'GET / p50 / p99 ms',
+      'loop delay p50 / p99 / max ms',
+      'ELU'
+    ],
+    ad.load.map(r => [
+      r.heavy,
+      r.heavyClients,
+      r.mode,
+      fmt(r.heavyUpdatesPerSec),
+      r.heavyLatencyMs.p99,
+      `${r.probeLatencyMs.p50} / ${r.probeLatencyMs.p99}`,
+      r.httpGetsPerSec ? `${r.httpLatencyMs.p50} / ${r.httpLatencyMs.p99}` : 'none completed',
+      `${r.eventLoopDelayMs.p50} / ${r.eventLoopDelayMs.p99} / ${r.eventLoopDelayMs.max}`,
+      r.eventLoopUtilization
+    ])
+  );
+}
+
 console.log(out.join('\n'));

@@ -98,6 +98,12 @@ const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
+/**
+ * Components whose HTML (the larger of old and new render) is at least this
+ * many characters are diffed on a libuv worker thread instead of the JS
+ * thread. Chosen from bench/async-diff.mjs (see bench/RESULTS.md).
+ */
+export const DEFAULT_ASYNC_DIFF_THRESHOLD = 4096;
 const SESSION_COOKIE = 'livets_sid';
 
 type ComponentClass = (new (props?: ComponentProps) => AnyLiveView) & { persist?: boolean };
@@ -162,6 +168,7 @@ export class LiveTSServer {
   private draining = false;
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
+  private readonly asyncDiffThreshold: number;
   // ----- Dev tools (undefined in production: nothing is recorded) -----
   private readonly introspector?: DevIntrospector;
   private readonly devApi?: DevtoolsApi;
@@ -195,6 +202,10 @@ export class LiveTSServer {
     this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+    this.asyncDiffThreshold = options.asyncDiffThreshold ?? DEFAULT_ASYNC_DIFF_THRESHOLD;
+    if (!(this.asyncDiffThreshold >= 0)) {
+      throw new Error('asyncDiffThreshold must be a number >= 0 (or Infinity)');
+    }
     this.pubsub =
       options.pubsub ??
       new InMemoryPubSub({
@@ -1623,7 +1634,7 @@ export class LiveTSServer {
       message =
         oldHtml === undefined
           ? encodePatchFrame(componentId, [['e', '', newHtml]])
-          : this.buildPatchMessage(componentId, oldHtml, newHtml);
+          : await this.buildPatchMessage(componentId, oldHtml, newHtml);
     }
     if (dev) {
       dev.record(
@@ -1786,7 +1797,7 @@ export class LiveTSServer {
             message =
               oldHtml === undefined
                 ? encodePatchFrame(componentId, [['e', '', newHtml]])
-                : this.buildPatchMessage(componentId, oldHtml, newHtml);
+                : await this.buildPatchMessage(componentId, oldHtml, newHtml);
           }
           dev?.record(
             {
@@ -1977,7 +1988,7 @@ export class LiveTSServer {
     if (connectionId === undefined || !component || !component.isMounted()) return;
     try {
       if (component._needsRender()) {
-        this.renderAndPush(
+        await this.renderAndPush(
           connectionId,
           componentId,
           component,
@@ -2015,7 +2026,7 @@ export class LiveTSServer {
     if (!component || !component.isMounted()) return;
     try {
       if (!reconnect) {
-        this.renderAndPush(connectionId, componentId, component, 'join sync');
+        await this.renderAndPush(connectionId, componentId, component, 'join sync');
         return;
       }
       const t0 = this.introspector ? performance.now() : 0;
@@ -2139,12 +2150,12 @@ export class LiveTSServer {
     }
   }
 
-  private renderAndPush(
+  private async renderAndPush(
     connectionId: string,
     componentId: string,
     component: AnyLiveView,
     source: string
-  ): void {
+  ): Promise<void> {
     const dev = this.introspector;
     const t0 = dev ? performance.now() : 0;
     const newHtml = component._render();
@@ -2155,7 +2166,7 @@ export class LiveTSServer {
     const message =
       oldHtml === undefined
         ? encodePatchFrame(componentId, [['e', '', newHtml]])
-        : this.buildPatchMessage(componentId, oldHtml, newHtml);
+        : await this.buildPatchMessage(componentId, oldHtml, newHtml);
     // An unchanged join sync is noise; record it only if it patched something
     if (dev && (source !== 'join sync' || message !== null)) {
       dev.record(
@@ -2320,15 +2331,38 @@ export class LiveTSServer {
   }
 
   /** Builds a v2 patch frame, or null if nothing changed. */
-  private buildPatchMessage(componentId: string, oldHtml: string, newHtml: string): string | null {
-    return buildPatchFrame(this.rustEngine, componentId, oldHtml, newHtml, e =>
+  /**
+   * Builds a v2 patch frame, or null if nothing changed. Small components are
+   * diffed synchronously; at or above `asyncDiffThreshold` characters the diff
+   * runs on a libuv worker thread so it does not block the event loop.
+   *
+   * Ordering: every caller runs inside the component's queue
+   * (`enqueueComponentTask`) and awaits this before sending, and the cache
+   * already holds `newHtml`, so a component's diffs complete, and their frames
+   * are sent, in render order even though different components' diffs run in
+   * parallel. A failed diff (sync or async) falls back to a full replace.
+   */
+  private async buildPatchMessage(
+    componentId: string,
+    oldHtml: string,
+    newHtml: string
+  ): Promise<string | null> {
+    const onDiffError = (e: unknown) =>
       this.reporter.report({
         code: 'LTS0307',
         message: `The Rust differ failed for component ${componentId}; sending a full replace instead: ${errorMessage(e)}`,
         ...this.componentFields(componentId),
         error: e
-      })
-    );
+      });
+    if (this.rustEngine && Math.max(oldHtml.length, newHtml.length) >= this.asyncDiffThreshold) {
+      try {
+        return await this.rustEngine.renderComponentMessageAsync(componentId, oldHtml, newHtml);
+      } catch (e) {
+        onDiffError(e);
+        return buildPatchFrame(undefined, componentId, oldHtml, newHtml);
+      }
+    }
+    return buildPatchFrame(this.rustEngine, componentId, oldHtml, newHtml, onDiffError);
   }
 
   private send(connectionId: string, message: string): void {

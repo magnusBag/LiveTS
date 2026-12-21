@@ -3,18 +3,23 @@
 // Started by the load generators with child_process.fork(); talks over IPC:
 //   parent → {cmd:'stats'}  child → {type:'stats', rss, heapUsed, activeComponents, wsConnections, cpu}
 //   parent → {cmd:'gc'}     child → {type:'gc'}            (needs --expose-gc)
+//   parent → {cmd:'lagReset'} child → {type:'lagReset'}  (restart event-loop delay/ELU recording)
+//   parent → {cmd:'lag'}    child → {type:'lag', p50Ms, p99Ms, maxMs, meanMs, elu}
 //   parent → {cmd:'stop'}   child exits
 //   parent → {cmd:'publish', mode, rate, burst, durationMs}  child → {type:'publish', count}
 //            (v2 only: publishes chat messages to 'bench:room', see push.mjs)
 // Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?, renderBatchMs?, devtools?}.
 // BENCH_RECORD=<dir> turns on session recording (traces written to <dir>).
+// asyncDiffThreshold?: a number or "Infinity". Routes: `/` BenchCounter, `/list?rows=N` BenchList,
+// `/page` BenchPage, `/chat` BenchChat (v2).
 
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { loadLiveTS } from './common.mjs';
 import { makeComponents } from './components.mjs';
 
 const cfg = JSON.parse(process.env.BENCH_SERVER || '{}');
 const L = loadLiveTS(cfg.root);
-const { BenchCounter, BenchChat } = makeComponents(L.core);
+const { BenchCounter, BenchList, BenchPage, BenchChat } = makeComponents(L.core);
 const { Hono } = L.hono;
 const { serve } = L.nodeServer;
 
@@ -33,10 +38,17 @@ if (L.version === 'v2') {
   // production; benchmarks run without it unless BENCH_RECORD=<dir> is set,
   // which records every component's trace to <dir> to measure the overhead.
   opts.record = process.env.BENCH_RECORD ? { dir: process.env.BENCH_RECORD } : false;
+  if (cfg.asyncDiffThreshold != null) opts.asyncDiffThreshold = Number(cfg.asyncDiffThreshold);
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });
+server.registerComponent('/list', BenchList, { title: 'bench list' });
+server.registerComponent('/page', BenchPage, { title: 'bench page' });
 if (L.version === 'v2') server.registerComponent('/chat', BenchChat, { title: 'chat' });
+
+const lag = monitorEventLoopDelay({ resolution: 1 });
+lag.enable();
+let eluStart = performance.eventLoopUtilization();
 
 const now = () => performance.timeOrigin + performance.now();
 
@@ -86,6 +98,20 @@ process.on('message', async msg => {
       devtools: typeof server.getDevtools === 'function' && server.getDevtools() !== undefined,
       cpuUserMs: cpu.user / 1000,
       cpuSystemMs: cpu.system / 1000
+    });
+  } else if (msg.cmd === 'lagReset') {
+    lag.reset();
+    eluStart = performance.eventLoopUtilization();
+    process.send({ type: 'lagReset' });
+  } else if (msg.cmd === 'lag') {
+    const ms = ns => ns / 1e6;
+    process.send({
+      type: 'lag',
+      p50Ms: ms(lag.percentile(50)),
+      p99Ms: ms(lag.percentile(99)),
+      maxMs: ms(lag.max),
+      meanMs: ms(lag.mean),
+      elu: performance.eventLoopUtilization(eluStart).utilization
     });
   } else if (msg.cmd === 'resetCpu') {
     cpuStart = process.cpuUsage();

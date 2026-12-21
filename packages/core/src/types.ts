@@ -148,6 +148,15 @@ export interface ServerOptions {
    * `this.fx` (`db`, `resources`, `fetch`). Default: enforce, not strict.
    */
   effects?: EffectsOptions | EffectRuntime;
+  /**
+   * Diffs of components whose HTML is at least this many characters run on a
+   * libuv worker thread (the Promise-returning Rust diff), so they do not block
+   * the event loop; smaller ones stay synchronous because the thread hop costs
+   * more than the diff. `0` makes every diff async, `Infinity` none. Default
+   * `DEFAULT_ASYNC_DIFF_THRESHOLD`. Async diffs share libuv's thread pool
+   * (`UV_THREADPOOL_SIZE`, default 4) with fs and dns.
+   */
+  asyncDiffThreshold?: number;
 
   // ----- Scaling / deploy -----
 
