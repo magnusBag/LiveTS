@@ -280,16 +280,21 @@ test('pushEvent outside events goes to the joined connection, and is dropped whe
   const { app, server, sent } = makeHookServer();
   const { id, token, component } = await renderHooks(app);
   component.push('data', [1]);
+  await new Promise(r => setTimeout(r, 5));
   assert.deepEqual(sent, [], 'not joined yet: dropped');
   await server.handleJoin('c1', id, token);
+  sent.length = 0; // the join sync may send a patch; only hook frames matter here
   component.push('data', [2]);
   component.push('data', undefined);
+  // Outside events, pushes go through the component queue (sent asynchronously)
+  await new Promise(r => setTimeout(r, 5));
   assert.deepEqual(sent, [
     ['c1', ['h', id, 'data', [2]]],
     ['c1', ['h', id, 'data', null]]
   ]);
   await (server as any).handleBrokerEvent(JSON.stringify({ type: 'Closed', connection_id: 'c1' }));
   component.push('data', [3]);
+  await new Promise(r => setTimeout(r, 5));
   assert.equal(sent.length, 2, 'connection closed: dropped');
   assert.throws(() => component.push('', 1));
 });

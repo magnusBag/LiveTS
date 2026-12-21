@@ -3,6 +3,7 @@
  */
 
 import type { Hono } from 'hono';
+import type { PubSubAdapter } from './pubsub';
 
 export interface LiveViewState {
   [key: string]: any;
@@ -50,6 +51,12 @@ export interface ServerOptions {
    * reconnecting client can re-join them. 0 = unmount immediately. Default 10000 ms.
    */
   reconnectGraceMs?: number;
+  /**
+   * Pub/sub transport for `LiveView#subscribe` / `#broadcast` and
+   * `server.broadcast`. Default: an in-memory adapter (one process). Pass a
+   * Redis- or NATS-backed adapter to deliver messages across several nodes.
+   */
+  pubsub?: PubSubAdapter;
 }
 
 export interface RenderOptions {

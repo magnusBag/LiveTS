@@ -356,7 +356,7 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 
 - Components manage their own state with `setState()`
 - After each client event the server re-renders the component, diffs it against the previous render in Rust and sends only the DOM patches
-- Server-initiated updates (timers, pub/sub between components) are not implemented yet
+- `setState` outside a client event (a timer, a pub/sub message, an async callback) also re-renders and pushes patches; see [Server-initiated updates](#server-initiated-updates)
 
 ### Event Handling
 
@@ -370,6 +370,176 @@ Use `ts-on:` attributes to bind events:
 ```
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+
+### Server-initiated updates
+
+A component can change without any user input: from a timer, a message from
+another user, or the result of an async call. Calling `setState` is enough.
+The server re-renders the component and pushes the patches over the
+component's WebSocket.
+
+```typescript
+import { LiveView, Event, html } from '@magnusbag/livets-core';
+
+export class Clock extends LiveView {
+  mount() {
+    this.setState({ now: new Date().toISOString() });
+    // Cleared automatically when the component goes away
+    this.setInterval(() => this.setState({ now: new Date().toISOString() }), 1000);
+  }
+  render() {
+    return html`<time>${this.state.now}</time>`;
+  }
+}
+
+export class Chat extends LiveView {
+  mount() {
+    this.setState({ messages: [], draft: '' });
+    // Unsubscribed automatically when the component goes away
+    this.subscribe('chat:lobby', message => {
+      this.setState({ messages: [...this.state.messages, message] });
+    });
+  }
+  render() {
+    return html`<ul>
+        ${this.state.messages.map((m: string) => html`<li>${m}</li>`)}
+      </ul>
+      <input value="${this.state.draft}" ts-on:input="draft" />
+      <button ts-on:click="send">Send</button>`;
+  }
+  @Event() draft(e: any) {
+    this.setState({ draft: e.target.value });
+  }
+  @Event() async send() {
+    // Every subscriber gets it, this component included
+    await this.broadcast('chat:lobby', this.state.draft);
+    this.setState({ draft: '' });
+  }
+}
+```
+
+How it behaves:
+
+- **Batched.** Several `setState` calls in a row produce one render and one
+  patch frame (batched per microtask, and coalesced until the render starts).
+- **Serialized with events.** Server-initiated renders run on the same
+  per-component queue as client events, so they never interleave with an
+  event handler. A `setState` inside an event handler (also after an `await`)
+  causes no extra push: that event's own render covers it.
+- **Before the client joins**, `setState` only updates state. When the page's
+  WebSocket joins the component, the server diffs against the HTML the page
+  was loaded with and sends what changed.
+- **While disconnected** (within `reconnectGraceMs`), timers and
+  subscriptions keep running and pushes are skipped. When the client
+  re-joins, the server replaces the whole component root with the current
+  HTML, because patches sent just before the drop may never have arrived.
+- **Cleanup.** Timers and subscriptions belong to the component. They are
+  cleared on unmount: when the server reaps a component nobody joined, after
+  the reconnect grace period, on `server.close()`, and when `mount()` throws.
+  Calls on a component that is already gone are ignored.
+- **Errors** thrown (or rejected) by timer callbacks and subscription
+  handlers are caught and logged; they never crash the server, and an
+  interval keeps running.
+
+#### Timers
+
+| Method                     | Description                                                    |
+| -------------------------- | -------------------------------------------------------------- |
+| `this.setInterval(fn, ms)` | Like the global, but owned by the component. Returns a handle. |
+| `this.setTimeout(fn, ms)`  | Like the global, but owned by the component. Returns a handle. |
+| `this.clearTimer(handle)`  | Cancels either kind early.                                     |
+
+Use these instead of the global `setInterval` / `setTimeout`, which keep
+running (and keep the component in memory) after the page is closed.
+
+#### Pub/sub
+
+| API                                | Description                                                             |
+| ---------------------------------- | ----------------------------------------------------------------------- |
+| `this.subscribe(topic, handler)`   | `handler(payload, topic)` for every message; returns an unsubscribe fn. |
+| `this.broadcast(topic, payload)`   | Publish to every subscriber. Returns a promise that never rejects.      |
+| `server.broadcast(topic, payload)` | The same from outside components, e.g. an HTTP route.                   |
+| `server.subscribe(topic, handler)` | Subscribe outside components; returns the unsubscribe fn.               |
+
+```typescript
+app.post('/api/announce', async c => {
+  await server.broadcast('chat:lobby', (await c.req.json()).text);
+  return c.json({ ok: true });
+});
+```
+
+Delivery goes through a `PubSubAdapter`, set with the `pubsub` server option.
+The default, `InMemoryPubSub`, delivers within one process, asynchronously (a
+microtask after `publish`), and isolates handler errors.
+
+```typescript
+interface PubSubAdapter {
+  publish(topic: string, payload: unknown): void | Promise<void>;
+  subscribe(
+    topic: string,
+    handler: (payload: unknown, topic: string) => void | Promise<void>
+  ): Unsubscribe | Promise<Unsubscribe>; // Unsubscribe = () => void | Promise<void>
+}
+```
+
+#### Several server nodes
+
+`InMemoryPubSub` only reaches components in the same process. Behind a load
+balancer, give every node an adapter backed by a shared broker, so a
+broadcast on one node reaches subscribers on all of them. A sketch using
+Redis with [`ioredis`](https://github.com/redis/ioredis) (not a LiveTS
+dependency):
+
+```typescript
+import Redis from 'ioredis';
+import { InMemoryPubSub, type PubSubAdapter } from '@magnusbag/livets-core';
+
+export function redisPubSub(url: string): PubSubAdapter {
+  const pub = new Redis(url);
+  const sub = new Redis(url); // a subscribing connection can't publish
+  const local = new InMemoryPubSub(); // fans out to this node's components
+  const counts = new Map<string, number>();
+
+  sub.on('message', (topic: string, raw: string) => local.publish(topic, JSON.parse(raw)));
+
+  return {
+    async publish(topic, payload) {
+      await pub.publish(topic, JSON.stringify(payload));
+    },
+    async subscribe(topic, handler) {
+      const off = local.subscribe(topic, handler);
+      const n = (counts.get(topic) ?? 0) + 1;
+      counts.set(topic, n);
+      if (n === 1) await sub.subscribe(topic); // one Redis subscription per topic per node
+      return async () => {
+        off();
+        const left = (counts.get(topic) ?? 1) - 1;
+        if (left > 0) return void counts.set(topic, left);
+        counts.delete(topic);
+        await sub.unsubscribe(topic);
+      };
+    }
+  };
+}
+
+new LiveTSServer({ app, pubsub: redisPubSub(process.env.REDIS_URL!) });
+```
+
+Notes for several nodes:
+
+- Payloads cross the network, so keep them JSON-serializable.
+- Publishing goes through Redis and back, so the sender's own components get
+  the message like everyone else's (the in-memory adapter behaves the same).
+- Each component still lives on the node that rendered it, and its WebSocket
+  must reach that node: use sticky sessions, and share `secret` between nodes
+  if a join may land elsewhere. Pub/sub only connects components to each
+  other, it doesn't move them.
+- Timers are per component and per node; a job that should run once
+  cluster-wide belongs outside LiveTS, publishing its result with
+  `server.broadcast`.
+
+`server.getStats()` reports `timers` and `subscriptions` held by live
+components, which is handy for spotting leaks.
 
 ### Client hooks (JS interop)
 
@@ -416,25 +586,25 @@ You can also define hooks in an inline script before the connector, or register 
 
 **Inside a callback, `this` has:**
 
-| member | |
-|---|---|
-| `el` | the element with `ts-hook` |
-| `componentId` | id of the owning LiveView |
+| member                     |                                                                                                                                                                                                                                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `el`                       | the element with `ts-hook`                                                                                                                                                                                                                                                                 |
+| `componentId`              | id of the owning LiveView                                                                                                                                                                                                                                                                  |
 | `pushEvent(name, payload)` | sends `["h", componentId, name, payload]` to the server; `payload` is any JSON value (default `{}`). Frames over 60 KiB are dropped with a console error, because the broker caps messages at 64 KiB. Frames sent while disconnected are queued (up to 100) and flushed after the re-join. |
-| `handleEvent(name, cb)` | calls `cb(payload)` for each server push `name`; returns an unsubscribe function |
+| `handleEvent(name, cb)`    | calls `cb(payload)` for each server push `name`; returns an unsubscribe function                                                                                                                                                                                                           |
 
 `this` also inherits from your hook object, so its helper methods are available as `this.helper()`.
 
 **Lifecycle:**
 
-| callback | called when |
-|---|---|
-| `mounted` | on page load, when the hook is registered later, and when a patch inserts or replaces an element with `ts-hook` |
-| `updated` | after a batch of patches touched the element itself (for example an attribute) or anything in its subtree. It is not called for the ignored children of a `ts-update="ignore"` region, because those are never patched. |
-| `destroyed` | the element was removed or replaced by a patch, or its `ts-hook` value changed |
-| `disconnected` / `reconnected` | the WebSocket dropped, or reconnected and re-joined |
+| callback                       | called when                                                                                                                                                                                                             |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mounted`                      | on page load, when the hook is registered later, and when a patch inserts or replaces an element with `ts-hook`                                                                                                         |
+| `updated`                      | after a batch of patches touched the element itself (for example an attribute) or anything in its subtree. It is not called for the ignored children of a `ts-update="ignore"` region, because those are never patched. |
+| `destroyed`                    | the element was removed or replaced by a patch, or its `ts-hook` value changed                                                                                                                                          |
+| `disconnected` / `reconnected` | the WebSocket dropped, or reconnected and re-joined                                                                                                                                                                     |
 
-**Server → hook.** `this.pushEvent(name, payload)` in a LiveView sends `["h", componentId, name, payload]` to the connection that joined the component. Use it to feed data to a widget without re-rendering it. A push made inside an event handler is delivered after that event's patch frame, so hooks that the patch inserted already receive it. A push for a component that is not currently joined is **dropped**. This covers pushes during `mount()`, before the first join, and while the client is reconnecting. Render initial data into the HTML (for example as `data-*` attributes) instead.
+**Server → hook.** `this.pushEvent(name, payload)` in a LiveView sends `["h", componentId, name, payload]` to the connection that joined the component. Use it to feed data to a widget without re-rendering it. A push made inside an event handler is delivered after that event's patch frame, so hooks that the patch inserted already receive it. A push from a timer or pub/sub handler is delivered after any render that the same callback requested with `setState`. A push for a component that is not currently joined is **dropped**. This covers pushes during `mount()`, before the first join, and while the client is reconnecting. Render initial data into the HTML (for example as `data-*` attributes) instead.
 
 ```ts
 @Event()
@@ -460,7 +630,7 @@ picked(payload: unknown) {
 }
 ```
 
-**Ignore regions.** With `ts-update="ignore"`, the server's differ never emits a patch for the element's children, and the client also skips any patch that would change them. The element's own attributes *are* still patched, and they are a good channel for passing small values to `updated()`. Sibling paths are unaffected. In three cases the region is re-created from the new render:
+**Ignore regions.** With `ts-update="ignore"`, the server's differ never emits a patch for the element's children, and the client also skips any patch that would change them. The element's own attributes _are_ still patched, and they are a good channel for passing small values to `updated()`. Sibling paths are unaffected. In three cases the region is re-created from the new render:
 
 - it gains or loses `ts-update="ignore"`;
 - its tag changes;
@@ -500,7 +670,7 @@ From an event handler, navigate with:
 }
 ```
 
-`navigate(to)` takes a same-origin path starting with `/`; `redirect(to)` also accepts an absolute `http(s)` URL. Both take `{ replace: true }` to replace the current history entry instead of adding one, and throw on any other target. The navigation is sent as `["n", { to, kind: 'live' | 'full', replace? }]` right after the patches for the event that requested it; a handler that throws does not navigate.
+Both also work from a timer or pub/sub handler; the navigation is sent after the component's next render. `navigate(to)` takes a same-origin path starting with `/`; `redirect(to)` also accepts an absolute `http(s)` URL. Both take `{ replace: true }` to replace the current history entry instead of adding one, and throw on any other target. The navigation is sent as `["n", { to, kind: 'live' | 'full', replace? }]` right after the patches for the event that requested it; a handler that throws does not navigate.
 
 ## Performance
 
@@ -528,7 +698,7 @@ differ sends one insert or remove instead of shifting every row's text.
 Check out the `examples/` directory for complete working examples:
 
 - **Counter** - Basic state management and events
-- **Chat** (coming soon) - Real-time messaging
+- **Counter fixtures** - `/fixtures/clock` (a timer-driven clock) and `/fixtures/chat?room=…&name=…` (pub/sub chat; open it in two browsers)
 - **Dashboard** (coming soon) - Complex UI with live data
 
 ## Development

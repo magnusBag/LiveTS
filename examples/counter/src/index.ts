@@ -5,6 +5,8 @@ import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
 import { NavAFixture, NavBFixture, liveNavComponents } from './fixtures/nav-components';
+import { ClockFixture, liveClocks } from './fixtures/clock-component';
+import { ChatFixture } from './fixtures/chat-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -42,6 +44,23 @@ server.registerComponent('/fixtures/nav-b', NavBFixture, { title: 'Nav B' });
 app.get('/fixtures/nav-status', c =>
   c.json({ active: liveNavComponents.has(c.req.query('id') ?? '') })
 );
+
+// Server-initiated updates: a timer-driven clock and a pub/sub chat
+server.registerComponent('/fixtures/clock', ClockFixture, { title: 'Clock fixture' });
+server.registerComponent('/fixtures/chat', ChatFixture, { title: 'Chat fixture' });
+// Which clock intervals are still ticking, plus server-wide timer/subscription counts
+app.get('/fixtures/clock/status', c =>
+  c.json({ liveClocks: [...liveClocks.keys()], stats: server.getStats() })
+);
+// Server-side broadcast from an ordinary HTTP route (POST {"from","text"})
+app.post('/fixtures/chat/:room/announce', async c => {
+  const body = await c.req.json().catch(() => ({}));
+  await server.broadcast(`chat:${c.req.param('room')}`, {
+    from: String(body.from ?? 'server'),
+    text: String(body.text ?? '')
+  });
+  return c.json({ ok: true });
+});
 
 // Start the Hono server
 serve({
