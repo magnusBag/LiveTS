@@ -6,6 +6,21 @@ rewrite. Both use release builds of the native module, on the same machine, on
 2026-12-21, with `npm run bench` / `node bench/run-all.mjs --root <old checkout>`.
 Raw JSON is in [`results/`](results/). For how to re-run, see [README.md](README.md).
 
+> **Re-run on the PR head (`e24e9aa`, after the dead-code pass).** The dead-code
+> pass removed the `console.log` in `scheduleRerender` (finding 7), which gave
+> about 7% more throughput. Numbers from that run (raw JSON in
+> `results/v2-e24e9aa/`):
+>
+> | Metric                           | v2 @ 79a7e6e                 | v2 @ e24e9aa                 |
+> | -------------------------------- | ---------------------------- | ---------------------------- |
+> | Round trip p50 / p99 (1 client)  | 0.165 / 0.24 ms              | 0.147 / 0.238 ms             |
+> | Round-trip events/s (sequential) | 5,810                        | 6,269                        |
+> | Throughput, C = 1 / 10 / 100     | 6,435 / 12,807 / 12,932 ev/s | 6,863 / 13,789 / 13,686 ev/s |
+> | p99 latency at C = 100           | 9.3 ms                       | 8.7 ms                       |
+> | Diff, ~50 KB page, one cell      | 3.45 ms                      | 2.99 ms                      |
+>
+> The tables below are from the `79a7e6e` run.
+
 ## Summary
 
 | Metric                                  | original @ ba12999        | v2 @ 79a7e6e                 | Change                       |
@@ -148,13 +163,13 @@ Notes on the tables:
    7.6 ms. The load generator used only ~40% of a core, so it was not the
    limit. Server CPU above 100% is the tokio broker threads.
 
-7. **Perf bug: an unconditional `console.log` on every `setState`.**
+7. **(Fixed in `d4e3e16`.) Perf bug: an unconditional `console.log` on every `setState`.**
    `packages/core/src/live-view.ts:337-340` (`scheduleRerender`, still marked
    TODO) logs `Scheduling re-render for component …` on each state change.
    With stdout sent to `/dev/null` it already costs ~10% of server CPU under
    load. Process stdout writes are synchronous for files and TTYs, so it costs
-   more with a real terminal or log file, and it floods production logs. Not
-   fixed here, as instructed.
+   more with a real terminal or log file, and it floods production logs. The
+   dead-code pass removed `scheduleRerender`; see the re-run at the top.
 8. **The v2 differ re-parses both documents on every event.** `HtmlDiffer::diff`
    calls `Html::parse_fragment` on the old and the new HTML each time
    (`packages/rust-core/src/differ.rs:94-95`), so cost grows linearly with page
@@ -163,11 +178,13 @@ Notes on the tables:
    event, so caching the parsed tree would roughly halve this. Moving the diff
    off the main thread (a napi `AsyncTask`) would let it run in parallel
    across components.
-9. **v2 has no keyed diffing.** Removing the first of 1000 rows sends one `x`
-   (remove) and 999 `t` (text) patches, 23.8 KB, where a keyed or LCS child
-   diff would send one remove. Inserting at the front would presumably behave
-   the same way (not measured). This is correct but wasteful. Appending is
-   cheap: one `i` op of ~99 B.
+9. **Unkeyed lists diff by position.** The benchmark lists have no `ts-key`,
+   so removing the first of 1000 rows sends one `x` (remove) and 999 `t`
+   (text) patches, 23.8 KB. The differ does match children by `ts-key`/`id`:
+   with `ts-key` on each `<li>`, the same removal is a single op,
+   `["p","c",[["x","0"]]]` (21 B), at a similar diff time (~1.5 ms for 1000
+   rows). Use `ts-key` on list items that can be inserted or removed anywhere
+   but the end.
 10. **v2 frames are ~57 B larger per increment.** Both directions carry the
     full 36-character component UUID (the original used 8 characters, which
     was ambiguous). A per-connection numeric handle assigned at join would get

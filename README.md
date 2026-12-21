@@ -339,12 +339,12 @@ render(): string {
 
 Interpolation rules:
 
-| Value | Renders as |
-| --- | --- |
-| string, number (incl. `0`), other objects | stringified and HTML-escaped (`& < > " '`) |
-| nested `html` template result or `raw(...)` | inserted as-is |
-| array | each item rendered by these rules, joined with `''` |
-| `null`, `undefined`, `false`, `true` | `''` (so ``${cond && html`...`}`` works) |
+| Value                                       | Renders as                                          |
+| ------------------------------------------- | --------------------------------------------------- |
+| string, number (incl. `0`), other objects   | stringified and HTML-escaped (`& < > " '`)          |
+| nested `html` template result or `raw(...)` | inserted as-is                                      |
+| array                                       | each item rendered by these rules, joined with `''` |
+| `null`, `undefined`, `false`, `true`        | `''` (so ``${cond && html`...`}`` works)            |
 
 Escaping makes values safe in text and quoted attributes. It does not make them safe inside `<script>`/`<style>`, unquoted attributes or URL attributes such as `href` (`javascript:` URLs are not filtered). Only pass HTML you control to `raw()`.
 
@@ -373,13 +373,24 @@ Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents
 
 ## Performance
 
-LiveTS is designed for performance:
+Rendering happens on the server. On each event LiveTS re-renders the
+component, diffs the old and new HTML in Rust (html5ever tree diff), and sends
+only the changed text, attributes and nodes over a persistent WebSocket.
 
-- **Intelligent diffing**: Only updates changed DOM elements
-- **Minimal payloads**: Sends targeted patches, not full HTML
-- **Rust-powered**: Core diffing algorithm written in Rust
-- **Class change detection**: Efficiently handles CSS class updates
-- **WebSocket optimization**: Persistent connections with minimal overhead
+Measured on a Ryzen 7 5800H laptop, loopback, release build (see
+[`bench/RESULTS.md`](bench/RESULTS.md); reproduce with `npm run bench`):
+
+|                                             |                                   |
+| ------------------------------------------- | --------------------------------- |
+| Event round trip, counter (p50 / p99)       | 0.15 / 0.24 ms                    |
+| Throughput, one Node process                | ~13,800 events/s (10–100 clients) |
+| Diff, counter / 1000-row list / ~50 KB page | 54 µs / 1.6 ms / 3.0 ms           |
+| Patch frame for a counter increment         | 65 B                              |
+
+Diff time grows roughly linearly with the component's HTML size, and diffs run
+on the main JS thread, so keep frequently updated components small. Add
+`ts-key` to list items that can be inserted or removed in the middle, so the
+differ sends one insert or remove instead of shifting every row's text.
 
 ## Examples
 
