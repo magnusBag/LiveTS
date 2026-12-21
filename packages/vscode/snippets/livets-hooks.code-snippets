@@ -1,0 +1,20 @@
+{
+  "LiveTS client hook": {
+    "prefix": ["livets-hook", "lvhook"],
+    "description": "A client hook for elements with ts-hook=\"Name\" (runs in the browser)",
+    "body": [
+      "window.LiveTS = window.LiveTS || {};",
+      "window.LiveTS.hooks = window.LiveTS.hooks || {};",
+      "window.LiveTS.hooks.${1:Name} = {",
+      "\tmounted() {",
+      "\t\t// this.el is the element; this.pushEvent(name, payload) calls an @Event() handler",
+      "\t\tthis.handleEvent('${2:update}', payload => {",
+      "\t\t\t$0",
+      "\t\t});",
+      "\t},",
+      "\tupdated() {},",
+      "\tdestroyed() {}",
+      "};"
+    ]
+  }
+}

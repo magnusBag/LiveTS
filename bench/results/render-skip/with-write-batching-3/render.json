@@ -1,0 +1,48 @@
+{
+  "bench": "render",
+  "version": "v2",
+  "root": "t3-05e83e53-f6f5c0da70f6518f",
+  "rev": "e7b39fb",
+  "pageBytes": 2297,
+  "render": {
+    "requests": 1000,
+    "p50Ms": 0.193,
+    "p95Ms": 0.334,
+    "p99Ms": 0.564,
+    "meanMs": 0.222,
+    "reqPerSecSequential": 4502
+  },
+  "unjoinedGets": 10000,
+  "unjoinedGetsPerSec": 6493,
+  "joinTimeoutMs": 2000,
+  "memory": [
+    {
+      "label": "baseline (after render phase + one join timeout)",
+      "rssMB": 109.7,
+      "heapUsedMB": 10.5,
+      "externalMB": 4.5,
+      "activeComponents": 0
+    },
+    {
+      "label": "after 10000 GETs (no join)",
+      "rssMB": 166.1,
+      "heapUsedMB": 26.7,
+      "externalMB": 4.5,
+      "activeComponents": 10000
+    },
+    {
+      "label": "+3500 ms (past join timeout)",
+      "rssMB": 166.9,
+      "heapUsedMB": 10.4,
+      "externalMB": 4.5,
+      "activeComponents": 0
+    },
+    {
+      "label": "+8500 ms",
+      "rssMB": 146.5,
+      "heapUsedMB": 10.3,
+      "externalMB": 4.5,
+      "activeComponents": 0
+    }
+  ]
+}

@@ -1,0 +1,119 @@
+{
+  "bench": "push",
+  "version": "v2",
+  "root": "livets-nobatch",
+  "rev": "e7b39fb",
+  "durationS": 5,
+  "rate": 100,
+  "burst": 100,
+  "runs": [
+    {
+      "scenario": "steady",
+      "mode": "steady",
+      "renderBatchMs": 0,
+      "clients": 20,
+      "componentsPerConnection": 1,
+      "messagesPublished": 501,
+      "framesReceived": 10020,
+      "framesPerComponentPerMessage": 1,
+      "kbPerSec": 268,
+      "latencyMs": {
+        "p50": 2.82,
+        "p99": 8.87,
+        "max": 33.46
+      },
+      "serverCpuPct": 57,
+      "componentsWithLastMessage": "20/20"
+    },
+    {
+      "scenario": "steady",
+      "mode": "steady",
+      "renderBatchMs": 16,
+      "clients": 20,
+      "componentsPerConnection": 1,
+      "messagesPublished": 501,
+      "framesReceived": 4107,
+      "framesPerComponentPerMessage": 0.41,
+      "kbPerSec": 218,
+      "latencyMs": {
+        "p50": 17.24,
+        "p99": 31.57,
+        "max": 48.65
+      },
+      "serverCpuPct": 32,
+      "componentsWithLastMessage": "20/20"
+    },
+    {
+      "scenario": "burst",
+      "mode": "burst",
+      "renderBatchMs": 0,
+      "clients": 20,
+      "componentsPerConnection": 1,
+      "messagesPublished": 500,
+      "framesReceived": 100,
+      "framesPerComponentPerMessage": 0.01,
+      "kbPerSec": 68,
+      "latencyMs": {
+        "p50": 3.23,
+        "p99": 6.41,
+        "max": 6.78
+      },
+      "serverCpuPct": 1,
+      "componentsWithLastMessage": "20/20"
+    },
+    {
+      "scenario": "burst",
+      "mode": "burst",
+      "renderBatchMs": 16,
+      "clients": 20,
+      "componentsPerConnection": 1,
+      "messagesPublished": 500,
+      "framesReceived": 100,
+      "framesPerComponentPerMessage": 0.01,
+      "kbPerSec": 68,
+      "latencyMs": {
+        "p50": 17.23,
+        "p99": 20.22,
+        "max": 20.52
+      },
+      "serverCpuPct": 1,
+      "componentsWithLastMessage": "20/20"
+    },
+    {
+      "scenario": "multi",
+      "mode": "steady",
+      "renderBatchMs": 0,
+      "clients": 4,
+      "componentsPerConnection": 5,
+      "messagesPublished": 501,
+      "framesReceived": 10020,
+      "framesPerComponentPerMessage": 1,
+      "kbPerSec": 268,
+      "latencyMs": {
+        "p50": 2.56,
+        "p99": 21.19,
+        "max": 41.98
+      },
+      "serverCpuPct": 51,
+      "componentsWithLastMessage": "20/20"
+    },
+    {
+      "scenario": "multi",
+      "mode": "steady",
+      "renderBatchMs": 16,
+      "clients": 4,
+      "componentsPerConnection": 5,
+      "messagesPublished": 501,
+      "framesReceived": 4489,
+      "framesPerComponentPerMessage": 0.448,
+      "kbPerSec": 221,
+      "latencyMs": {
+        "p50": 15.95,
+        "p99": 24.41,
+        "max": 58.89
+      },
+      "serverCpuPct": 31,
+      "componentsWithLastMessage": "20/20"
+    }
+  ]
+}

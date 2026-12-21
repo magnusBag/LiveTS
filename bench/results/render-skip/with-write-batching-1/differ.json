@@ -1,0 +1,239 @@
+{
+  "bench": "differ",
+  "version": "v2",
+  "root": "t3-05e83e53-f6f5c0da70f6518f",
+  "rev": "e7b39fb",
+  "results": [
+    {
+      "case": "counter: count 0→1",
+      "inputBytes": {
+        "old": 1666,
+        "new": 1660
+      },
+      "iterations": 24025,
+      "meanUs": 79.33,
+      "p50Us": 62.02,
+      "p99Us": 186.13,
+      "frameBytes": 161,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "a": 1,
+        "t": 2
+      },
+      "patchCount": 3,
+      "sampleFrame": "[\"p\",\"9f3bad93-872f-45f6-9e33-5f9844311eff\",[[\"a\",\"1.0\",\"class\",\"text-green-600 font-bold\"],[\"t\",\"1.0\",\"1\"],[\"t\",\"5\",\"\\n          Count is positive\\n        \"]]]",
+      "error": null
+    },
+    {
+      "case": "list 10: change 1 row text",
+      "inputBytes": {
+        "old": 392,
+        "new": 398
+      },
+      "iterations": 61466,
+      "meanUs": 29.3,
+      "p50Us": 28.15,
+      "p99Us": 52.87,
+      "frameBytes": 72,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "t": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"e0686eb5-0c05-4d78-8fc9-8719eec58462\",[[\"t\",\"1.5\",\"Row CHANGED\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 10: append 1 row",
+      "inputBytes": {
+        "old": 392,
+        "new": 425
+      },
+      "iterations": 60186,
+      "meanUs": 30.04,
+      "p50Us": 29.54,
+      "p99Us": 41.14,
+      "frameBytes": 97,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "i": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"e07780ab-f780-46e9-a187-9957f21c379d\",[[\"i\",\"1\",10,\"<li class=\\\"row\\\">Row APPENDED</li>\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 10: remove first row",
+      "inputBytes": {
+        "old": 392,
+        "new": 366
+      },
+      "iterations": 53950,
+      "meanUs": 33.8,
+      "p50Us": 29.33,
+      "p99Us": 72.36,
+      "frameBytes": 238,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "x": 1,
+        "t": 9
+      },
+      "patchCount": 10,
+      "sampleFrame": "[\"p\",\"3274a09e-b23f-4563-81d6-c88a5f97d196\",[[\"x\",\"1.9\"],[\"t\",\"1.0\",\"Row 1\"],[\"t\",\"1.1\",\"Row 2\"],[\"t\",\"1.2\",\"Row 3\"],[\"t\",\"1.3\",\"Row 4\"],[\"t\",\"1.4\",\"Row 5\"],[\"t\",\"1.5\",\"Row 6\"],[\"t\",\"1.6\",\"Row 7\"],[\"t\",\"1.7\",\"Row 8\"],[\"t\",\"1.8\",\"Row 9\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 100: change 1 row text",
+      "inputBytes": {
+        "old": 2822,
+        "new": 2827
+      },
+      "iterations": 9916,
+      "meanUs": 198.37,
+      "p50Us": 193.18,
+      "p99Us": 342.5,
+      "frameBytes": 73,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "t": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"dfc1d792-cb2f-4b0c-ad22-d32cd7480159\",[[\"t\",\"1.50\",\"Row CHANGED\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 100: append 1 row",
+      "inputBytes": {
+        "old": 2822,
+        "new": 2855
+      },
+      "iterations": 9756,
+      "meanUs": 201.8,
+      "p50Us": 197.23,
+      "p99Us": 280.49,
+      "frameBytes": 98,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "i": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"86866798-321a-420e-baf8-5f6e8b015772\",[[\"i\",\"1\",100,\"<li class=\\\"row\\\">Row APPENDED</li>\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 100: remove first row",
+      "inputBytes": {
+        "old": 2822,
+        "new": 2796
+      },
+      "iterations": 8570,
+      "meanUs": 230.03,
+      "p50Us": 223.77,
+      "p99Us": 345.79,
+      "frameBytes": 2218,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "x": 1,
+        "t": 99
+      },
+      "patchCount": 100,
+      "sampleFrame": "[\"p\",\"77b5cf02-3a44-475a-87ea-96c53f119d74\",[[\"x\",\"1.99\"],[\"t\",\"1.0\",\"Row 1\"],[\"t\",\"1.1\",\"Row 2\"],[\"t\",\"1.2\",\"Row 3\"],[\"t\",\"1.3\",\"Row 4\"],[\"t\",\"1.4\",\"Row 5\"],[\"t\",\"1.5\",\"Row 6\"],[\"t\",\"1.6\",\"Row 7\"],[\"t\",\"1.7\",\"Row 8\"],[\"t\",\"1.8\",\"Row 9\"],[\"t\",\"1.9\",\"Row 10\"],[\"t\",\"1.10\",\"Row 11\"],[\"t\",\"1.11\",\"Row 12\"],[\"t\",\"1.12\",\"Row 13\"],[\"t\",\"1.13\",\"Row 14\"],[\"t\",\"1.14\",\"Row 15\"],[\"t\",\"1.15\",\"Row 16\"],[\"t\",\"1.16\",\"Row 17\"],[\"t\",\"1.17\",\"Row 18\"],[\"t\",\"1.18\",\"Row 19\"],[\"t\",\"1.19\",\"Row 20\"],[\"t\",\"1.20\",\"Row 21\"],[\"t\",\"1.21\",\"Row 22\"],[\"t\",\"1.22\",\"Row 23\"],[\"t\",\"1.23\",\"Row 24\"],[\"t\",\"1.24\",\"Row 25\"],[\"t\",\"1.25\"…",
+      "error": null
+    },
+    {
+      "case": "list 1000: change 1 row text",
+      "inputBytes": {
+        "old": 28022,
+        "new": 28026
+      },
+      "iterations": 1018,
+      "meanUs": 1962.52,
+      "p50Us": 1847.24,
+      "p99Us": 3724.38,
+      "frameBytes": 74,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "t": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"f59fa672-b8cf-4da0-ad7c-7c5e17e0ce9d\",[[\"t\",\"1.500\",\"Row CHANGED\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 1000: append 1 row",
+      "inputBytes": {
+        "old": 28022,
+        "new": 28055
+      },
+      "iterations": 1025,
+      "meanUs": 1947.87,
+      "p50Us": 1860.17,
+      "p99Us": 3279.07,
+      "frameBytes": 99,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "i": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"ebda4589-b96d-4a5e-a91f-4087adbdd085\",[[\"i\",\"1\",1000,\"<li class=\\\"row\\\">Row APPENDED</li>\"]]]",
+      "error": null
+    },
+    {
+      "case": "list 1000: remove first row",
+      "inputBytes": {
+        "old": 28022,
+        "new": 27996
+      },
+      "iterations": 899,
+      "meanUs": 2222.82,
+      "p50Us": 2118.3,
+      "p99Us": 4050.34,
+      "frameBytes": 23818,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "x": 1,
+        "t": 999
+      },
+      "patchCount": 1000,
+      "sampleFrame": "[\"p\",\"6afc54ee-fbc7-425f-ba48-0fa7a85df7ec\",[[\"x\",\"1.999\"],[\"t\",\"1.0\",\"Row 1\"],[\"t\",\"1.1\",\"Row 2\"],[\"t\",\"1.2\",\"Row 3\"],[\"t\",\"1.3\",\"Row 4\"],[\"t\",\"1.4\",\"Row 5\"],[\"t\",\"1.5\",\"Row 6\"],[\"t\",\"1.6\",\"Row 7\"],[\"t\",\"1.7\",\"Row 8\"],[\"t\",\"1.8\",\"Row 9\"],[\"t\",\"1.9\",\"Row 10\"],[\"t\",\"1.10\",\"Row 11\"],[\"t\",\"1.11\",\"Row 12\"],[\"t\",\"1.12\",\"Row 13\"],[\"t\",\"1.13\",\"Row 14\"],[\"t\",\"1.14\",\"Row 15\"],[\"t\",\"1.15\",\"Row 16\"],[\"t\",\"1.16\",\"Row 17\"],[\"t\",\"1.17\",\"Row 18\"],[\"t\",\"1.18\",\"Row 19\"],[\"t\",\"1.19\",\"Row 20\"],[\"t\",\"1.20\",\"Row 21\"],[\"t\",\"1.21\",\"Row 22\"],[\"t\",\"1.22\",\"Row 23\"],[\"t\",\"1.23\",\"Row 24\"],[\"t\",\"1.24\",\"Row 25\"],[\"t\",\"1.25…",
+      "error": null
+    },
+    {
+      "case": "page ~50KB: change 1 cell",
+      "inputBytes": {
+        "old": 50155,
+        "new": 50160
+      },
+      "iterations": 564,
+      "meanUs": 3545.03,
+      "p50Us": 3441.87,
+      "p99Us": 5520.15,
+      "frameBytes": 80,
+      "frameIsNull": false,
+      "frameValidJson": true,
+      "patchOps": {
+        "t": 1
+      },
+      "patchCount": 1,
+      "containsNewContent": true,
+      "sampleFrame": "[\"p\",\"2bb96c33-a0c7-4510-a078-5235320d9a3c\",[[\"t\",\"49.2.0.2.2\",\"CHANGED-CELL\"]]]",
+      "error": null
+    }
+  ]
+}

@@ -50,7 +50,7 @@ export declare class LiveTsEngine {
   renderComponentMessageAsync(componentId: string, oldHtml: string, newHtml: string): Promise<string | null>
   /**
    * Parses a raw client→server frame (wire protocol v2) and returns it
-   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?,meta?}`,
    * `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
    * `{"kind":"l",componentId}` or `{"kind":"p"}`.
    */

@@ -1,0 +1,1 @@
+{ "title": "Live poll shared by all visitors", "difficulty": 4, "features": ["shared state", "pub/sub", "per-visitor state"] }

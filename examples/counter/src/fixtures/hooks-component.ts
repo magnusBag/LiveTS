@@ -22,7 +22,7 @@ interface HooksState {
   show: boolean;
 }
 
-export class HooksFixture extends LiveView {
+export class HooksFixture extends LiveView<HooksState> {
   protected state: HooksState = { renders: 0, batch: 0, received: -1, show: true };
 
   mount(): void {
@@ -43,9 +43,9 @@ export class HooksFixture extends LiveView {
       <h1>Hooks fixture</h1>
       <p class="render-count">${renders}</p>
       <p class="hook-received">${received}</p>
-      <button id="rerender" ts-on:click="rerender">Re-render</button>
-      <button id="feed" ts-on:click="feed">Feed</button>
-      <button id="toggle" ts-on:click="toggle">Toggle</button>
+      <button id="rerender" ts-on:click=${this.handler('rerender')}>Re-render</button>
+      <button id="feed" ts-on:click=${this.handler('feed')}>Feed</button>
+      <button id="toggle" ts-on:click=${this.handler('toggle')}>Toggle</button>
       ${widget}
       <div id="late" ts-hook="Late" ts-update="ignore"></div>
     </div>`;

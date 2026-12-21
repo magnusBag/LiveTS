@@ -1,0 +1,38 @@
+{
+  "LiveTS component": {
+    "prefix": ["livets-component", "lvcomponent"],
+    "description": "A LiveView component with state, a template and an @Event() handler",
+    "body": [
+      "import { LiveView, Event, html } from '@magnusbag/livets-core';",
+      "",
+      "export class ${1:MyComponent} extends LiveView {",
+      "\tmount() {",
+      "\t\tthis.setState({ ${2:count}: ${3:0} });",
+      "\t}",
+      "",
+      "\trender() {",
+      "\t\treturn html`",
+      "\t\t\t<div>",
+      "\t\t\t\t<p>\\${this.state.${2:count}}</p>",
+      "\t\t\t\t<button ts-on:click=\"${4:increment}\">${5:+1}</button>",
+      "\t\t\t</div>",
+      "\t\t`;",
+      "\t}",
+      "",
+      "\t@Event() ${4:increment}() {",
+      "\t\tthis.setState({ ${2:count}: this.state.${2:count} + 1 });$0",
+      "\t}",
+      "}",
+      ""
+    ]
+  },
+  "LiveTS event handler": {
+    "prefix": ["livets-event", "lvevent"],
+    "description": "A method the browser can call with ts-on:<event>=\"name\"",
+    "body": [
+      "@Event() ${1:handleClick}(${2:payload: { target?: { value?: string; checked?: boolean } }}) {",
+      "\t$0",
+      "}"
+    ]
+  }
+}
