@@ -240,7 +240,9 @@ export class LiveTSServer {
           ? options.effects
           : new EffectRuntime(options.effects ?? {}),
       reporter: this.reporter,
-      inspectRender: this.dev ? (component, html) => this.inspectRender(component, html) : undefined,
+      inspectRender: this.dev
+        ? (component, html) => this.inspectRender(component, html)
+        : undefined,
       reportError: this.introspector
         ? (componentId, what, error) => this.introspector?.recordError(componentId, what, error)
         : undefined
@@ -1151,7 +1153,14 @@ export class LiveTSServer {
     }
 
     this.activeComponents.set(componentId, component);
-    this.introspector?.componentMounted(componentId, ComponentClass.name, route, props, 0, 'recovery');
+    this.introspector?.componentMounted(
+      componentId,
+      ComponentClass.name,
+      route,
+      props,
+      0,
+      'recovery'
+    );
     this.setCachedHtml(componentId, html);
     this.componentConnection.set(componentId, connectionId);
     let set = this.connectionComponents.get(connectionId);
@@ -1527,12 +1536,21 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     if (!component) return false;
 
+    const dev = this.introspector;
     if (isUnhandledEvent(component, eventName)) {
       this.reportNotAllowedEvent(connectionId, component, eventName);
+      dev?.record({
+        componentId,
+        kind: 'error',
+        name: String(eventName).slice(0, 128),
+        source,
+        payload,
+        error: `Rejected event '${String(eventName).slice(0, 128)}': ${component.constructor.name} has no such event handler`,
+        message: `Valid handlers: ${component._listEventHandlers().join(', ') || '(none)'}. Declare one with @Event(), a static \`events\` list or this.on().`
+      });
       return false;
     }
 
-    const dev = this.introspector;
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
     // Only events that reach a handler are inputs worth replaying
@@ -1907,7 +1925,12 @@ export class LiveTSServer {
     // Disconnected or destroyed meanwhile: skip; a rejoin re-syncs the client
     if (connectionId === undefined || !component || !component.isMounted()) return;
     try {
-      this.renderAndPush(connectionId, componentId, component, 'server (setState outside an event)');
+      this.renderAndPush(
+        connectionId,
+        componentId,
+        component,
+        'server (setState outside an event)'
+      );
     } catch (e) {
       component._takeNavigation();
       this.reportComponentError(connectionId, component, 'render', e);
@@ -1963,7 +1986,7 @@ export class LiveTSServer {
    * nothing beyond the usual ack: no message, no stack.
    */
   private reportComponentError(
-    connectionId: string,
+    connectionId: string | undefined,
     component: LiveView,
     kind: DevErrorKind,
     error: unknown,
@@ -1980,7 +2003,11 @@ export class LiveTSServer {
   }
 
   /** A `ts-on:` event that names no allowlisted handler (a common mistake). */
-  private reportNotAllowedEvent(connectionId: string, component: LiveView, event: string): void {
+  private reportNotAllowedEvent(
+    connectionId: string | undefined,
+    component: LiveView,
+    event: string
+  ): void {
     const record = this.reportFor(component, component._unknownEventReport(event));
     this.sendDevError(connectionId, 'event-not-allowed', record);
   }
@@ -1995,8 +2022,13 @@ export class LiveTSServer {
   }
 
   /** Dev only: sends a coded error to the browser overlay. */
-  private sendDevError(connectionId: string, kind: DevErrorKind, record: ErrorRecord): void {
-    if (!this.dev) return;
+  private sendDevError(
+    connectionId: string | undefined,
+    kind: DevErrorKind,
+    record: ErrorRecord
+  ): void {
+    // No browser to show it to (e.g. an event dispatched by the dev tools)
+    if (!this.dev || connectionId === undefined) return;
     this.send(
       connectionId,
       encodeDevErrorFrame({
