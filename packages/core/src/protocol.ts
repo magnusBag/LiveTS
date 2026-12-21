@@ -8,11 +8,13 @@
  *   ["j", componentId, joinToken]                            join
  *   ["h", componentId, eventName, payload]                   hook event (payload: any JSON)
  *   ["p"]                                                    ping
+ *   ["l", componentId]                                       leave (navigated away)
  *
  * Server → client:
  *   ["p", componentId, [patch, ...]]   patches; patch = [op, target, ...args]
  *   ["h", componentId, eventName, payload]   push to the component's client hooks
  *   ["r"]                              reload the page (unknown component)
+ *   ["n", {to, kind, replace?}]        navigate: kind "live" (no reload) or "full"
  *
  * Patch target is a path of element-child indices from the component root
  * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
@@ -33,7 +35,8 @@ export type ClientFrame =
     }
   | { kind: 'j'; componentId: string; token: string }
   | { kind: 'h'; componentId: string; eventName: string; payload: unknown }
-  | { kind: 'p' };
+  | { kind: 'p' }
+  | { kind: 'l'; componentId: string };
 
 export type WirePatch = [op: string, target: string, ...args: string[]];
 
@@ -90,6 +93,9 @@ export function parseClientFrame(raw: string): ClientFrame {
       payload: parts[3]
     };
   }
+  if (kind === 'l' && parts.length === 2) {
+    return { kind: 'l', componentId: nonEmptyString(parts[1], 'componentId') };
+  }
   throw new Error(`Unknown frame kind '${kind}' with ${parts.length} elements`);
 }
 
@@ -108,3 +114,22 @@ export function encodeHookFrame(componentId: string, eventName: string, payload:
 
 /** Server→client frame telling the browser to reload the page. */
 export const RELOAD_FRAME = JSON.stringify(['r']);
+
+// ===== Navigation =====
+
+/** How the browser should follow a server-requested navigation. */
+export interface NavigateFrame {
+  /** Target URL. For `live` a same-origin path ("/x?y#z"). */
+  to: string;
+  /** `live`: swap in the new view over the open socket; `full`: normal page load. */
+  kind: 'live' | 'full';
+  /** Replace the current history entry instead of pushing one. */
+  replace?: boolean;
+}
+
+/** Encodes a server→client navigation frame: `["n", {to, kind, replace?}]`. */
+export function encodeNavigateFrame(nav: NavigateFrame): string {
+  const body: NavigateFrame = { to: nav.to, kind: nav.kind };
+  if (nav.replace) body.replace = true;
+  return JSON.stringify(['n', body]);
+}

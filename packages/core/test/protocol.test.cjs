@@ -2,7 +2,12 @@
 // Run after `npm run build` (needs dist/ and the native rust-core module).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseClientFrame, encodePatchFrame, encodeHookFrame } = require('../dist/protocol.js');
+const {
+  parseClientFrame,
+  encodePatchFrame,
+  encodeHookFrame,
+  encodeNavigateFrame
+} = require('../dist/protocol.js');
 
 let engine = null;
 try {
@@ -22,7 +27,8 @@ const frames = [
   JSON.stringify(['p']),
   JSON.stringify(['h', ID, 'point', { x: [1, 2.5, null], s: NASTY, ok: true }]),
   JSON.stringify(['h', ID, 'n', null]),
-  JSON.stringify(['h', ID, 'n', 42])
+  JSON.stringify(['h', ID, 'n', 42]),
+  JSON.stringify(['l', ID])
 ];
 const invalid = [
   '"p"',
@@ -34,7 +40,11 @@ const invalid = [
   '["h","","x",1]',
   '["h","id","",1]',
   '["h","id",1,1]',
-  '["h","id","x",1,2]'
+  '["h","id","x",1,2]',
+  '["l"]',
+  '["l",""]',
+  '["l",1]',
+  '["l","id","x"]'
 ];
 
 test('TS parser decodes v2 frames losslessly', () => {
@@ -55,6 +65,7 @@ test('TS parser decodes v2 frames losslessly', () => {
     payload: { x: [1, 2.5, null], s: NASTY, ok: true }
   });
   assert.deepEqual(parseClientFrame(frames[5]).payload, null);
+  assert.deepEqual(parseClientFrame(frames[7]), { kind: 'l', componentId: ID });
   for (const raw of invalid) assert.throws(() => parseClientFrame(raw), raw);
 });
 
@@ -101,4 +112,15 @@ test('TS hook frame encoding', () => {
     { v: [1, NASTY] }
   ]);
   assert.deepEqual(JSON.parse(encodeHookFrame(ID, 'data', undefined)), ['h', ID, 'data', null]);
+});
+
+test('TS navigate frame encoding', () => {
+  assert.deepEqual(JSON.parse(encodeNavigateFrame({ to: '/a?b=1#c', kind: 'live' })), [
+    'n',
+    { to: '/a?b=1#c', kind: 'live' }
+  ]);
+  assert.deepEqual(
+    JSON.parse(encodeNavigateFrame({ to: 'https://x.test/', kind: 'full', replace: true })),
+    ['n', { to: 'https://x.test/', kind: 'full', replace: true }]
+  );
 });

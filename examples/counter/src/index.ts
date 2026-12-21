@@ -4,6 +4,7 @@ import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
+import { NavAFixture, NavBFixture, liveNavComponents } from './fixtures/nav-components';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -33,6 +34,14 @@ app.get('/fixtures/hooks.js', c => {
   c.header('Content-Type', 'application/javascript');
   return c.body(HOOKS_FIXTURE_SCRIPT);
 });
+
+// Live navigation fixtures; nav-status tells the e2e suite whether a nav
+// fixture component is still mounted on the server.
+server.registerComponent('/fixtures/nav-a', NavAFixture, { title: 'Nav A' });
+server.registerComponent('/fixtures/nav-b', NavBFixture, { title: 'Nav B' });
+app.get('/fixtures/nav-status', c =>
+  c.json({ active: liveNavComponents.has(c.req.query('id') ?? '') })
+);
 
 // Start the Hono server
 serve({

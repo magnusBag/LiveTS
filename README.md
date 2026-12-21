@@ -468,6 +468,40 @@ picked(payload: unknown) {
 
 Without the native Rust engine, the server falls back to replacing the whole component, which also re-creates hooks.
 
+### Navigation
+
+Mark a link with `ts-nav` to follow it without a full page reload:
+
+```html
+<a href="/items" ts-nav>All items</a>
+```
+
+On a plain left click the client fetches the page with the `X-LiveTS-Nav: 1` header. The route answers with a small JSON payload (`{ livets: 1, title, html, styles, scripts }`) instead of the full layout; the component is mounted and gets its join token exactly as for a normal GET. The client then:
+
+1. sends `["l", id]` for each component on the old page, so the server unmounts it at once instead of waiting for the join timeout;
+2. calls `destroyed` on client hooks in the old content, then replaces the content of the layout's `[data-livets-root]` element with the new markup;
+3. sets `document.title` and calls `history.pushState`;
+4. joins the new component(s) on the WebSocket that is already open, then calls `mounted` on hooks in the new content;
+5. scrolls to the top, or to the element named by the URL's `#hash`.
+
+Back and forward (`popstate`) work the same way without pushing history, and going back restores the scroll position. While the fetch runs, `<html>` has the class `ts-loading`.
+
+Clicks with a modifier key or a button other than the left one, links with a `target` (other than `_self`) or `download`, links to another origin and same-page `#hash` links are left to the browser. If the response is not a LiveTS page (an error status, a non-LiveTS route, a redirect to another origin) or the target page needs stylesheets or scripts the current page has not loaded, the client falls back to a normal page load.
+
+From an event handler, navigate with:
+
+```typescript
+@Event() async save() {
+  await db.save(this.state.item);
+  this.navigate('/items'); // live, like a ts-nav link
+}
+@Event() logout() {
+  this.redirect('/login', { replace: true }); // full page load
+}
+```
+
+`navigate(to)` takes a same-origin path starting with `/`; `redirect(to)` also accepts an absolute `http(s)` URL. Both take `{ replace: true }` to replace the current history entry instead of adding one, and throw on any other target. The navigation is sent as `["n", { to, kind: 'live' | 'full', replace? }]` right after the patches for the event that requested it; a handler that throws does not navigate.
+
 ## Performance
 
 Rendering happens on the server. On each event LiveTS re-renders the

@@ -5,6 +5,7 @@
 //! - `["j", componentId, joinToken]`
 //! - `["h", componentId, eventName, payload]` (client hook event)
 //! - `["p"]`
+//! - `["l", componentId]`
 
 use crate::types::*;
 use serde_json::Value;
@@ -55,6 +56,9 @@ impl EventParser {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 event_name: non_empty_str(&parts[2], "eventName")?,
                 payload: parts[3].clone(),
+            }),
+            ("l", 2) => Ok(ClientFrame::Leave {
+                component_id: non_empty_str(&parts[1], "componentId")?,
             }),
             (kind, len) => Err(LiveTSError::InvalidInput(format!(
                 "Unknown frame kind '{}' with {} elements",
@@ -184,6 +188,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_leave_frame() {
+        let parser = EventParser::new();
+        let frame = format!(r#"["l","{}"]"#, ID);
+        let parsed = parser.parse_frame(&frame).unwrap();
+        assert_eq!(
+            parsed,
+            ClientFrame::Leave {
+                component_id: ID.to_string()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!({ "kind": "l", "componentId": ID })
+        );
+    }
+
+    #[test]
     fn test_ping_message() {
         let parser = EventParser::new();
         assert!(parser.is_ping(r#"["p"]"#));
@@ -213,6 +234,10 @@ mod tests {
             r#"["h","id","",1]"#,
             r#"["h","id",5,1]"#,
             r#"["h","id","evt",1,2]"#,
+            r#"["l"]"#,
+            r#"["l",""]"#,
+            r#"["l",1]"#,
+            r#"["l","id","extra"]"#,
         ];
         for frame in invalid {
             assert!(

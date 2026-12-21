@@ -16,9 +16,10 @@ pub type ComponentId = String;
 /// - `["h", componentId, eventName, payload]` (client hook event; `payload`
 ///   is any JSON value)
 /// - `["p"]`
+/// - `["l", componentId]` (leave: the client navigated away from it)
 ///
 /// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
-/// TypeScript (serialized as `{"kind": "e" | "j" | "h" | "p", ...}`).
+/// TypeScript (serialized as `{"kind": "e" | "j" | "h" | "p" | "l", ...}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ClientFrame {
@@ -40,6 +41,8 @@ pub enum ClientFrame {
     },
     #[serde(rename = "p")]
     Ping,
+    #[serde(rename = "l", rename_all = "camelCase")]
+    Leave { component_id: String },
 }
 
 /// Component HTML cache entry

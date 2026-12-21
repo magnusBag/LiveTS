@@ -2,7 +2,7 @@
  * LiveTS Server - HTTP and WebSocket server for LiveTS applications
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { readFileSync } from 'fs';
 import { LiveView } from './live-view';
 import { renderLayout } from './renderer';
@@ -12,6 +12,7 @@ import {
   parseClientFrame,
   encodePatchFrame,
   encodeHookFrame,
+  encodeNavigateFrame,
   RELOAD_FRAME,
   type ClientFrame
 } from './protocol';
@@ -148,6 +149,12 @@ export class LiveTSServer {
         // Cache the initial HTML for diffing
         this.setCachedHtml(componentId, html);
 
+        // Same mount + token path for both; caches must key on the nav header.
+        c.header('Vary', 'X-LiveTS-Nav');
+        if (c.req.header(LiveTSServer.NAV_HEADER) === '1') {
+          return this.navResponse(c, html, options);
+        }
+
         const fullHtml = this.wrapInLayout(html, options);
 
         return c.html(fullHtml);
@@ -219,6 +226,22 @@ export class LiveTSServer {
       this.connectionComponents.set(connectionId, set);
     }
     set.add(componentId);
+    return true;
+  }
+
+  /**
+   * Destroys a component the client navigated away from (`["l", componentId]`).
+   * Only the connection that joined the component may leave it; anything else
+   * is ignored. Returns true if the component was destroyed.
+   */
+  async handleLeave(connectionId: string, componentId: string): Promise<boolean> {
+    if (
+      typeof componentId !== 'string' ||
+      this.componentConnection.get(componentId) !== connectionId
+    ) {
+      return false;
+    }
+    await this.destroyComponent(componentId);
     return true;
   }
 
@@ -487,6 +510,9 @@ export class LiveTSServer {
       case 'h':
         await this.handleHookEvent(connectionId, frame.componentId, frame.eventName, frame.payload);
         return;
+      case 'l':
+        await this.handleLeave(connectionId, frame.componentId);
+        return;
     }
   }
 
@@ -520,6 +546,7 @@ export class LiveTSServer {
       newHtml = component._render();
     } catch (e) {
       console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
+      component._takeNavigation(); // a failed handler does not navigate
       return;
     }
 
@@ -529,6 +556,34 @@ export class LiveTSServer {
     if (message) {
       this.send(connectionId, message);
     }
+    this.flushNavigation(connectionId, component);
+  }
+
+  // ----- Navigation -----
+
+  /** Request header the client sets when it fetches a page for live navigation. */
+  private static readonly NAV_HEADER = 'X-LiveTS-Nav';
+
+  /**
+   * Live-navigation payload: just the rendered component(s) and what the client
+   * needs to swap them in, instead of the full layout. The client falls back
+   * to a full page load unless it gets this exact shape (`livets: 1`).
+   */
+  private navResponse(c: Context, html: string, options?: RenderOptions): Response {
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      livets: 1,
+      title: options?.title ?? 'LiveTS App',
+      html,
+      styles: options?.styles ?? [],
+      scripts: options?.scripts ?? []
+    });
+  }
+
+  /** Sends a navigation the component requested (navigate/redirect), after its patches. */
+  private flushNavigation(connectionId: string, component: LiveView): void {
+    const nav = component._takeNavigation();
+    if (nav) this.send(connectionId, encodeNavigateFrame(nav));
   }
 
   private scheduleReap(componentId: string, delayMs: number): void {
