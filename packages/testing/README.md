@@ -19,7 +19,18 @@ await view.advanceTime(1000); // fake clock for this.setTimeout/setInterval
 await view.unmount();
 ```
 
-See "Testing components" in the main README for the full API.
+Explore random event sequences against a component's schemas and invariants
+(fast-check; failures shrink to the shortest sequence):
+
+```typescript
+import { explore, assertExplore } from '@magnusbag/livets-testing';
+
+await assertExplore(Todos, { runs: 200, seed: 1 }); // throws a readable report
+const result = await explore(Todos, { seed: 1 });   // { ok, failure: { invariant, steps, stateBefore, stateAfter, seed } }
+```
+
+See "Testing components" and "Components as state machines" in the main
+README for the full API.
 
 ## Session replay
 

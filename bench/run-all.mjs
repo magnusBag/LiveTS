@@ -38,7 +38,8 @@ const benches = [
   [
     'render',
     quick ? ['--requests', '300', '--gets', '2000'] : ['--requests', '1000', '--gets', '10000']
-  ]
+  ],
+  ['effects', quick ? ['--rounds', '8'] : []]
 ];
 
 fs.writeFileSync(

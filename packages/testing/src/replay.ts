@@ -19,7 +19,7 @@ import {
   _setNondeterminismWarningSink,
   type CheckRecord,
   type ComponentProps,
-  type ErrorRecord,
+  type TraceErrorRecord,
   type EventPayload,
   type InputTap,
   type LiveView,
@@ -154,7 +154,7 @@ export async function assertReplays(
 interface Step {
   input: TraceInput;
   check?: CheckRecord;
-  error?: ErrorRecord;
+  error?: TraceErrorRecord;
   values: { k: string; v: unknown }[];
 }
 
@@ -699,6 +699,6 @@ function errorText(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
 
-function errorRecord(seq: number, error: unknown): ErrorRecord {
+function errorRecord(seq: number, error: unknown): TraceErrorRecord {
   return { t: 'error', seq, message: errorMessage(error) };
 }

@@ -156,6 +156,36 @@ jobs:
             echo "- On failure, see the playwright-report artifact (HTML report and traces)."
           } >> "$GITHUB_STEP_SUMMARY"
 
+  create-livets:
+    name: create-livets (scaffold, install, build, serve)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: 'npm'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/rust-core
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all packages
+        run: npm run build
+
+      # Packs core, client, rust-core and create-livets, scaffolds both
+      # templates with the packed CLI, installs them from the tarballs,
+      # type-checks, builds, starts each app and checks pages and live patches.
+      - name: Scaffold and run both templates
+        run: npm run test:create
+
   build-matrix:
     name: Build ${{ matrix.settings.target }}
     runs-on: ${{ matrix.settings.host }}

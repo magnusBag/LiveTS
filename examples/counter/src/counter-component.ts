@@ -2,19 +2,44 @@
  * Counter Component - A simple LiveView example
  */
 
-import { LiveView, Event, html, classNames, type LiveEvent } from '@magnusbag/livets-core';
+import {
+  LiveView,
+  Event,
+  html,
+  classNames,
+  type InferOutput,
+  type Invariants
+} from '@magnusbag/livets-core';
+import { z } from 'zod';
 
-interface CounterState {
-  count: number;
-  step: number;
-  isPositive: boolean;
-}
+// The state schema: checked after every handler in dev and in tests
+const CounterState = z.object({
+  count: z.number().int(),
+  step: z.number().int().positive()
+});
+type CounterState = InferOutput<typeof CounterState>;
+
+// What the step slider sends. The browser enforces min/max only on the
+// slider itself; the schema enforces them at the server boundary.
+const SetStep = z.object({
+  target: z.object({
+    value: z
+      .string()
+      .regex(/^(10|[1-9])$/)
+      .transform(Number)
+  })
+});
 
 export class CounterComponent extends LiveView<CounterState> {
+  static stateSchema = CounterState;
+  // Rules that hold after every event, whatever the order
+  static invariants: Invariants<CounterState> = {
+    stepWithinSlider: s => s.step <= 10
+  };
+
   protected state: CounterState = {
     count: 0,
-    step: 1,
-    isPositive: true
+    step: 1
   };
 
   async mount(): Promise<void> {
@@ -132,12 +157,11 @@ export class CounterComponent extends LiveView<CounterState> {
     });
   }
 
-  @Event()
-  setStep(event: LiveEvent): void {
-    const step = parseInt(event.target.value, 10);
-    if (!isNaN(step) && step > 0) {
-      this.setState({ step });
-    }
+  // The payload is validated against SetStep before this runs; `value` is
+  // already a number between 1 and 10
+  @Event({ payload: SetStep })
+  setStep(event: InferOutput<typeof SetStep>): void {
+    this.setState({ step: event.target.value });
   }
 
   updated(): void {
