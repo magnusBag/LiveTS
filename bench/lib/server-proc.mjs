@@ -4,14 +4,16 @@
 //   parent → {cmd:'stats'}  child → {type:'stats', rss, heapUsed, activeComponents, wsConnections, cpu}
 //   parent → {cmd:'gc'}     child → {type:'gc'}            (needs --expose-gc)
 //   parent → {cmd:'stop'}   child exits
-// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?}.
+//   parent → {cmd:'publish', mode, rate, burst, durationMs}  child → {type:'publish', count}
+//            (v2 only: publishes chat messages to 'bench:room', see push.mjs)
+// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?, renderBatchMs?}.
 
 import { loadLiveTS } from './common.mjs';
 import { makeComponents } from './components.mjs';
 
 const cfg = JSON.parse(process.env.BENCH_SERVER || '{}');
 const L = loadLiveTS(cfg.root);
-const { BenchCounter } = makeComponents(L.core);
+const { BenchCounter, BenchChat } = makeComponents(L.core);
 const { Hono } = L.hono;
 const { serve } = L.nodeServer;
 
@@ -22,9 +24,42 @@ const opts = { app, port: cfg.port, host: 'localhost' };
 if (L.version === 'v2') {
   opts.wsPort = cfg.port + 1;
   if (cfg.joinTimeoutMs) opts.joinTimeoutMs = cfg.joinTimeoutMs;
+  // Ignored by checkouts that do not have the option
+  if (cfg.renderBatchMs !== undefined) opts.renderBatchMs = cfg.renderBatchMs;
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });
+if (L.version === 'v2') server.registerComponent('/chat', BenchChat, { title: 'chat' });
+
+const now = () => performance.timeOrigin + performance.now();
+
+/**
+ * Publishes chat messages for `durationMs`. mode 'steady': `rate` messages/s,
+ * one per timer callback. mode 'burst': every second, `burst` messages, each
+ * from its own setImmediate callback (like a broker adapter delivering one
+ * message per I/O callback).
+ */
+async function publish({ mode = 'steady', rate = 100, burst = 100, durationMs = 5000 }) {
+  let seq = 0;
+  const send = () => server.broadcast('bench:room', { seq: ++seq, t: now() });
+  const end = performance.now() + durationMs;
+  if (mode === 'steady') {
+    const interval = 1000 / rate;
+    let next = performance.now();
+    while (performance.now() < end) {
+      next += interval;
+      const wait = next - performance.now();
+      await new Promise(r => setTimeout(r, Math.max(0, wait)));
+      void send();
+    }
+  } else {
+    while (performance.now() < end) {
+      for (let i = 0; i < burst; i++) setImmediate(() => void send());
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+  return seq;
+}
 
 const http = serve({ fetch: app.fetch, port: cfg.port, hostname: 'localhost' }, () => {
   process.send({ type: 'ready', version: L.version, pid: process.pid });
@@ -47,6 +82,9 @@ process.on('message', async msg => {
   } else if (msg.cmd === 'resetCpu') {
     cpuStart = process.cpuUsage();
     process.send({ type: 'resetCpu' });
+  } else if (msg.cmd === 'publish') {
+    const count = await publish(msg);
+    process.send({ type: 'publish', count });
   } else if (msg.cmd === 'gc') {
     if (global.gc) {
       global.gc();

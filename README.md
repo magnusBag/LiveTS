@@ -221,6 +221,39 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 - Components manage their own state with `setState()`
 - After each client event the server re-renders the component, diffs it against the previous render in Rust and sends only the DOM patches
 - `setState` outside a client event (a timer, a pub/sub message, an async callback) also re-renders and pushes patches; see [Server-initiated updates](#server-initiated-updates)
+- If an event, timer or pub/sub message leaves the state unchanged, the render and diff are skipped (the event's ref is still acknowledged, so loading states clear). See [Skipped renders](#skipped-renders)
+
+#### Skipped renders
+
+Before rendering, the server checks whether anything changed since the last
+render: every top-level state value is compared with `Object.is`. If nothing
+changed, `render()` is not called, nothing is diffed or persisted, and a
+client event is answered with an ack frame (`["a", id, ref]`) instead of a
+patch. Props never change after mount, so they need no check.
+
+- Objects, arrays and functions passed to `setState` always count as a
+  change, even when it is the same reference, because they may have been
+  mutated in place (`this.state.items.push(x); this.setState({ items: this.state.items })`
+  still renders).
+- A handler that mutates state **without** calling `setState`
+  (`this.state.items.push(x)`) and a `render()` that reads anything other
+  than `this.state` and `this.props` (a module variable, a cache, the clock)
+  are not detected. Call `this.forceRender()` in that handler or callback to
+  render anyway, or set `static alwaysRender = true` on the class to turn
+  skipping off for that component:
+
+```typescript
+class Clock extends LiveView {
+  static alwaysRender = true; // render() reads the clock, not state
+  render() {
+    return html`<time>${new Date().toISOString()}</time>`;
+  }
+}
+
+// or, for one update:
+this.settings.theme = 'dark'; // not state
+this.forceRender();
+```
 
 ### Event Handling
 
@@ -284,8 +317,14 @@ export class Chat extends LiveView {
 
 How it behaves:
 
-- **Batched.** Several `setState` calls in a row produce one render and one
-  patch frame (batched per microtask, and coalesced until the render starts).
+- **Batched.** All updates to a component until its render starts produce
+  one render and one patch frame: by default every `setState` made in the
+  same event-loop turn (also from separate callbacks, e.g. several pub/sub
+  messages delivered at once), and with `renderBatchMs: n` every update
+  within `n` ms of the first. A window caps how often a busy component (a
+  chat, a ticker) re-renders, at the cost of up to `n` ms of latency; client
+  events are never delayed. A render whose changes a client event already
+  sent is skipped.
 - **Serialized with events.** Server-initiated renders run on the same
   per-component queue as client events, so they never interleave with an
   event handler. A `setState` inside an event handler (also after an `await`)
@@ -678,6 +717,15 @@ Measured on a Ryzen 7 5800H laptop, loopback, release build (see
 | Throughput, one Node process                | ~13,800 events/s (10–100 clients) |
 | Diff, counter / 1000-row list / ~50 KB page | 54 µs / 1.6 ms / 3.0 ms           |
 | Patch frame for a counter increment         | 65 B                              |
+| No-op event (state unchanged), p50 / p99    | 0.084 / 0.151 ms, no render/diff  |
+| Chat burst: 100 pub/sub messages at once    | 1 render + 1 patch per component  |
+
+Unchanged state skips the render, and server-initiated updates in the same
+event-loop turn share one render ([Skipped renders](#skipped-renders)). In the
+chat burst benchmark (20 clients, 100 messages a second arriving at once)
+coalescing cut the frames from 10,000 to 100 and server CPU from 43% to 1%;
+see `bench/RESULTS.md` for the steady-rate and `renderBatchMs` numbers. Those
+two rows were measured on 2026-12-21 on a busier machine than the rows above.
 
 Diff time grows roughly linearly with the component's HTML size, and diffs run
 on the main JS thread, so keep frequently updated components small. Add

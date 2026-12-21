@@ -100,6 +100,11 @@ export class LiveTSServer {
   private readonly pubsub: PubSubAdapter;
   // componentIds whose server-initiated render is scheduled but not started yet
   private pendingRenders: Set<string> = new Set();
+  // componentId -> hook pushes made while a server render was pending (sent after it)
+  private pendingRenderPushes: Map<string, Array<{ connectionId: string; frame: string }>> =
+    new Map();
+  // 0: coalesce server-initiated renders within one event-loop turn; > 0: within this window
+  private readonly renderBatchMs: number;
   // componentIds currently running a client event (its own render covers setState)
   private componentsInEvent: Set<string> = new Set();
   // componentIds that have been joined at least once (a later join is a reconnect)
@@ -131,6 +136,7 @@ export class LiveTSServer {
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.renderBatchMs = nonNegativeMs(options.renderBatchMs);
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
       pubsub: this.pubsub
@@ -264,6 +270,7 @@ export class LiveTSServer {
     this.eventQueues.clear();
     this.hookPushBuffers.clear();
     this.pendingRenders.clear();
+    this.pendingRenderPushes.clear();
     this.componentsInEvent.clear();
     this.everJoined.clear();
     this.uploadDirs.clear();
@@ -474,12 +481,23 @@ export class LiveTSServer {
       return;
     }
     // Outside an event (timer, pub/sub handler): not joined now means dropped.
-    // Otherwise go through the component's queue one microtask later, so a
-    // render requested by a setState just before this push (queued on a
-    // microtask too) is sent first. Only send to the connection joined at push
-    // time; a push must not reach a later (re)joined connection.
+    // If a render requested by an earlier setState is still pending, the push
+    // waits for it; otherwise it goes through the component's queue. Only send
+    // to the connection joined at push time; a push must not reach a later
+    // (re)joined connection.
     const connectionId = this.componentConnection.get(componentId);
     if (connectionId === undefined) return;
+    if (this.pendingRenders.has(componentId)) {
+      // A setState before this push scheduled a render that has not run yet:
+      // send the push right after that render's patch.
+      let pushes = this.pendingRenderPushes.get(componentId);
+      if (!pushes) {
+        pushes = [];
+        this.pendingRenderPushes.set(componentId, pushes);
+      }
+      pushes.push({ connectionId, frame });
+      return;
+    }
     queueMicrotask(() => {
       void this.enqueueComponentTask(componentId, 'hook push', async () => {
         if (this.componentConnection.get(componentId) === connectionId) {
@@ -1001,14 +1019,17 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     if (!component) return false;
 
-    const oldHtml = this.getCachedHtml(componentId) ?? component._render();
-
-    let newHtml: string;
+    let message: string | null = null;
+    let rendered = false;
     // setState inside the handler is covered by this render; no extra push
     this.componentsInEvent.add(componentId);
     try {
       await Promise.resolve(component.handleEvent(eventName, payload));
-      newHtml = component._render();
+      // Nothing changed since the last render: skip render, diff and persist
+      if (component._needsRender()) {
+        message = this.renderPatch(componentId, component);
+        rendered = true;
+      }
     } catch (e) {
       console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
       component._takeNavigation(); // a failed handler does not navigate
@@ -1017,15 +1038,12 @@ export class LiveTSServer {
       this.componentsInEvent.delete(componentId);
     }
 
-    this.setCachedHtml(componentId, newHtml);
-
-    const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
     let acked = false;
     if (message) {
       this.send(connectionId, ref === undefined ? message : withPatchRef(message, ref));
       acked = ref !== undefined;
     }
-    await this.persistState(component);
+    if (rendered) await this.persistState(component);
     // Ack before a navigation, so the client clears its loading state first
     if (!acked && ref !== undefined) {
       this.sendAck(connectionId, componentId, ref);
@@ -1109,22 +1127,23 @@ export class LiveTSServer {
         // Same steps as a client event: no extra push for setState inside the
         // handler, hook pushes after the patch, persisted state, navigation.
         await this.withHookPushBuffer(componentId, async () => {
-          const oldHtml = this.getCachedHtml(componentId) ?? component._render();
-          let newHtml: string;
+          let message: string | null = null;
+          let rendered = false;
           this.componentsInEvent.add(componentId);
           try {
             await Promise.resolve(component.handleUpload!(name, files));
-            newHtml = component._render();
+            if (component._needsRender()) {
+              message = this.renderPatch(componentId, component);
+              rendered = true;
+            }
           } catch (e) {
             component._takeNavigation(); // a failed handler does not navigate
             throw e;
           } finally {
             this.componentsInEvent.delete(componentId);
           }
-          this.setCachedHtml(componentId, newHtml);
-          const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
           if (message) this.send(connectionId, message);
-          await this.persistState(component);
+          if (rendered) await this.persistState(component);
           this.flushNavigation(connectionId, component);
         });
       },
@@ -1200,9 +1219,12 @@ export class LiveTSServer {
   // ===== Server-initiated updates: rendering outside client events =====
 
   /**
-   * Called by LiveView#setState. Outside a client event, on a joined
-   * component, schedules one render (batched per microtask and coalesced
-   * until it starts) on the component's queue.
+   * Called by LiveView#setState / forceRender / navigate. Outside a client
+   * event, on a joined component, schedules one render on the component's
+   * queue. Every request until that render starts is coalesced into it: by
+   * default all requests made in the same event-loop turn (the render is
+   * scheduled with setImmediate), or with `renderBatchMs` > 0 all requests
+   * within that many milliseconds of the first.
    */
   private requestRender(componentId: string): void {
     if (this.componentsInEvent.has(componentId)) return;
@@ -1211,21 +1233,39 @@ export class LiveTSServer {
     if (!this.componentConnection.has(componentId)) return;
     if (this.pendingRenders.has(componentId)) return;
     this.pendingRenders.add(componentId);
-    queueMicrotask(() => {
+    const run = () => {
       void this.enqueueComponentTask(componentId, 'server render', () =>
         this.runServerRender(componentId)
       );
-    });
+    };
+    if (this.renderBatchMs > 0) {
+      setTimeout(run, this.renderBatchMs);
+    } else {
+      setImmediate(run);
+    }
   }
 
-  /** Renders a component and pushes the diff to its connection, if any. */
+  /**
+   * Renders a component and pushes the diff to its connection, if any. The
+   * render is skipped if nothing changed since the last one (e.g. a client
+   * event already rendered these changes while this render was pending).
+   */
   private async runServerRender(componentId: string): Promise<void> {
-    this.pendingRenders.delete(componentId);
+    if (!this.pendingRenders.delete(componentId)) return; // destroyed meanwhile
+    const pushes = this.pendingRenderPushes.get(componentId);
+    this.pendingRenderPushes.delete(componentId);
     const connectionId = this.componentConnection.get(componentId);
     const component = this.activeComponents.get(componentId);
     // Disconnected or destroyed meanwhile: skip; a rejoin re-syncs the client
     if (connectionId === undefined || !component || !component.isMounted()) return;
-    this.renderAndPush(connectionId, componentId, component);
+    if (component._needsRender()) {
+      this.renderAndPush(connectionId, componentId, component);
+    }
+    if (pushes) {
+      for (const push of pushes) {
+        if (push.connectionId === connectionId) this.send(connectionId, push.frame);
+      }
+    }
     // navigate()/redirect() from a timer or pub/sub handler
     this.flushNavigation(connectionId, component);
   }
@@ -1253,11 +1293,21 @@ export class LiveTSServer {
     this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
   }
 
-  private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
-    const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+  /**
+   * Renders the component, diffs against the cached HTML (a root replace if
+   * there is none) and caches the new HTML. Returns the patch frame, or null
+   * if the HTML did not change. Throws if render() throws.
+   */
+  private renderPatch(componentId: string, component: LiveView): string | null {
     const newHtml = component._render();
+    const oldHtml = this.getCachedHtml(componentId);
     this.setCachedHtml(componentId, newHtml);
-    const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
+    if (oldHtml === undefined) return encodePatchFrame(componentId, [['e', '', newHtml]]);
+    return this.buildPatchMessage(componentId, oldHtml, newHtml);
+  }
+
+  private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
+    const message = this.renderPatch(componentId, component);
     if (message) {
       this.send(connectionId, message);
     }
@@ -1293,6 +1343,7 @@ export class LiveTSServer {
     this.eventQueues.delete(componentId);
     this.hookPushBuffers.delete(componentId);
     this.pendingRenders.delete(componentId);
+    this.pendingRenderPushes.delete(componentId);
     this.componentsInEvent.delete(componentId);
     this.everJoined.delete(componentId);
     this.removeUploadDirs(componentId);
@@ -1406,6 +1457,12 @@ export class LiveTSServer {
       return {};
     }
   }
+}
+
+/** A non-negative number of milliseconds; anything else is 0. */
+function nonNegativeMs(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function uploadResponse(status: number, body: Record<string, unknown>): Response {

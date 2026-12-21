@@ -105,6 +105,27 @@ if (rts[0]) {
         fmt(x.eventsPerSec)
       ])
   );
+  if (rts.some(x => x?.noop)) {
+    p(
+      `### 2b. No-op event round trip (N=${rts[0].n} sequential \`noop\` events with refs, ms; answered by an ack frame)`
+    );
+    p('');
+    table(
+      ['Version', 'mean', 'p50', 'p95', 'p99', 'max', 'events/s'],
+      rts
+        .map((x, i) => [x, runs[i].label])
+        .filter(([x]) => x?.noop)
+        .map(([x, label]) => [
+          label,
+          x.noop.latencyMs.mean,
+          x.noop.latencyMs.p50,
+          x.noop.latencyMs.p95,
+          x.noop.latencyMs.p99,
+          x.noop.latencyMs.max,
+          fmt(x.noop.eventsPerSec)
+        ])
+    );
+  }
   p('### 4. Bytes on the wire per counter increment (WS payload, excluding WS framing)');
   p('');
   table(
@@ -192,6 +213,49 @@ if (rs[0]) {
       rows.push([runs[i].label, s.label, fmt(s.activeComponents), s.rssMB, s.heapUsedMB]);
   });
   table(['Version', 'Point', 'activeComponents', 'RSS MB', 'heapUsed MB'], rows);
+}
+
+// 6. server pushes
+const pushes = runs.map(r => load(r.dir, 'push'));
+if (pushes[0]) {
+  p(
+    `### 6. Server pushes: chat room over pub/sub (${pushes[0].durationS}s, steady ${pushes[0].rate} msg/s, burst ${pushes[0].burst} msg/s)`
+  );
+  p('');
+  const rows = [];
+  pushes.forEach((x, i) => {
+    if (!x) return;
+    for (const r of x.runs)
+      rows.push([
+        runs[i].label,
+        r.scenario,
+        r.renderBatchMs,
+        `${r.clients}×${r.componentsPerConnection}`,
+        fmt(r.messagesPublished),
+        fmt(r.framesReceived),
+        r.framesPerComponentPerMessage,
+        r.latencyMs.p50,
+        r.latencyMs.p99,
+        `${r.serverCpuPct}%`,
+        fmt(r.kbPerSec)
+      ]);
+  });
+  table(
+    [
+      'Version',
+      'Scenario',
+      'renderBatchMs',
+      'clients×components',
+      'messages',
+      'frames',
+      'frames/component/msg',
+      'p50 ms',
+      'p99 ms',
+      'server CPU',
+      'KB/s'
+    ],
+    rows
+  );
 }
 
 console.log(out.join('\n'));

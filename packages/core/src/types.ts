@@ -54,6 +54,17 @@ export interface ServerOptions {
    */
   reconnectGraceMs?: number;
   /**
+   * Coalescing window for server-initiated renders (setState from timers,
+   * pub/sub handlers, async callbacks). Every update to a component until its
+   * render starts produces one render and one patch frame. 0 (default): the
+   * updates made in the same event-loop turn. > 0: the updates made within
+   * this many milliseconds of the first one, which bounds the frame rate of a
+   * busy component (e.g. a chat or ticker receiving many messages per second)
+   * at the cost of up to this much extra latency. Client events are never
+   * delayed.
+   */
+  renderBatchMs?: number;
+  /**
    * Pub/sub transport for `LiveView#subscribe` / `#broadcast` and
    * `server.broadcast`. Default: an in-memory adapter (one process). Pass a
    * Redis- or NATS-backed adapter to deliver messages across several nodes.

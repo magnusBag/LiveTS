@@ -8,7 +8,7 @@ export function makeComponents(core) {
 
   /** Same markup as examples/counter's CounterComponent (minus logging/pubsub). */
   class BenchCounter extends LiveView {
-    static events = ['increment', 'decrement'];
+    static events = ['increment', 'decrement', 'noop'];
 
     constructor(props) {
       super(props);
@@ -25,6 +25,11 @@ export function makeComponents(core) {
 
     decrement() {
       this.setState({ count: this.state.count - this.state.step });
+    }
+
+    /** Changes nothing (e.g. a click on an already selected tab). */
+    noop() {
+      this.setState({ count: this.state.count });
     }
 
     render() {
@@ -124,5 +129,30 @@ export function makeComponents(core) {
     }
   }
 
-  return { BenchCounter, BenchList, BenchPage };
+  /**
+   * A chat room: subscribes to the 'bench:room' topic (needs the pub/sub API,
+   * protocol v2) and shows the last 50 messages. Each message carries its
+   * sequence number and publish time so the load generator can measure
+   * publish → patch latency. Rows have ts-key, as the README recommends.
+   */
+  class BenchChat extends LiveView {
+    constructor(props) {
+      super(props);
+      this.state = { messages: [] };
+    }
+    mount() {
+      this.subscribe('bench:room', m => {
+        this.setState({ messages: [...this.state.messages.slice(-49), m] });
+      });
+    }
+    render() {
+      let out = '<div class="chat"><h2>Room</h2><ul class="msgs">';
+      for (const m of this.state.messages) {
+        out += `<li ts-key="m${m.seq}" class="msg"><b>bot</b>: m${m.seq}@${m.t.toFixed(3)}</li>`;
+      }
+      return out + '</ul></div>';
+    }
+  }
+
+  return { BenchCounter, BenchList, BenchPage, BenchChat };
 }

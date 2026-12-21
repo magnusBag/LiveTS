@@ -67,6 +67,24 @@ export abstract class LiveView {
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Render skipping (see _needsRender) -----
+  // Shallow copy of `state` as of the last render; undefined before the first.
+  private _renderedState?: LiveViewState;
+  // setState passed an object/array/function since the last render: it may
+  // have been mutated in place, so it counts as a change even if it is the
+  // same reference.
+  private _touchedObject = false;
+  // forceRender() was called since the last render.
+  private _forceRender = false;
+
+  /**
+   * Set `static alwaysRender = true` on a component whose `render()` reads
+   * something other than `this.state` and `this.props` (a module variable, the
+   * clock, a cache) to turn off render skipping: every event, timer and
+   * pub/sub update then re-renders and diffs, as before. For one-off cases
+   * call `this.forceRender()` instead.
+   */
+  static alwaysRender?: boolean;
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -113,9 +131,24 @@ export abstract class LiveView {
    * once the handler returns. Outside an event (timers, pub/sub, async
    * callbacks) on a joined component, the server re-renders and pushes the
    * patches; several calls in a row are batched into one render.
+   *
+   * If nothing changed since the last render (every value is `Object.is`
+   * equal to the value rendered last), the render and diff are skipped.
+   * Objects, arrays and functions passed to setState always count as a
+   * change, even when it is the same reference, because they may have been
+   * mutated in place. See `forceRender()` and `static alwaysRender`.
    */
   protected setState(updates: Partial<LiveViewState>): void {
     this.state = { ...this.state, ...updates };
+    if (!this._touchedObject) {
+      for (const key in updates) {
+        const value = updates[key];
+        if ((typeof value === 'object' && value !== null) || typeof value === 'function') {
+          this._touchedObject = true;
+          break;
+        }
+      }
+    }
 
     if (this.metadata.mounted && !this._disposed) {
       this._host?.requestRender(this.componentId);
@@ -127,6 +160,35 @@ export abstract class LiveView {
         console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
       });
     }
+  }
+
+  /**
+   * Re-renders on the next opportunity even if `state` did not change: at the
+   * end of the current event, or (outside an event: timer, pub/sub, async
+   * callback) in a pushed update like `setState` would. Use it when
+   * `render()` depends on something other than `this.state`, e.g. data you
+   * mutated in place without calling `setState`, a module variable or the
+   * time. Components that always need this can set `static alwaysRender = true`.
+   */
+  protected forceRender(): void {
+    this._forceRender = true;
+    if (this.metadata.mounted && !this._disposed) {
+      this._host?.requestRender(this.componentId);
+    }
+  }
+
+  /**
+   * True if a render could produce different HTML than the last one: the
+   * component was never rendered, `forceRender()` was called, the class sets
+   * `static alwaysRender`, setState was given an object/array/function, or a
+   * top-level state value differs (`Object.is`) from the last render.
+   * Internal; the server skips the render and diff when this is false.
+   */
+  _needsRender(): boolean {
+    const rendered = this._renderedState;
+    if (rendered === undefined || this._forceRender || this._touchedObject) return true;
+    if ((this.constructor as typeof LiveView).alwaysRender === true) return true;
+    return !shallowEqual(this.state, rendered);
   }
 
   /**
@@ -539,7 +601,11 @@ export abstract class LiveView {
     try {
       // Patches address elements by child-index path from the root, so no
       // per-element selector attributes are injected.
-      return this.wrapWithComponentId(String(this.render()));
+      const html = this.wrapWithComponentId(String(this.render()));
+      this._renderedState = { ...this.state };
+      this._touchedObject = false;
+      this._forceRender = false;
+      return html;
     } catch (error) {
       console.error(`Error rendering component ${this.componentId}:`, error);
       throw error;
@@ -644,6 +710,16 @@ export abstract class LiveView {
         : `${ws}<${tag}${rest}${attrs}>`
     );
   }
+}
+
+/** Same own enumerable keys, each value `Object.is` equal. */
+function shallowEqual(a: LiveViewState, b: LiveViewState): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every(
+    key => Object.prototype.hasOwnProperty.call(b, key) && Object.is(a[key], b[key])
+  );
 }
 
 /**

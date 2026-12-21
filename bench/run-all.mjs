@@ -38,7 +38,8 @@ const benches = [
   [
     'render',
     quick ? ['--requests', '300', '--gets', '2000'] : ['--requests', '1000', '--gets', '10000']
-  ]
+  ],
+  ['push', ['--duration', quick ? '2' : '5', '--clients', '20', '--batch', '0,16']]
 ];
 
 fs.writeFileSync(
@@ -59,6 +60,7 @@ fs.writeFileSync(
 let failed = 0;
 for (const [name, args] of benches) {
   if (only && !only.has(name)) continue;
+  if (name === 'push' && L.version !== 'v2') continue; // needs pub/sub
   const out = path.join(outDir, `${name}.json`);
   console.error(`▶ ${name} (${L.version} @ ${rev}) → ${path.relative(process.cwd(), out)}`);
   const t0 = Date.now();

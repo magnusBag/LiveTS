@@ -1,0 +1,13 @@
+{
+  "cpu": "AMD Ryzen 7 5800H with Radeon Graphics",
+  "logicalCores": 16,
+  "totalMemGB": 62.6,
+  "os": "Linux 7.3.8-1-cachyos x64",
+  "node": "v26.14.0",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpuGovernor": "performance",
+  "version": "v2",
+  "rev": "e7b39fb",
+  "root": "t3-05e83e53-f6f5c0da70f6518f",
+  "date": "2026-12-21T15:06:47.484Z"
+}
