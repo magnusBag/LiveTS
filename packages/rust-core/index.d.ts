@@ -40,8 +40,9 @@ export declare class LiveTsEngine {
   renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string | null
   /**
    * Parses a raw client→server frame (wire protocol v2) and returns it
-   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName}`,
-   * `{"kind":"j",componentId,token}` or `{"kind":"p"}`.
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
+   * `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
+   * `{"kind":"l",componentId}` or `{"kind":"p"}`.
    */
   parseClientFrame(rawMessage: string): string
   /** Fast check if message is a ping frame (`["p"]`) */
@@ -68,10 +69,12 @@ export declare class LiveTsWebSocketBroker {
    */
   listen(host: string, port: number, options?: BrokerOptions | undefined | null): number
   /**
-   * Stop listening and close all connections (Close frame 1001). Resolves once
-   * connections have closed or a short grace period elapsed. Idempotent.
+   * Stop listening and close all connections (Close frame 1001, or 1012
+   * "service restart" when `restart` is true, after flushing frames already
+   * queued). Resolves once connections have closed or a short grace period
+   * elapsed. Idempotent.
    */
-  stop(): Promise<void>
+  stop(restart?: boolean | undefined | null): Promise<void>
   /** Number of open WebSocket connections */
   get connectionCount(): number
   /**

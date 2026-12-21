@@ -3,12 +3,23 @@ import { LiveTSServer } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
+import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
+import { NavAFixture, NavBFixture, liveNavComponents } from './fixtures/nav-components';
+import { ClockFixture, liveClocks } from './fixtures/clock-component';
+import { ChatFixture } from './fixtures/chat-component';
+import { RestartFixture } from './fixtures/restart-component';
+import { SlowFixture } from './fixtures/slow-component';
+import { UploadFixture, getPreview } from './fixtures/upload-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
 const app = new Hono();
 // Create LiveTSServer with your Hono app
-const server = new LiveTSServer({ app });
+const PORT = Number(process.env.PORT ?? 3000);
+// In production set LIVETS_SECRET (same value on every node / across restarts)
+// so clients are recovered after a deploy instead of reloaded. `healthPath`
+// answers 503 while draining, so a load balancer stops routing here.
+const server = new LiveTSServer({ app, port: PORT, healthPath: '/healthz' });
 
 // Add your custom routes
 app.get('/api/status', c => {
@@ -23,12 +34,78 @@ server.registerComponent('/', CounterComponent, {
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+server.registerComponent('/fixtures/hooks', HooksFixture, {
+  title: 'Hooks fixture',
+  scripts: ['/fixtures/hooks.js']
+});
+app.get('/fixtures/hooks.js', c => {
+  c.header('Content-Type', 'application/javascript');
+  return c.body(HOOKS_FIXTURE_SCRIPT);
+});
+
+// Live navigation fixtures; nav-status tells the e2e suite whether a nav
+// fixture component is still mounted on the server.
+server.registerComponent('/fixtures/nav-a', NavAFixture, { title: 'Nav A' });
+server.registerComponent('/fixtures/nav-b', NavBFixture, { title: 'Nav B' });
+app.get('/fixtures/nav-status', c =>
+  c.json({ active: liveNavComponents.has(c.req.query('id') ?? '') })
+);
+
+// Server-initiated updates: a timer-driven clock and a pub/sub chat
+server.registerComponent('/fixtures/clock', ClockFixture, { title: 'Clock fixture' });
+server.registerComponent('/fixtures/chat', ChatFixture, { title: 'Chat fixture' });
+// Which clock intervals are still ticking, plus server-wide timer/subscription counts
+app.get('/fixtures/clock/status', c =>
+  c.json({ liveClocks: [...liveClocks.keys()], stats: server.getStats() })
+);
+// Server-side broadcast from an ordinary HTTP route (POST {"from","text"})
+app.post('/fixtures/chat/:room/announce', async c => {
+  const body = await c.req.json().catch(() => ({}));
+  await server.broadcast(`chat:${c.req.param('room')}`, {
+    from: String(body.from ?? 'server'),
+    text: String(body.text ?? '')
+  });
+  return c.json({ ok: true });
+});
+
+// Restart recovery (see e2e/restart.spec.ts)
+server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart fixture' });
+
+// Loading states and uploads (see e2e/loading-uploads.spec.ts)
+server.registerComponent('/fixtures/slow', SlowFixture, { title: 'Slow fixture' });
+server.registerComponent('/fixtures/upload', UploadFixture, { title: 'Upload fixture' });
+app.get('/fixtures/upload/preview/:key', c => {
+  const preview = getPreview(c.req.param('key'));
+  if (!preview) return c.notFound();
+  // Only ever served as an image; nosniff so it can't be reinterpreted as HTML
+  const type = preview.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+  return c.body(new Uint8Array(preview.data), 200, {
+    'Content-Type': type,
+    'X-Content-Type-Options': 'nosniff'
+  });
+});
 
 // Start the Hono server
-serve({
+const httpServer = serve({
   fetch: app.fetch,
-  port: 3000,
+  port: PORT,
   hostname: 'localhost'
 });
 
-console.log('🚀 Simple counter running on http://localhost:3000');
+console.log(`🚀 Simple counter running on http://localhost:${PORT}`);
+
+// Graceful shutdown (deploys, `docker stop`, Kubernetes): drain first. Clients
+// get a "reconnect" notice and a 1012 close, reconnect with jitter to the new
+// process (or another node) and are recovered from their signed join tokens,
+// with no page reload. Persisted components (static persist = true + a
+// stateStore) keep their state too.
+let shuttingDown = false;
+process.on('SIGTERM', () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  void (async () => {
+    await server.close({ drain: { reconnectWindowMs: 1000 } });
+    httpServer.close();
+    process.exit(0);
+  })();
+});

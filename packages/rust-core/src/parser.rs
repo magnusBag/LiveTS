@@ -1,9 +1,11 @@
 //! Client→server WebSocket frame parsing (wire protocol v2)
 //!
 //! Every frame is a JSON array decoded with `serde_json`:
-//! - `["e", componentId, eventName, value, checked, tagName]`
+//! - `["e", componentId, eventName, value, checked, tagName, ref?]`
 //! - `["j", componentId, joinToken]`
+//! - `["h", componentId, eventName, payload]` (client hook event)
 //! - `["p"]`
+//! - `["l", componentId]`
 
 use crate::types::*;
 use serde_json::Value;
@@ -37,7 +39,7 @@ impl EventParser {
 
         match (kind, parts.len()) {
             ("p", 1) => Ok(ClientFrame::Ping),
-            ("e", 6) => Ok(ClientFrame::Event {
+            ("e", 6 | 7) => Ok(ClientFrame::Event {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 event_name: non_empty_str(&parts[2], "eventName")?,
                 value: str_field(&parts[3], "value")?,
@@ -45,10 +47,22 @@ impl EventParser {
                     LiveTSError::InvalidInput("Field 'checked' must be a boolean".to_string())
                 })?,
                 tag_name: str_field(&parts[5], "tagName")?,
+                event_ref: match parts.get(6) {
+                    None => None,
+                    Some(v) => Some(ref_field(v)?),
+                },
             }),
             ("j", 3) => Ok(ClientFrame::Join {
                 component_id: non_empty_str(&parts[1], "componentId")?,
                 token: str_field(&parts[2], "token")?,
+            }),
+            ("h", 4) => Ok(ClientFrame::Hook {
+                component_id: non_empty_str(&parts[1], "componentId")?,
+                event_name: non_empty_str(&parts[2], "eventName")?,
+                payload: parts[3].clone(),
+            }),
+            ("l", 2) => Ok(ClientFrame::Leave {
+                component_id: non_empty_str(&parts[1], "componentId")?,
             }),
             (kind, len) => Err(LiveTSError::InvalidInput(format!(
                 "Unknown frame kind '{}' with {} elements",
@@ -63,6 +77,18 @@ fn str_field(value: &Value, name: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| LiveTSError::InvalidInput(format!("Field '{}' must be a string", name)))
+}
+
+/// Largest integer a JS number represents exactly (2^53 - 1).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn ref_field(value: &Value) -> Result<u64> {
+    value
+        .as_u64()
+        .filter(|r| *r <= MAX_SAFE_INTEGER)
+        .ok_or_else(|| {
+            LiveTSError::InvalidInput("Field 'ref' must be a non-negative safe integer".to_string())
+        })
 }
 
 fn non_empty_str(value: &Value, name: &str) -> Result<String> {
@@ -102,8 +128,25 @@ mod tests {
                 value: String::new(),
                 checked: false,
                 tag_name: "button".to_string(),
+                event_ref: None,
             }
         );
+    }
+
+    #[test]
+    fn test_parse_event_frame_with_ref() {
+        let parser = EventParser::new();
+        let message = format!(r#"["e","{}","save","",false,"button",42]"#, ID);
+        match parser.parse_frame(&message).unwrap() {
+            ClientFrame::Event { event_ref, .. } => assert_eq!(event_ref, Some(42)),
+            other => panic!("unexpected frame: {:?}", other),
+        }
+        let json = serde_json::to_value(parser.parse_frame(&message).unwrap()).unwrap();
+        assert_eq!(json["ref"], serde_json::json!(42));
+        // Without a ref the key is omitted entirely (old clients).
+        let old = format!(r#"["e","{}","save","",false,"button"]"#, ID);
+        let json = serde_json::to_value(parser.parse_frame(&old).unwrap()).unwrap();
+        assert!(json.get("ref").is_none());
     }
 
     #[test]
@@ -119,7 +162,9 @@ mod tests {
                 value: parsed,
                 checked,
                 tag_name,
+                event_ref,
             } => {
+                assert_eq!(event_ref, None);
                 assert_eq!(component_id, ID);
                 assert_eq!(event_name, "input");
                 assert_eq!(parsed, value);
@@ -140,6 +185,57 @@ mod tests {
                 component_id: ID.to_string(),
                 token: "tok|en".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn test_parse_hook_frame() {
+        let parser = EventParser::new();
+        let payload = serde_json::json!({"x": [1, 2.5, null], "s": "a|\"b\"", "ok": true});
+        let frame = serde_json::json!(["h", ID, "point", payload]).to_string();
+        assert_eq!(
+            parser.parse_frame(&frame).unwrap(),
+            ClientFrame::Hook {
+                component_id: ID.to_string(),
+                event_name: "point".to_string(),
+                payload: payload.clone(),
+            }
+        );
+        let json = serde_json::to_value(parser.parse_frame(&frame).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "h",
+                "componentId": ID,
+                "eventName": "point",
+                "payload": payload
+            })
+        );
+        // Any JSON value is a valid payload, including null and scalars.
+        for p in ["null", "1", "\"s\"", "[]"] {
+            let frame = format!(r#"["h","{}","evt",{}]"#, ID, p);
+            assert!(
+                parser.parse_frame(&frame).is_ok(),
+                "should accept {}",
+                frame
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_leave_frame() {
+        let parser = EventParser::new();
+        let frame = format!(r#"["l","{}"]"#, ID);
+        let parsed = parser.parse_frame(&frame).unwrap();
+        assert_eq!(
+            parsed,
+            ClientFrame::Leave {
+                component_id: ID.to_string()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::json!({ "kind": "l", "componentId": ID })
         );
     }
 
@@ -168,6 +264,21 @@ mod tests {
             r#"["e","id","click","","1","button"]"#,
             r#"["j","id"]"#,
             r#"["j","",""]"#,
+            r#"["h","id","evt"]"#,
+            r#"["h","","evt",1]"#,
+            r#"["h","id","",1]"#,
+            r#"["h","id",5,1]"#,
+            r#"["h","id","evt",1,2]"#,
+            r#"["l"]"#,
+            r#"["l",""]"#,
+            r#"["l",1]"#,
+            r#"["l","id","extra"]"#,
+            r#"["e","id","click","",false,"button",-1]"#,
+            r#"["e","id","click","",false,"button",1.5]"#,
+            r#"["e","id","click","",false,"button","1"]"#,
+            r#"["e","id","click","",false,"button",null]"#,
+            r#"["e","id","click","",false,"button",9007199254740992]"#,
+            r#"["e","id","click","",false,"button",1,2]"#,
         ];
         for frame in invalid {
             assert!(

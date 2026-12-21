@@ -41,11 +41,13 @@
   "dependencies": {
     "@hono/node-server": "^1.18.2",
     "@magnusbag/livets-client": "^0.1.0",
+    "busboy": "^1.6.0",
     "hono": "^4.0.0",
     "uuid": "^9.0.0",
     "ws": "^8.14.0"
   },
   "devDependencies": {
+    "@types/busboy": "^1.5.5",
     "@types/uuid": "^9.0.0",
     "@types/ws": "^8.5.0",
     "typescript": "^5.0.0"

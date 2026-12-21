@@ -7,6 +7,7 @@ use crate::connection::ConnectionManager;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -77,6 +78,8 @@ pub struct BrokerServer {
     local_addr: SocketAddr,
     cancel: CancellationToken,
     tracker: TaskTracker,
+    /// Close live connections with 1012 (service restart) instead of 1001.
+    restart: Arc<AtomicBool>,
 }
 
 impl BrokerServer {
@@ -92,12 +95,16 @@ impl BrokerServer {
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let tracker = TaskTracker::new();
+        let restart = Arc::new(AtomicBool::new(false));
         tracker.spawn(accept_loop(
             listener,
             Arc::new(config),
             connections,
             sink,
-            cancel.clone(),
+            ShutdownSignal {
+                cancel: cancel.clone(),
+                restart: restart.clone(),
+            },
             tracker.clone(),
         ));
         tracing::info!(%local_addr, "LiveTS WebSocket broker listening");
@@ -105,6 +112,7 @@ impl BrokerServer {
             local_addr,
             cancel,
             tracker,
+            restart,
         })
     }
 
@@ -120,6 +128,21 @@ impl BrokerServer {
         self.tracker.close();
         timeout(grace, self.tracker.wait()).await.is_ok()
     }
+
+    /// Like [`BrokerServer::shutdown`], but tells clients the service is
+    /// restarting (Close 1012) so they reconnect instead of giving up. Frames
+    /// already queued for a connection are flushed before its Close frame.
+    pub async fn shutdown_for_restart(&self, grace: Duration) -> bool {
+        self.restart.store(true, Ordering::SeqCst);
+        self.shutdown(grace).await
+    }
+}
+
+/// Server-wide shutdown state shared with every connection task.
+#[derive(Clone)]
+struct ShutdownSignal {
+    cancel: CancellationToken,
+    restart: Arc<AtomicBool>,
 }
 
 async fn accept_loop(
@@ -127,9 +150,10 @@ async fn accept_loop(
     config: Arc<BrokerConfig>,
     connections: Arc<ConnectionManager>,
     sink: EventSink,
-    cancel: CancellationToken,
+    shutdown: ShutdownSignal,
     tracker: TaskTracker,
 ) {
+    let cancel = shutdown.cancel.clone();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -140,7 +164,7 @@ async fn accept_loop(
                         config.clone(),
                         connections.clone(),
                         sink.clone(),
-                        cancel.clone(),
+                        shutdown.clone(),
                     ));
                 }
                 Err(e) => {
@@ -235,8 +259,9 @@ async fn handle_connection(
     config: Arc<BrokerConfig>,
     connections: Arc<ConnectionManager>,
     sink: EventSink,
-    server_cancel: CancellationToken,
+    shutdown: ShutdownSignal,
 ) {
+    let server_cancel = shutdown.cancel;
     let ws_config = WebSocketConfig {
         max_message_size: Some(config.max_message_size),
         max_frame_size: Some(config.max_message_size),
@@ -294,7 +319,20 @@ async fn handle_connection(
         tokio::select! {
             _ = conn_cancel.cancelled() => {
                 break if server_cancel.is_cancelled() {
-                    close_frame(CloseCode::Away, "server shutting down")
+                    // Deliver frames queued before shutdown (e.g. a drain notice).
+                    let _ = timeout(Duration::from_secs(1), async {
+                        while let Ok(msg) = rx.try_recv() {
+                            if write.send(Message::Text(msg)).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    if shutdown.restart.load(Ordering::SeqCst) {
+                        close_frame(CloseCode::Restart, "service restart")
+                    } else {
+                        close_frame(CloseCode::Away, "server shutting down")
+                    }
                 } else {
                     close_frame(CloseCode::Policy, "client too slow")
                 };
@@ -624,6 +662,37 @@ mod tests {
         assert!(server.shutdown(Duration::from_secs(1)).await);
         // Listener is gone.
         assert!(TcpStream::connect(server.local_addr()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn restart_shutdown_flushes_queued_frames_then_closes_1012() {
+        let config = BrokerConfig {
+            allow_missing_origin: true,
+            ..Default::default()
+        };
+        let (server, conns, mut rx) = start(config).await;
+        let mut ws = connect(&server, DEFAULT_PATH, None).await.unwrap();
+        let id = match next_event(&mut rx).await {
+            BrokerEvent::Connected { connection_id } => connection_id,
+            e => panic!("unexpected {:?}", e),
+        };
+        conns.send_to_connection(&id, r#"["d",500]"#).unwrap();
+        let reader = tokio::spawn(async move {
+            let mut texts = Vec::new();
+            let mut close_code = None;
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    Message::Text(t) => texts.push(t),
+                    Message::Close(Some(f)) => close_code = Some(f.code),
+                    _ => {}
+                }
+            }
+            (texts, close_code)
+        });
+        assert!(server.shutdown_for_restart(Duration::from_secs(3)).await);
+        let (texts, code) = reader.await.unwrap();
+        assert_eq!(texts, vec![r#"["d",500]"#.to_string()]);
+        assert_eq!(code, Some(CloseCode::Restart));
     }
 
     #[tokio::test]

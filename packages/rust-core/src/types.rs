@@ -11,12 +11,15 @@ pub type ComponentId = String;
 /// A decoded client→server WebSocket frame (wire protocol v2).
 ///
 /// On the wire every frame is a JSON array:
-/// - `["e", componentId, eventName, value, checked, tagName]`
+/// - `["e", componentId, eventName, value, checked, tagName, ref?]`
 /// - `["j", componentId, joinToken]`
+/// - `["h", componentId, eventName, payload]` (client hook event; `payload`
+///   is any JSON value)
 /// - `["p"]`
+/// - `["l", componentId]` (leave: the client navigated away from it)
 ///
 /// This normalized form is what `LiveTSEngine::parse_client_frame` hands to
-/// TypeScript (serialized as `{"kind": "e" | "j" | "p", ...}`).
+/// TypeScript (serialized as `{"kind": "e" | "j" | "h" | "p" | "l", ...}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum ClientFrame {
@@ -27,11 +30,23 @@ pub enum ClientFrame {
         value: String,
         checked: bool,
         tag_name: String,
+        /// Optional client event ref (7th element); the server acknowledges it
+        /// with `["a", componentId, ref]` or as the 4th element of the patch frame.
+        #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+        event_ref: Option<u64>,
     },
     #[serde(rename = "j", rename_all = "camelCase")]
     Join { component_id: String, token: String },
+    #[serde(rename = "h", rename_all = "camelCase")]
+    Hook {
+        component_id: String,
+        event_name: String,
+        payload: serde_json::Value,
+    },
     #[serde(rename = "p")]
     Ping,
+    #[serde(rename = "l", rename_all = "camelCase")]
+    Leave { component_id: String },
 }
 
 /// Component HTML cache entry

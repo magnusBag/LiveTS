@@ -5,6 +5,13 @@
 import { randomUUID } from 'crypto';
 import { escapeHtml } from './utils';
 import { getDecoratedEventMethod } from './decorators';
+import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
+import {
+  resolveUploadConfig,
+  type UploadConfig,
+  type ResolvedUploadConfig,
+  type UploadedFile
+} from './uploads';
 import type {
   LiveViewState,
   EventPayload,
@@ -13,15 +20,37 @@ import type {
   LiveViewMetadata,
   ComponentId
 } from './types';
+import type { NavigateFrame } from './protocol';
 
 /**
  * Names that can never be invoked as client events, regardless of how they are
  * declared. Anything defined on LiveView.prototype (and Object.prototype) is
  * rejected as well, see isAllowedEventName().
  */
-const RESERVED_EVENT_NAMES = new Set(['constructor', 'mount', 'render', 'updated', 'unmount']);
+const RESERVED_EVENT_NAMES = new Set([
+  'constructor',
+  'mount',
+  'render',
+  'updated',
+  'unmount',
+  'handleUpload'
+]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
+
+/**
+ * What a component needs from the server that renders it (internal; set by
+ * LiveTSServer before mount). Lets state changes made outside a client event
+ * (timers, pub/sub, async callbacks) re-render and push patches.
+ */
+export interface LiveViewHost {
+  /** Schedules a re-render + patch push for a component (batched, queued). */
+  requestRender(componentId: string): void;
+  readonly pubsub: PubSubAdapter;
+}
+
+/** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
+export type TimerHandle = ReturnType<typeof setTimeout>;
 
 export abstract class LiveView {
   protected state: LiveViewState = {};
@@ -30,6 +59,14 @@ export abstract class LiveView {
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
   private joinToken?: string;
+  private hookPushSink?: (name: string, payload: unknown) => void;
+  private pendingNavigation?: NavigateFrame;
+  // ----- Server-initiated updates (timers, pub/sub) -----
+  private _host?: LiveViewHost;
+  private _timers: Set<TimerHandle> = new Set();
+  private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
+  private _disposed = false;
+  private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -72,11 +109,17 @@ export abstract class LiveView {
   // ===== State Management =====
 
   /**
-   * Updates the component state. The server re-renders and sends patches
-   * after each client event is handled.
+   * Updates the component state. During a client event the server re-renders
+   * once the handler returns. Outside an event (timers, pub/sub, async
+   * callbacks) on a joined component, the server re-renders and pushes the
+   * patches; several calls in a row are batched into one render.
    */
   protected setState(updates: Partial<LiveViewState>): void {
     this.state = { ...this.state, ...updates };
+
+    if (this.metadata.mounted && !this._disposed) {
+      this._host?.requestRender(this.componentId);
+    }
 
     // Call updated lifecycle hook if it exists (only once mounted)
     if (this.metadata.mounted && this.updated) {
@@ -183,6 +226,262 @@ export abstract class LiveView {
     this.eventHandlers.delete(event);
   }
 
+  // ===== Client hooks (JS interop) =====
+
+  /**
+   * Pushes an event to this component's client hooks: every hook instance in
+   * the component that called `this.handleEvent(name, cb)` gets `cb(payload)`.
+   * Sent as `["h", componentId, name, payload]`; `payload` must be
+   * JSON-serializable. A push made while an event handler runs is delivered
+   * after that event's patches. If the component is not currently joined by
+   * a client (e.g. during `mount()` or while reconnecting) the push is
+   * dropped.
+   */
+  protected pushEvent(name: string, payload?: unknown): void {
+    this.hookPushSink?.(name, payload);
+  }
+
+  /** Sets where `pushEvent` sends to (internal use, set by the server). */
+  _setHookPushSink(sink: (name: string, payload: unknown) => void): void {
+    this.hookPushSink = sink;
+  }
+
+  // ===== Navigation =====
+
+  /**
+   * Navigates the browser to another LiveTS page without a full reload, e.g.
+   * `this.navigate('/items')` after saving. `to` must be a same-origin path
+   * starting with `/`. The navigation is sent after the current event has been
+   * rendered and patched; the client then leaves this component (which unmounts
+   * it) and joins the new page's component over the same WebSocket. If the
+   * target is not a LiveTS page the client falls back to a normal page load.
+   */
+  protected navigate(to: string, options: { replace?: boolean } = {}): void {
+    this.queueNavigation(to, 'live', options.replace);
+  }
+
+  /**
+   * Sends the browser to `to` with a full page load. `to` is a path starting
+   * with `/` or an absolute http(s) URL.
+   */
+  protected redirect(to: string, options: { replace?: boolean } = {}): void {
+    this.queueNavigation(to, 'full', options.replace);
+  }
+
+  /** Returns and clears the navigation requested by the last handler (internal use). */
+  _takeNavigation(): NavigateFrame | undefined {
+    const nav = this.pendingNavigation;
+    this.pendingNavigation = undefined;
+    return nav;
+  }
+
+  private queueNavigation(to: string, kind: NavigateFrame['kind'], replace?: boolean): void {
+    if (!isNavigationTarget(to, kind === 'full')) {
+      throw new Error(
+        `Invalid ${kind === 'live' ? 'navigate' : 'redirect'} target ${JSON.stringify(String(to).slice(0, 200))}`
+      );
+    }
+    this.pendingNavigation = replace ? { to, kind, replace: true } : { to, kind };
+    // Outside an event handler (timer, pub/sub) nothing else would send it:
+    // request a render, which flushes the navigation after its patches.
+    // Inside a handler this is a no-op and the event sends it.
+    this._host?.requestRender(this.componentId);
+  }
+
+  // ===== Server-initiated updates: managed timers and pub/sub =====
+
+  /**
+   * Like the global `setTimeout`, but owned by the component: cleared
+   * automatically when it unmounts (including when the server reaps it after
+   * a disconnect). Errors thrown by `fn` (sync or async) are logged, never
+   * crash the server. Call `setState` in `fn` to push an update.
+   */
+  protected setTimeout(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+    if (!this.canAcquireResource('setTimeout')) return undefined;
+    const handle: TimerHandle = setTimeout(() => {
+      this._timers.delete(handle);
+      this.runGuarded('setTimeout callback', fn);
+    }, ms);
+    handle.unref?.();
+    this._timers.add(handle);
+    return handle;
+  }
+
+  /**
+   * Like the global `setInterval`, but owned by the component: cleared
+   * automatically when it unmounts. Errors in `fn` are logged and the
+   * interval keeps running.
+   */
+  protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+    if (!this.canAcquireResource('setInterval')) return undefined;
+    const handle: TimerHandle = setInterval(() => {
+      this.runGuarded('setInterval callback', fn);
+    }, ms);
+    handle.unref?.();
+    this._timers.add(handle);
+    return handle;
+  }
+
+  /** Cancels a timer created with this.setTimeout / this.setInterval. */
+  protected clearTimer(handle: TimerHandle | undefined): void {
+    if (handle === undefined) return;
+    clearTimeout(handle);
+    clearInterval(handle);
+    this._timers.delete(handle);
+  }
+
+  /**
+   * Subscribes to a pub/sub topic for the lifetime of the component (it is
+   * unsubscribed automatically on unmount). Messages are delivered whether
+   * or not a client is currently connected; call `setState` in the handler
+   * to push an update. Returns a function to unsubscribe early.
+   */
+  protected subscribe(topic: string, handler: PubSubHandler): () => void {
+    if (!this.canAcquireResource('subscribe')) return () => {};
+    const pubsub = this.requireHost('subscribe').pubsub;
+    const guarded: PubSubHandler = (payload, t) => {
+      if (this._disposed) return;
+      this.runGuarded(`pub/sub handler for '${t}'`, () => handler(payload, t));
+    };
+
+    const subscription: Promise<Unsubscribe | undefined> = Promise.resolve()
+      .then(() => pubsub.subscribe(topic, guarded))
+      .then(
+        unsubscribe => {
+          // Unmounted (or unsubscribed) while the adapter was subscribing
+          if (!this._subscriptions.has(subscription)) {
+            void Promise.resolve()
+              .then(() => unsubscribe())
+              .catch(() => {});
+            return undefined;
+          }
+          return unsubscribe;
+        },
+        error => {
+          console.error(`Error subscribing component ${this.componentId} to '${topic}':`, error);
+          this._subscriptions.delete(subscription);
+          return undefined;
+        }
+      );
+    this._subscriptions.add(subscription);
+    return () => {
+      if (this._subscriptions.delete(subscription)) {
+        void LiveView.releaseSubscription(subscription);
+      }
+    };
+  }
+
+  /**
+   * Publishes `payload` to every subscriber of `topic` (this component
+   * included, if subscribed). Errors are logged; the returned promise never
+   * rejects.
+   */
+  protected broadcast(topic: string, payload: unknown): Promise<void> {
+    const pubsub = this.requireHost('broadcast').pubsub;
+    return Promise.resolve()
+      .then(() => pubsub.publish(topic, payload))
+      .catch(error => {
+        console.error(`Error broadcasting to '${topic}' from ${this.componentId}:`, error);
+      });
+  }
+
+  /** Number of live managed timers and subscriptions (diagnostics; internal). */
+  _resourceCounts(): { timers: number; subscriptions: number } {
+    return { timers: this._timers.size, subscriptions: this._subscriptions.size };
+  }
+
+  /** Connects the component to the server that renders it (internal use). */
+  _attachHost(host: LiveViewHost): void {
+    this._host = host;
+  }
+
+  /** Clears every managed timer and subscription; idempotent (internal use). */
+  _disposeResources(): void {
+    this._disposed = true;
+    for (const handle of this._timers) {
+      clearTimeout(handle);
+      clearInterval(handle);
+    }
+    this._timers.clear();
+    const subscriptions = [...this._subscriptions];
+    this._subscriptions.clear();
+    for (const subscription of subscriptions) {
+      void LiveView.releaseSubscription(subscription);
+    }
+  }
+
+  private static async releaseSubscription(
+    subscription: Promise<Unsubscribe | undefined>
+  ): Promise<void> {
+    try {
+      const unsubscribe = await subscription;
+      await unsubscribe?.();
+    } catch (error) {
+      console.error('Error unsubscribing:', error);
+    }
+  }
+
+  private canAcquireResource(what: string): boolean {
+    if (this._disposed) {
+      console.warn(`Ignoring ${what} on unmounted component ${this.componentId}`);
+      return false;
+    }
+    return true;
+  }
+
+  private requireHost(what: string): LiveViewHost {
+    if (!this._host) {
+      throw new Error(
+        `${what}() needs a component rendered by a LiveTSServer (component ${this.componentId})`
+      );
+    }
+    return this._host;
+  }
+
+  private runGuarded(what: string, fn: () => void | Promise<void>): void {
+    if (this._disposed) return;
+    try {
+      const result = fn();
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        (result as Promise<void>).catch(error => {
+          console.error(`Error in ${what} of component ${this.componentId}:`, error);
+        });
+      }
+    } catch (error) {
+      console.error(`Error in ${what} of component ${this.componentId}:`, error);
+    }
+  }
+
+  // ===== File uploads =====
+
+  /**
+   * Declares a file upload this component accepts (call it in `mount`).
+   * Markup: `<input type="file" ts-upload="avatar">`. Received files are
+   * passed to `handleUpload(name, files)`; see packages/core/src/uploads.ts.
+   *
+   *   this.allowUpload('avatar', { accept: ['.png', '.jpg'], maxFileSize: 5_000_000 });
+   */
+  protected allowUpload(name: string, config: UploadConfig): void {
+    this.uploadConfigs.set(name, resolveUploadConfig(name, config));
+  }
+
+  /** Stops accepting an upload declared with `allowUpload`. */
+  protected disallowUpload(name: string): void {
+    this.uploadConfigs.delete(name);
+  }
+
+  /**
+   * Called (on the component's event queue) with the files of a completed
+   * upload. The temp files under `file.path` are deleted when this returns:
+   * move or copy them to keep them. The component is re-rendered afterwards.
+   */
+  handleUpload?(name: string, files: UploadedFile[]): void | Promise<void>;
+
+  /** Upload config for `name`, if declared (internal use, read by the server). */
+  _getUploadConfig(name: string): ResolvedUploadConfig | undefined {
+    return this.uploadConfigs.get(name);
+  }
+
   // ===== Component Lifecycle Management =====
 
   /**
@@ -197,6 +496,8 @@ export abstract class LiveView {
       await Promise.resolve(this.mount());
       this.metadata.mounted = true;
     } catch (error) {
+      // Timers/subscriptions started before the failure must not outlive it
+      this._disposeResources();
       console.error(`Error mounting component ${this.componentId}:`, error);
       throw error;
     }
@@ -207,6 +508,7 @@ export abstract class LiveView {
    */
   async _unmount(): Promise<void> {
     if (!this.metadata.mounted) {
+      this._disposeResources();
       return;
     }
 
@@ -220,6 +522,9 @@ export abstract class LiveView {
     } catch (error) {
       console.error(`Error unmounting component ${this.componentId}:`, error);
       throw error;
+    } finally {
+      // Managed timers and subscriptions never outlive the component
+      this._disposeResources();
     }
   }
 
@@ -271,6 +576,52 @@ export abstract class LiveView {
     this.joinToken = token;
   }
 
+  // ===== Recovery & persistence (scaling / deploy) =====
+  //
+  // Set `static persist = true` on a component class to have its state saved
+  // to the server's StateStore after every render and restored when the
+  // component is re-mounted after a restart or on another node.
+
+  /**
+   * Serializable snapshot of the state to persist. Override to persist only
+   * part of the state; the result must survive JSON round-tripping.
+   */
+  protected serializeState(): unknown {
+    return this.state;
+  }
+
+  /**
+   * Restores a snapshot produced by serializeState(). Called after mount() and
+   * before the first render of a recovered component. Default: shallow merge.
+   */
+  protected restoreState(saved: unknown): void {
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      this.state = { ...this.state, ...(saved as LiveViewState) };
+    }
+  }
+
+  /** JSON of serializeState() (internal use, called by the server). */
+  _snapshotState(): string {
+    return JSON.stringify(this.serializeState());
+  }
+
+  /** Applies a JSON snapshot (internal use, called by the server). */
+  _restoreState(json: string): void {
+    this.restoreState(JSON.parse(json));
+  }
+
+  /**
+   * Re-uses the id of a component being recovered from a signed mount
+   * descriptor (internal use, called by the server before mount).
+   */
+  _adoptComponentId(componentId: ComponentId): void {
+    if (this.metadata.mounted) {
+      throw new Error('Cannot change the id of a mounted component');
+    }
+    (this as unknown as { componentId: ComponentId }).componentId = componentId;
+    this.metadata.componentId = componentId;
+  }
+
   /**
    * Wraps the rendered HTML with component identification
    */
@@ -293,4 +644,16 @@ export abstract class LiveView {
         : `${ws}<${tag}${rest}${attrs}>`
     );
   }
+}
+
+/**
+ * A same-origin path ("/a?b#c", not protocol-relative "//host" or "/\\host"),
+ * or with `allowAbsolute` an absolute http(s) URL. No control characters.
+ */
+function isNavigationTarget(to: unknown, allowAbsolute: boolean): to is string {
+  if (typeof to !== 'string' || to.length === 0 || to.length > 2048) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(to)) return false;
+  if (/^\/(?![/\\])/.test(to)) return true;
+  return allowAbsolute && /^https?:\/\/[^/\\]/i.test(to);
 }
