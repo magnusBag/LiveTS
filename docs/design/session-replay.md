@@ -188,7 +188,6 @@ if (!result.ok) console.log(result.divergence!.message);
 and gives the view a replay clock and a replay pub/sub. Then for each input:
 
 - `mount`: `mount()` and the first render (the real `mount()` path of the testing package), applying `restore` in between when present.
-  testing package).
 - `event`: `view.event(name, payload)`.
 - `timer`: fires timer number `timer` on the replay clock. The replay clock
   numbers timers by creation order like the recorder does, and only moves when
