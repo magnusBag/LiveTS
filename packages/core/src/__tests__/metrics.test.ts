@@ -120,12 +120,12 @@ test('connection, join, event, render and queue metrics carry the right labels',
   assert.ok(inc.durationMs >= inc.handlerMs + inc.renderMs + inc.diffMs - 0.001);
   assert.ok(Math.abs(inc.startTime - Date.now()) < 5000);
 
+  // noop changes no state, so render skipping (#28) renders nothing for it
   const renders = byType(events, 'render');
   assert.deepEqual(
     renders.map(r => [r.component, r.trigger]),
     [
       ['Gauge', 'join'],
-      ['Gauge', 'event'],
       ['Gauge', 'event']
     ]
   );
@@ -297,7 +297,8 @@ test('prometheusMetrics renders counters, gauges and histograms', async () => {
     [...buckets].sort((a, b) => a - b),
     buckets
   );
-  assert.equal(buckets.at(-1), 2, 'inc and the allowed once; the limited call never renders');
+  // once changes no state, so render skipping (#28) renders only inc
+  assert.equal(buckets.at(-1), 1, 'inc only; once is a no-op and the limited call never renders');
 });
 
 test('prometheus label values are escaped', () => {

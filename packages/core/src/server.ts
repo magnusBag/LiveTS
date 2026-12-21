@@ -1881,7 +1881,13 @@ export class LiveTSServer {
       timing.patchBytes = message ? Buffer.byteLength(message) : 0;
       // A skipped render (nothing changed) emits no render metric
       if (rendered) {
-        this.emitRender(timing.component, 'event', timing.renderMs, timing.diffMs, timing.patchBytes);
+        this.emitRender(
+          timing.component,
+          'event',
+          timing.renderMs,
+          timing.diffMs,
+          timing.patchBytes
+        );
       }
     }
     if (dev) {
@@ -2911,7 +2917,6 @@ export class LiveTSServer {
   ): void {
     this.metrics?.({ type: 'rate_limit', scope, action, count: 1, component, event });
   }
-
 
   private generateConnectorScript(): string {
     try {
