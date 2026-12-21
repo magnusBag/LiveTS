@@ -14,6 +14,31 @@ export * from './types';
 export * from './decorators';
 export * from './utils';
 export * from './protocol';
+export {
+  ERROR_CODES,
+  ERRORS_DOC_URL,
+  DEFAULT_ERROR_LOG,
+  LiveTSError,
+  createErrorReporter,
+  didYouMean,
+  editDistance,
+  errorDocsUrl,
+  formatErrorRecord,
+  toErrorRecord,
+  type ErrorCode,
+  type ErrorCodeInfo,
+  type ErrorLevel,
+  type ErrorRecord,
+  type ErrorReport,
+  type ErrorReporter,
+  type ErrorReporterOptions
+} from './errors';
+export {
+  checkTemplate,
+  TS_ON_EVENTS,
+  TS_ON_MODIFIERS,
+  type TemplateFinding
+} from './template-check';
 export { MemoryStateStore } from './state-store';
 export type { StateStore } from './state-store';
 export { createJoinToken, decodeJoinToken, verifyJoinToken } from './join-token';

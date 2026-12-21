@@ -41,6 +41,19 @@ import {
   type DevErrorKind
 } from './protocol';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
+import {
+  createErrorReporter,
+  defaultErrorReporter,
+  didYouMean,
+  isReported,
+  LiveTSError,
+  DEFAULT_ERROR_LOG,
+  type ErrorCode,
+  type ErrorRecord,
+  type ErrorReport,
+  type ErrorReporter
+} from './errors';
+import { checkTemplate } from './template-check';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
 const DEFAULT_RECONNECT_GRACE_MS = 10_000;
@@ -65,7 +78,12 @@ try {
   LiveTSEngine = rustCore.LiveTsEngine; // Note: lowercase 's' in generated binding
   LiveTSWebSocketBroker = rustCore.LiveTsWebSocketBroker;
 } catch (error) {
-  console.warn('Rust core not available, using fallback JavaScript implementation');
+  defaultErrorReporter.report({
+    code: 'LTS0301',
+    message:
+      'The Rust core (@magnusbag/livets-rust-core) could not be loaded; using the JavaScript fallback.',
+    error
+  });
   LiveTSEngine = null;
   LiveTSWebSocketBroker = null;
 }
@@ -120,6 +138,10 @@ export class LiveTSServer {
   private drainPromise?: Promise<void>;
   /** Development mode: errors are sent to the browser overlay (see ServerOptions.dev). */
   readonly dev: boolean;
+  /** Coded error log: console, plus the JSONL file in dev (see ServerOptions.errorLog). */
+  readonly reporter: ErrorReporter;
+  /** Dev: template findings already reported, per component class (once each). */
+  private reportedTemplateFindings: WeakMap<object, Set<string>> = new WeakMap();
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -128,17 +150,32 @@ export class LiveTSServer {
     this.wsPort = options.wsPort ?? this.port + 1;
     this.wsPublicUrl = options.wsPublicUrl;
     this.allowedOrigins = options.allowedOrigins;
-    this.secret = LiveTSServer.resolveSecret(options.secret);
+    this.dev = options.dev ?? process.env.NODE_ENV !== 'production';
+    const errorLog = options.errorLog ?? DEFAULT_ERROR_LOG;
+    this.reporter = createErrorReporter({
+      jsonlPath: this.dev && errorLog !== false ? errorLog : undefined
+    });
+    this.secret = this.resolveSecret(options.secret);
     this.stateStore = options.stateStore;
     this.stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
     this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
-    this.pubsub = options.pubsub ?? new InMemoryPubSub();
-    this.dev = options.dev ?? process.env.NODE_ENV !== 'production';
+    this.pubsub =
+      options.pubsub ??
+      new InMemoryPubSub({
+        onHandlerError: (topic, error) =>
+          this.reporter.report({
+            code: 'LTS0010',
+            message: `Error in pub/sub handler for topic '${topic}': ${errorMessage(error)}`,
+            error
+          })
+      });
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
-      pubsub: this.pubsub
+      pubsub: this.pubsub,
+      reporter: this.reporter,
+      inspectRender: this.dev ? (component, html) => this.inspectRender(component, html) : undefined
     };
 
     // Initialize Rust engine/broker if available
@@ -159,7 +196,11 @@ export class LiveTSServer {
         });
         this.setupWebSocketServer();
       } catch (error) {
-        console.error('Failed to initialize Rust broker:', error);
+        this.reporter.report({
+          code: 'LTS0302',
+          message: `The Rust WebSocket broker failed to start on ${this.host}:${this.wsPort}: ${errorMessage(error)}`,
+          error
+        });
         this.rustBroker = undefined;
       }
     } else {
@@ -196,7 +237,13 @@ export class LiveTSServer {
         const component = new ComponentClass(props);
         const componentId = component.getComponentId();
         // The token carries a signed mount descriptor so any node can recover it
-        component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
+        component._setJoinToken(
+          createJoinToken(this.secret, componentId, {
+            route: path,
+            props,
+            reporter: this.reporter
+          })
+        );
         this.attachHookPushSink(component);
         component._attachHost(this.liveViewHost);
 
@@ -230,7 +277,17 @@ export class LiveTSServer {
 
         return c.html(fullHtml);
       } catch (error) {
-        console.error(`Error rendering ${ComponentClass.name || 'component'} for ${path}:`, error);
+        const name = ComponentClass.name || 'component';
+        // mount() failures were already reported (LTS0005) by the component
+        if (!isReported(error)) {
+          this.reporter.report({
+            code: 'LTS0004',
+            message: `Error rendering ${name} for ${path}: ${errorMessage(error)}`,
+            component: name,
+            route: path,
+            error
+          });
+        }
         if (this.dev) {
           return c.html(renderDevErrorPage(ComponentClass.name, path, error), 500 as any);
         }
@@ -257,7 +314,7 @@ export class LiveTSServer {
       try {
         await this.rustBroker.stop();
       } catch (e) {
-        console.error('Failed to stop Rust broker:', e);
+        this.reportBrokerStopFailure(e);
       }
     }
 
@@ -302,15 +359,21 @@ export class LiveTSServer {
       return this.recoverOrReload(connectionId, componentId, token);
     }
     if (!verifyJoinToken(this.secret, componentId, token)) {
-      console.warn(`Rejected join for component ${componentId.slice(0, 64)}: invalid token`);
+      this.reporter.report({
+        code: 'LTS0201',
+        message: `Rejected join for component ${componentId.slice(0, 64)}: invalid token.`,
+        ...this.componentFields(componentId)
+      });
       return false;
     }
     const boundTo = this.componentConnection.get(componentId);
     if (boundTo !== undefined && boundTo !== connectionId) {
       // Already driven by another live connection
-      console.warn(
-        `Rejected join for component ${componentId}: already joined by another connection`
-      );
+      this.reporter.report({
+        code: 'LTS0202',
+        message: `Rejected join for component ${componentId}: already joined by another connection.`,
+        ...this.componentFields(componentId)
+      });
       return false;
     }
     const alreadyBound = boundTo === connectionId;
@@ -387,9 +450,12 @@ export class LiveTSServer {
       typeof eventName !== 'string' ||
       this.componentConnection.get(componentId) !== connectionId
     ) {
-      console.warn(
-        `Rejected event for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}`
-      );
+      this.reporter.report({
+        code: 'LTS0207',
+        message: `Rejected event '${String(eventName).slice(0, 64)}' for component ${String(componentId).slice(0, 64)}: not joined on connection ${connectionId}.`,
+        ...(typeof componentId === 'string' ? this.componentFields(componentId) : {}),
+        event: typeof eventName === 'string' ? eventName.slice(0, 128) : undefined
+      });
       if (typeof componentId === 'string') this.sendAck(connectionId, componentId, eventRef);
       return Promise.resolve();
     }
@@ -426,7 +492,12 @@ export class LiveTSServer {
     const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
     const run = previous.then(task);
     const tail = run.catch(e => {
-      console.error(`Error processing ${label} for component ${componentId}:`, e);
+      this.reporter.report({
+        code: 'LTS0021',
+        message: `Error processing ${label} for component ${componentId}: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      });
     });
     this.eventQueues.set(componentId, tail);
     void tail.then(() => {
@@ -473,7 +544,11 @@ export class LiveTSServer {
    */
   private pushHookEvent(componentId: string, name: string, payload: unknown): void {
     if (typeof name !== 'string' || name === '') {
-      throw new Error('pushEvent: event name must be a non-empty string');
+      throw new LiveTSError({
+        code: 'LTS0017',
+        message: `pushEvent() needs a non-empty event name, got ${JSON.stringify(name)}.`,
+        ...this.componentFields(componentId)
+      });
     }
     const frame = encodeHookFrame(componentId, name, payload);
     const buffer = this.hookPushBuffers.get(componentId);
@@ -638,7 +713,7 @@ export class LiveTSServer {
           // Flushes queued frames, then closes with 1012 (service restart)
           await this.rustBroker.stop(true);
         } catch (e) {
-          console.error('Failed to stop Rust broker:', e);
+          this.reportBrokerStopFailure(e);
         }
       }
     })();
@@ -646,22 +721,43 @@ export class LiveTSServer {
   }
 
   /** Secret from options, else LIVETS_SECRET, else random (with a production warning). */
-  private static resolveSecret(secret: string | Buffer | undefined): string | Buffer {
+  private resolveSecret(secret: string | Buffer | undefined): string | Buffer {
     const value = secret ?? process.env.LIVETS_SECRET;
     if (value === undefined || value.length === 0) {
       if (process.env.NODE_ENV === 'production') {
-        console.warn(
-          '⚠️  LiveTS: no `secret` (or LIVETS_SECRET) set in production. A random per-process ' +
-            'secret is used, so after a restart, or with several nodes, clients cannot be ' +
-            'recovered and fall back to a full page reload. Set the same secret on every node.'
-        );
+        this.reporter.report({
+          code: 'LTS0304',
+          message:
+            'No `secret` (or LIVETS_SECRET) is set in production. A random per-process secret is ' +
+            'used, so after a restart, or with several nodes, clients cannot be recovered and ' +
+            'fall back to a full page reload.'
+        });
       }
       return generateServerSecret();
     }
     if (value.length < 32) {
-      console.warn('⚠️  LiveTS: `secret` is shorter than 32 bytes; use a long random value.');
+      this.reporter.report({
+        code: 'LTS0305',
+        message: `The LiveTS \`secret\` is ${value.length} bytes long; use at least 32.`
+      });
     }
     return value;
+  }
+
+  private reportBrokerStopFailure(error: unknown): void {
+    this.reporter.report({
+      code: 'LTS0303',
+      message: `Stopping the Rust WebSocket broker failed: ${errorMessage(error)}`,
+      error
+    });
+  }
+
+  /** Component class and id fields for a report, when the component is known. */
+  private componentFields(componentId: string): Pick<ErrorReport, 'component' | 'componentId'> {
+    const component = this.activeComponents.get(componentId);
+    return component
+      ? { component: componentName(component), componentId }
+      : { componentId: componentId.slice(0, 64) };
   }
 
   private setupHealthCheck(path: string): void {
@@ -681,7 +777,7 @@ export class LiveTSServer {
   ): Promise<boolean> {
     const descriptor = decodeJoinToken(this.secret, token);
     if (!descriptor || descriptor.componentId !== componentId || !this.canRecover(descriptor)) {
-      console.warn(this.unknownComponentMessage(componentId, descriptor));
+      this.reporter.report(this.unknownComponentReport(componentId, descriptor));
       this.send(connectionId, RELOAD_FRAME);
       return false;
     }
@@ -692,7 +788,17 @@ export class LiveTSServer {
     try {
       ok = await recovery;
     } catch (e) {
-      console.error(`Failed to recover component ${componentId}:`, e);
+      if (!isReported(e)) {
+        const route = this.recoveringRoute(token);
+        this.reporter.report({
+          code: 'LTS0206',
+          message: `Re-mounting component ${componentId.slice(0, 64)} from its join token failed: ${errorMessage(e)}`,
+          componentId: componentId.slice(0, 64),
+          component: route !== undefined ? this.components.get(route)?.name : undefined,
+          route,
+          error: e
+        });
+      }
     } finally {
       if (this.recovering.get(componentId) === recovery) {
         this.recovering.delete(componentId);
@@ -708,26 +814,45 @@ export class LiveTSServer {
     return ok;
   }
 
-  /** Server log line for a join of a component this server cannot re-mount. */
-  private unknownComponentMessage(componentId: string, descriptor: MountDescriptor | null): string {
+  /** Report for a join of a component this server cannot re-mount. */
+  private unknownComponentReport(
+    componentId: string,
+    descriptor: MountDescriptor | null
+  ): ErrorReport {
     const id = componentId.slice(0, 64);
     const prefix = `Unknown component ${id} on join; telling the client to reload.`;
     if (!descriptor || descriptor.componentId !== componentId) {
-      return (
-        `${prefix} Its join token is invalid or was signed with another secret. ` +
-        'Fix: give every node (and every restart) the same `secret` option or LIVETS_SECRET.'
-      );
+      return {
+        code: 'LTS0203',
+        componentId: id,
+        message: `${prefix} Its join token is invalid or was signed with another secret.`
+      };
     }
     if (descriptor.route === undefined || !this.components.has(descriptor.route)) {
-      return (
-        `${prefix} No component is registered for route ${JSON.stringify(descriptor.route)} ` +
-        'on this server. Fix: call server.registerComponent(route, ComponentClass) for it on every node.'
-      );
+      return {
+        code: 'LTS0204',
+        componentId: id,
+        route: descriptor.route,
+        message: `${prefix} No component is registered for route ${JSON.stringify(descriptor.route)} on this server.`,
+        options: [...this.components.keys()],
+        optionsLabel: 'Registered routes',
+        didYouMean:
+          descriptor.route !== undefined
+            ? didYouMean(descriptor.route, this.components.keys())
+            : undefined
+      };
     }
-    return (
-      `${prefix} Its join token is older than recoveryMaxAgeMs (${this.recoveryMaxAgeMs} ms). ` +
-      'Fix: raise recoveryMaxAgeMs (0 disables the limit) if tabs stay open longer.'
-    );
+    return {
+      code: 'LTS0205',
+      componentId: id,
+      route: descriptor.route,
+      message: `${prefix} Its join token is older than recoveryMaxAgeMs (${this.recoveryMaxAgeMs} ms).`
+    };
+  }
+
+  /** The route in a (verified) join token, for error reports. */
+  private recoveringRoute(token: string): string | undefined {
+    return decodeJoinToken(this.secret, token)?.route;
   }
 
   private canRecover(descriptor: MountDescriptor): boolean {
@@ -757,7 +882,9 @@ export class LiveTSServer {
     const component = new ComponentClass(props);
     component._adoptComponentId(componentId);
     // Fresh issue time, so a long-lived tab keeps a recoverable token
-    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
+    component._setJoinToken(
+      createJoinToken(this.secret, componentId, { route, props, reporter: this.reporter })
+    );
     this.attachHookPushSink(component);
     component._attachHost(this.liveViewHost);
     await component._mount();
@@ -802,14 +929,22 @@ export class LiveTSServer {
     try {
       saved = await this.stateStore.get(key);
     } catch (e) {
-      console.error(`StateStore.get failed for ${key}:`, e);
+      component._report({
+        code: 'LTS0401',
+        message: `StateStore.get('${key}') failed for ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
       return;
     }
     if (saved === undefined) return;
     try {
       component._restoreState(saved);
     } catch (e) {
-      console.warn(`Discarding unreadable persisted state for ${key}:`, e);
+      component._report({
+        code: 'LTS0402',
+        message: `Discarding unreadable persisted state '${key}' of ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
       await this.stateStore.delete(key).catch(() => {});
     }
   }
@@ -825,14 +960,24 @@ export class LiveTSServer {
     try {
       json = component._snapshotState();
     } catch (e) {
-      console.error(`Cannot serialize state of component ${componentId}:`, e);
+      component._report({
+        code: 'LTS0403',
+        message: `Cannot serialize the state of ${componentName(component)}: ${errorMessage(e)}`,
+        error: e
+      });
       return Promise.resolve();
     }
     const key = STATE_KEY_PREFIX + componentId;
     const previous = this.persistQueues.get(componentId) ?? Promise.resolve();
     const tail = previous
       .then(() => store.set(key, json, this.stateTtlMs))
-      .catch(e => console.error(`StateStore.set failed for ${key}:`, e));
+      .catch(e =>
+        component._report({
+          code: 'LTS0404',
+          message: `StateStore.set('${key}') failed for ${componentName(component)}: ${errorMessage(e)}`,
+          error: e
+        })
+      );
     this.persistQueues.set(componentId, tail);
     void tail.then(() => {
       if (this.persistQueues.get(componentId) === tail) {
@@ -884,6 +1029,7 @@ export class LiveTSServer {
       try {
         return c.text(this.generateConnectorScript());
       } catch (error) {
+        // Shown in the browser console of the page that loads the script
         const message = error instanceof Error ? error.message : String(error);
         return c.text(`console.error(${JSON.stringify(message)});`, 500 as any);
       }
@@ -927,21 +1073,12 @@ export class LiveTSServer {
   private async handleBrokerEvent(evtJson: string): Promise<void> {
     try {
       // Handle empty or null JSON strings
-      if (!evtJson || evtJson.trim() === '' || evtJson === 'null') {
-        console.warn('⚠️  Received empty or null event JSON:', evtJson);
-        return;
-      }
-
-      const evt = JSON.parse(evtJson);
-
-      // Additional null check after parsing
-      if (!evt || typeof evt !== 'object') {
-        console.warn('⚠️  Parsed event is null or not an object:', evt);
-        return;
-      }
-
-      if (!evt.type) {
-        console.warn('⚠️  Event missing type property:', evt);
+      const evt = evtJson && evtJson.trim() !== '' ? JSON.parse(evtJson) : null;
+      if (!evt || typeof evt !== 'object' || !evt.type) {
+        this.reporter.report({
+          code: 'LTS0209',
+          message: `Ignoring a broker event without a type: ${String(evtJson).slice(0, 200)}`
+        });
         return;
       }
 
@@ -958,7 +1095,11 @@ export class LiveTSServer {
           break;
       }
     } catch (e) {
-      console.error('Error in broker event handler:', e);
+      this.reporter.report({
+        code: 'LTS0210',
+        message: `Error in the WebSocket event handler: ${errorMessage(e)}`,
+        error: e
+      });
     }
   }
 
@@ -970,7 +1111,10 @@ export class LiveTSServer {
     try {
       frame = this.parseFrame(raw);
     } catch (e) {
-      console.warn('Dropping malformed client frame:', e instanceof Error ? e.message : e);
+      this.reporter.report({
+        code: 'LTS0208',
+        message: `Dropping a malformed client frame from connection ${connectionId}: ${errorMessage(e)} (frame: ${String(raw).slice(0, 200)})`
+      });
       return;
     }
 
@@ -1125,7 +1269,12 @@ export class LiveTSServer {
       if (e instanceof UploadError) {
         return uploadResponse(e.status, { error: e.message });
       }
-      console.error(`Upload '${name}' for component ${componentId} failed:`, e);
+      component._report({
+        code: 'LTS0405',
+        message: `Receiving upload '${name}' for ${componentName(component)} failed: ${errorMessage(e)}`,
+        event: name,
+        error: e
+      });
       return uploadResponse(500, { error: 'Upload failed' });
     }
 
@@ -1171,7 +1320,12 @@ export class LiveTSServer {
         if (connectionId !== undefined && this.activeComponents.get(componentId) === component) {
           this.reportComponentError(connectionId, component, 'upload', e, name);
         } else {
-          console.error(`Error handling upload '${name}' for component ${componentId}:`, e);
+          component._report({
+            code: 'LTS0006',
+            message: `Error in ${componentName(component)} upload handler for '${name}': ${errorMessage(e)}`,
+            event: name,
+            error: e
+          });
         }
         status = 500;
         body = { error: 'Upload handler failed' };
@@ -1200,7 +1354,12 @@ export class LiveTSServer {
     dirs?.delete(dir);
     if (dirs?.size === 0) this.uploadDirs.delete(componentId);
     await rm(dir, { recursive: true, force: true }).catch(e =>
-      console.error(`Failed to remove upload temp dir ${dir}:`, e)
+      this.reporter.report({
+        code: 'LTS0406',
+        message: `Failed to remove the upload temp dir ${dir}: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      })
     );
   }
 
@@ -1309,9 +1468,9 @@ export class LiveTSServer {
   // ----- Error reporting (server log; browser overlay in dev) -----
 
   /**
-   * Logs a handler/render/upload error with the component class, and in dev
-   * mode also sends it to the browser. In production the client gets nothing
-   * beyond the usual ack: no message, no stack.
+   * Logs a handler/render/upload error (coded, with the component class), and
+   * in dev mode also sends it to the browser. In production the client gets
+   * nothing beyond the usual ack: no message, no stack.
    */
   private reportComponentError(
     connectionId: string,
@@ -1320,47 +1479,83 @@ export class LiveTSServer {
     error: unknown,
     event?: string
   ): void {
-    const componentId = component.getComponentId();
     const name = componentName(component);
-    const what = describeFailure(kind, event);
-    console.error(`Error in ${name} ${what} (component ${componentId}):`, error);
-    if (!this.dev) return;
-    const err = error instanceof Error ? error : undefined;
-    this.send(
-      connectionId,
-      encodeDevErrorFrame({
-        kind,
-        componentId,
-        component: name,
-        event,
-        message: err ? err.message : String(error),
-        stack: err?.stack
-      })
-    );
+    const record = this.reportFor(component, {
+      code: COMPONENT_ERROR_CODES[kind],
+      message: `Error in ${name} ${describeFailure(kind, event)}: ${errorMessage(error)}`,
+      event,
+      error
+    });
+    this.sendDevError(connectionId, kind, record);
   }
 
   /** A `ts-on:` event that names no allowlisted handler (a common mistake). */
   private reportNotAllowedEvent(connectionId: string, component: LiveView, event: string): void {
-    const componentId = component.getComponentId();
-    const name = componentName(component);
-    const shown = String(event).slice(0, 100);
-    const hint =
-      `Declare it on ${name}: decorate the method with @Event(), add '${shown}' to ` +
-      `static events, or register it with this.on('${shown}', handler) in mount().`;
-    const message = `${name} has no event handler '${shown}'; the event was ignored.`;
-    console.warn(`${message} ${hint} (component ${componentId})`);
+    const record = this.reportFor(component, component._unknownEventReport(event));
+    this.sendDevError(connectionId, 'event-not-allowed', record);
+  }
+
+  /** Reports with the component's class and id. */
+  private reportFor(component: LiveView, report: ErrorReport): ErrorRecord {
+    return this.reporter.report({
+      component: componentName(component),
+      componentId: component.getComponentId(),
+      ...report
+    });
+  }
+
+  /** Dev only: sends a coded error to the browser overlay. */
+  private sendDevError(connectionId: string, kind: DevErrorKind, record: ErrorRecord): void {
     if (!this.dev) return;
     this.send(
       connectionId,
       encodeDevErrorFrame({
-        kind: 'event-not-allowed',
-        componentId,
-        component: name,
-        event: shown,
-        message,
-        hint
+        kind,
+        componentId: record.componentId ?? '',
+        component: record.component ?? 'LiveView',
+        event: record.event,
+        message: record.message,
+        stack: record.stack,
+        code: record.code,
+        title: record.title,
+        fix: record.fix,
+        docs: record.docs,
+        file: record.file,
+        options: record.options,
+        optionsLabel: record.optionsLabel,
+        didYouMean: record.didYouMean
       })
     );
+  }
+
+  /**
+   * Dev only, after every render: warns about attributes LiveTS ignores
+   * (other frameworks' look-alikes, unknown ts-on: types and modifiers,
+   * ts-on: handlers that are not allowlisted), once per class and attribute.
+   */
+  private inspectRender(component: LiveView, html: string): void {
+    const overridden = component.handleEvent !== LiveView.prototype.handleEvent;
+    let findings;
+    try {
+      findings = checkTemplate(html, {
+        component: componentName(component),
+        handlers: overridden ? undefined : component._allowedEventNames()
+      });
+    } catch {
+      return; // a checker bug must never break rendering
+    }
+    if (findings.length === 0) return;
+    const ComponentClass = component.constructor;
+    let seen = this.reportedTemplateFindings.get(ComponentClass);
+    if (!seen) {
+      seen = new Set();
+      this.reportedTemplateFindings.set(ComponentClass, seen);
+    }
+    for (const finding of findings) {
+      if (seen.has(finding.key)) continue;
+      seen.add(finding.key);
+      this.reportFor(component, finding.report);
+    }
   }
 
   private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
@@ -1422,7 +1617,14 @@ export class LiveTSServer {
       try {
         await component._unmount();
       } catch (e) {
-        console.error(`Error unmounting component ${componentId}:`, e);
+        // unmount() failures were already reported (LTS0007) by the component
+        if (!isReported(e)) {
+          component._report({
+            code: 'LTS0007',
+            message: `Error unmounting ${componentName(component)}: ${errorMessage(e)}`,
+            error: e
+          });
+        }
       } finally {
         // Belt and braces: _unmount already does this, even when it throws
         component._disposeResources();
@@ -1455,7 +1657,12 @@ export class LiveTSServer {
       try {
         return this.rustEngine.renderComponentMessage(componentId, oldHtml, newHtml);
       } catch (e) {
-        console.warn('Rust diff failed, falling back to full replace:', e);
+        this.reporter.report({
+          code: 'LTS0307',
+          message: `The Rust differ failed for component ${componentId}; sending a full replace instead: ${errorMessage(e)}`,
+          ...this.componentFields(componentId),
+          error: e
+        });
       }
     }
     if (oldHtml === newHtml) return null;
@@ -1467,7 +1674,11 @@ export class LiveTSServer {
     try {
       this.rustBroker?.sendToConnection(connectionId, message);
     } catch (e) {
-      console.error('Failed sending message via broker:', e);
+      this.reporter.report({
+        code: 'LTS0211',
+        message: `Sending a frame to connection ${connectionId} failed: ${errorMessage(e)}`,
+        error: e
+      });
     }
   }
 
@@ -1476,11 +1687,12 @@ export class LiveTSServer {
       const clientPath = require.resolve('@magnusbag/livets-client/dist/connector.js');
       return readFileSync(clientPath, 'utf-8');
     } catch (error) {
-      const message =
-        'LiveTS: could not load @magnusbag/livets-client/dist/connector.js. ' +
-        'Install @magnusbag/livets-client and build it (npm run build:client).';
-      console.error(message, error);
-      throw new Error(message);
+      const record = this.reporter.report({
+        code: 'LTS0306',
+        message: 'LiveTS could not load @magnusbag/livets-client/dist/connector.js.',
+        error
+      });
+      throw new Error(`[${record.code}] ${record.message} Fix: ${record.fix} Docs: ${record.docs}`);
     }
   }
 
@@ -1530,6 +1742,17 @@ function isUnhandledEvent(component: LiveView, event: string): boolean {
   return (
     component.handleEvent === LiveView.prototype.handleEvent && !component.canHandleEvent(event)
   );
+}
+
+const COMPONENT_ERROR_CODES: Record<DevErrorKind, ErrorCode> = {
+  handler: 'LTS0002',
+  render: 'LTS0003',
+  upload: 'LTS0006',
+  'event-not-allowed': 'LTS0001'
+};
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** "handler for event 'x'" etc., for server log lines. */

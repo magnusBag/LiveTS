@@ -683,12 +683,38 @@ function showDevError(raw: unknown): void {
   const where = [str(err.component), err.event != null ? `event '${str(err.event)}'` : '']
     .filter(Boolean)
     .join(' \u00b7 ');
-  const title = DEV_ERROR_TITLES[str(err.kind)] ?? 'Error';
+  const title = str(err.title) || DEV_ERROR_TITLES[str(err.kind)] || 'Error';
+  const code = err.code ? `${str(err.code)} ` : '';
   item.appendChild(
-    devEl('div', 'color:#ff8a8a;font-weight:600', where ? `${title} \u2014 ${where}` : title)
+    devEl(
+      'div',
+      'color:#ff8a8a;font-weight:600',
+      where ? `${code}${title} \u2014 ${where}` : `${code}${title}`
+    )
   );
   item.appendChild(devEl('div', 'margin-top:4px;white-space:pre-wrap', str(err.message)));
-  if (err.hint) item.appendChild(devEl('div', 'margin-top:4px;color:#9fd3a0', str(err.hint)));
+  if (err.file) {
+    item.appendChild(devEl('div', 'margin-top:4px;color:#aaa', `at ${str(err.file)}`));
+  }
+  const fix = err.fix ?? err.hint;
+  if (fix) item.appendChild(devEl('div', 'margin-top:4px;color:#9fd3a0', `Fix: ${str(fix)}`));
+  const options: string[] = [];
+  if (Array.isArray(err.options)) {
+    const list = err.options.map(str).join(', ') || '(none)';
+    options.push(`${str(err.optionsLabel) || 'Valid options'}: ${list}.`);
+  }
+  if (err.didYouMean) options.push(`Did you mean '${str(err.didYouMean)}'?`);
+  if (options.length > 0) {
+    item.appendChild(devEl('div', 'margin-top:4px;color:#f5d77a', options.join(' ')));
+  }
+  const docs = str(err.docs);
+  if (/^https:\/\//.test(docs)) {
+    const link = devEl('a', 'display:inline-block;margin-top:4px;color:#8ab4ff', 'Docs');
+    link.setAttribute('href', docs);
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    item.appendChild(link);
+  }
   if (err.stack) {
     item.appendChild(
       devEl(

@@ -693,13 +693,93 @@ the error frame, as for any event.
 
 In production (`dev: false`) the browser gets nothing beyond the ack: no
 message, no stack, no overlay; the initial render error is a plain 500. The
-server log is the same in both modes and names the component class, e.g.
-`Error in Counter handler for event 'increment' (component ...)`, or
-`Counter has no event handler 'incremnet'; ... Declare it on Counter: decorate
-the method with @Event(), ...`. A join for a component the server cannot
-re-mount logs why (invalid token / different `secret`, unregistered route, or
-token older than `recoveryMaxAgeMs`) and how to fix it before the client is
-told to reload.
+server log is the same in both modes.
+
+### Error codes
+
+Every error and warning LiveTS reports has a code (`LTS0001` ...) and the
+same shape in the server log, the overlay, the JSONL log and thrown
+`LiveTSError`s: what happened (component class, event, attribute, route and
+source file where known), the fix, the valid options where there is a finite
+set, and a link to its section in
+[`packages/core/docs/errors.md`](packages/core/docs/errors.md):
+
+```text
+[LTS0001] Counter has no event handler 'incremnet'; the event was ignored.
+  Fix: Declare it on Counter: decorate the method with @Event(), add 'incremnet' to static events, ...
+  Valid handlers on Counter: increment, decrement, setStep. Did you mean 'increment'?
+  Docs: https://github.com/magnusbag/livets/blob/main/packages/core/docs/errors.md#lts0001
+```
+
+**JSON-lines log (dev only).** With `dev` on, every coded error is also
+appended to `.livets/errors.jsonl` (relative to the working directory), one
+JSON object per line with `code`, `level`, `title`, `message`, `fix`, `docs`
+and, where known, `component`, `event`, `attribute`, `file`, `options`,
+`didYouMean`, `stack`. Coding agents and scripts can read it without a
+browser. Set `errorLog: 'path/to/file.jsonl'` to move it or `errorLog: false`
+to turn it off; production servers never write it.
+
+**Template checks (dev only).** After each render the server scans the HTML
+for attributes LiveTS ignores and warns once per component class and
+attribute: `phx-*`, `hx-*`, `@click`, `v-on:`, `x-on:`, `on:click`, `wire:`
+(LTS0102, naming the LiveTS equivalent), `onclick="increment"` (LTS0106),
+`ts-on:` with an unknown event type or modifier (LTS0103, LTS0104), and
+`ts-on:click="name"` where `name` is not an allowlisted handler (LTS0105),
+so a typo shows up when the page renders, not when someone clicks.
+
+| Code | Level | Title |
+| --- | --- | --- |
+| [LTS0001](packages/core/docs/errors.md#lts0001) | warn | Event has no handler |
+| [LTS0002](packages/core/docs/errors.md#lts0002) | error | Error in event handler |
+| [LTS0003](packages/core/docs/errors.md#lts0003) | error | Error in render() |
+| [LTS0004](packages/core/docs/errors.md#lts0004) | error | Page failed to render |
+| [LTS0005](packages/core/docs/errors.md#lts0005) | error | Error in mount() |
+| [LTS0006](packages/core/docs/errors.md#lts0006) | error | Error in upload handler |
+| [LTS0007](packages/core/docs/errors.md#lts0007) | error | Error in unmount() |
+| [LTS0008](packages/core/docs/errors.md#lts0008) | error | Error in updated() |
+| [LTS0009](packages/core/docs/errors.md#lts0009) | error | Error in timer callback |
+| [LTS0010](packages/core/docs/errors.md#lts0010) | error | Error in pub/sub handler |
+| [LTS0011](packages/core/docs/errors.md#lts0011) | error | Subscribe failed |
+| [LTS0012](packages/core/docs/errors.md#lts0012) | error | Broadcast failed |
+| [LTS0013](packages/core/docs/errors.md#lts0013) | error | Unsubscribe failed |
+| [LTS0014](packages/core/docs/errors.md#lts0014) | warn | Call on an unmounted component |
+| [LTS0015](packages/core/docs/errors.md#lts0015) | error | Server feature used outside a LiveTSServer |
+| [LTS0016](packages/core/docs/errors.md#lts0016) | error | Invalid navigation target |
+| [LTS0017](packages/core/docs/errors.md#lts0017) | error | Invalid pushEvent name |
+| [LTS0018](packages/core/docs/errors.md#lts0018) | error | Invalid @Event usage |
+| [LTS0019](packages/core/docs/errors.md#lts0019) | error | Invalid upload config |
+| [LTS0020](packages/core/docs/errors.md#lts0020) | error | Rendered an unmounted component |
+| [LTS0021](packages/core/docs/errors.md#lts0021) | error | Error in component queue |
+| [LTS0102](packages/core/docs/errors.md#lts0102) | warn | Attribute from another framework |
+| [LTS0103](packages/core/docs/errors.md#lts0103) | warn | Unknown ts-on event type |
+| [LTS0104](packages/core/docs/errors.md#lts0104) | warn | Unknown ts-on modifier |
+| [LTS0105](packages/core/docs/errors.md#lts0105) | warn | ts-on names no handler |
+| [LTS0106](packages/core/docs/errors.md#lts0106) | warn | Inline on* attribute is not a LiveTS binding |
+| [LTS0201](packages/core/docs/errors.md#lts0201) | warn | Join rejected: invalid token |
+| [LTS0202](packages/core/docs/errors.md#lts0202) | warn | Join rejected: already joined |
+| [LTS0203](packages/core/docs/errors.md#lts0203) | warn | Unknown component: token not valid here |
+| [LTS0204](packages/core/docs/errors.md#lts0204) | warn | Unknown component: route not registered |
+| [LTS0205](packages/core/docs/errors.md#lts0205) | warn | Unknown component: token too old |
+| [LTS0206](packages/core/docs/errors.md#lts0206) | error | Component recovery failed |
+| [LTS0207](packages/core/docs/errors.md#lts0207) | warn | Event for a component not joined on this connection |
+| [LTS0208](packages/core/docs/errors.md#lts0208) | warn | Malformed client frame |
+| [LTS0209](packages/core/docs/errors.md#lts0209) | warn | Malformed broker event |
+| [LTS0210](packages/core/docs/errors.md#lts0210) | error | Error in broker event handler |
+| [LTS0211](packages/core/docs/errors.md#lts0211) | error | Send failed |
+| [LTS0212](packages/core/docs/errors.md#lts0212) | warn | Component cannot be recovered |
+| [LTS0301](packages/core/docs/errors.md#lts0301) | warn | Rust core not available |
+| [LTS0302](packages/core/docs/errors.md#lts0302) | error | Rust broker failed to start |
+| [LTS0303](packages/core/docs/errors.md#lts0303) | error | Rust broker failed to stop |
+| [LTS0304](packages/core/docs/errors.md#lts0304) | warn | No secret in production |
+| [LTS0305](packages/core/docs/errors.md#lts0305) | warn | Secret too short |
+| [LTS0306](packages/core/docs/errors.md#lts0306) | error | Connector script missing |
+| [LTS0307](packages/core/docs/errors.md#lts0307) | warn | Rust diff failed |
+| [LTS0401](packages/core/docs/errors.md#lts0401) | error | StateStore.get failed |
+| [LTS0402](packages/core/docs/errors.md#lts0402) | warn | Persisted state unreadable |
+| [LTS0403](packages/core/docs/errors.md#lts0403) | error | State not serializable |
+| [LTS0404](packages/core/docs/errors.md#lts0404) | error | StateStore.set failed |
+| [LTS0405](packages/core/docs/errors.md#lts0405) | error | Upload failed |
+| [LTS0406](packages/core/docs/errors.md#lts0406) | warn | Upload temp dir not removed |
 
 ## Performance
 
