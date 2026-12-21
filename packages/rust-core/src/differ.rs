@@ -8,6 +8,13 @@
 //! fragment is the component root (the element carrying `data-livets-id`).
 //! The two trees are then compared recursively.
 //!
+//! A render always has exactly one root: when a component's `render()`
+//! returns several top-level elements, or text, the server wraps it in
+//! `<div data-livets-id=… data-livets-root style="display:contents">`, so
+//! every top-level node is a child of the root and gets a normal path
+//! (`"0"`, `"1"`, ...). A switch between one element and the wrapper is a
+//! root tag/shape change, which replaces the root (`["e", "", html]`).
+//!
 //! # Addressing
 //!
 //! A target is the path of element-child indices from the component root,
@@ -137,9 +144,12 @@ impl HtmlDiffer {
 
         // Anything outside the root element cannot be addressed from the root.
         if !same_nodes_outside_root(&old_top, &new_top) {
+            // The server wraps multi-root renders, so this only happens when
+            // the differ is fed HTML that did not come from LiveView._render().
             tracing::warn!(
                 "component render has top-level content outside its root element; \
-                 changes there are not patched"
+                 changes there are not patched (render one root element, or let \
+                 the server wrap the output)"
             );
         }
 
@@ -869,6 +879,86 @@ mod tests {
             r#"<section data-livets-id="c1">x</section>"#,
         );
         assert!(matches!(&p[..], [DomPatch::ReplaceElement { target, .. }] if target.is_empty()));
+    }
+
+    /// The container the server puts around a render that is not one element.
+    fn fragment(inner: &str) -> String {
+        format!(
+            r#"<div data-livets-id="c1" data-livets-root style="display:contents">{}</div>"#,
+            inner
+        )
+    }
+
+    #[test]
+    fn multi_root_wrapper_updates_every_top_level_element() {
+        let p = check_roundtrip(
+            &fragment("<nav><span>Home</span></nav>\n<main><p>0</p></main>"),
+            &fragment("<nav><span>About</span></nav>\n<main><p>1</p></main>"),
+        );
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::SetText {
+                    target: "0.0".into(),
+                    text: "About".into()
+                },
+                DomPatch::SetText {
+                    target: "1.0".into(),
+                    text: "1".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_root_wrapper_root_count_changes() {
+        // A conditional third root is a plain insert/remove under the wrapper.
+        let two = fragment("<nav>n</nav><main>m</main>");
+        let three = fragment("<nav>n</nav><main>m</main><footer>f</footer>");
+        let p = check_roundtrip(&two, &three);
+        assert!(
+            matches!(&p[..], [DomPatch::InsertChild { parent, index: 2, .. }] if parent.is_empty())
+        );
+        let p = check_roundtrip(&three, &two);
+        assert!(matches!(&p[..], [DomPatch::RemoveElement { target }] if target == "2"));
+    }
+
+    #[test]
+    fn switching_between_single_root_and_wrapper_replaces_the_root() {
+        let single = r#"<nav data-livets-id="c1">n</nav>"#;
+        let multi = fragment("<nav>n</nav><main>m</main>");
+        for (old, new) in [(single, multi.as_str()), (multi.as_str(), single)] {
+            let p = check_roundtrip(old, new);
+            assert!(
+                matches!(&p[..], [DomPatch::ReplaceElement { target, html }]
+                    if target.is_empty() && html.contains(r#"data-livets-id="c1""#)),
+                "{:?}",
+                p
+            );
+        }
+    }
+
+    #[test]
+    fn text_only_wrapper_updates_text() {
+        let p = check_roundtrip(&fragment("3 items"), &fragment("4 items"));
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "".into(),
+                text: "4 items".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn unwrapped_second_root_is_not_patched() {
+        // Why the server wraps: without a common root, nothing after the
+        // first element can be addressed.
+        let p = diff(
+            r#"<nav data-livets-id="c1">n</nav><main>0</main>"#,
+            r#"<nav data-livets-id="c1">n</nav><main>1</main>"#,
+        );
+        assert!(p.is_empty());
     }
 
     #[test]

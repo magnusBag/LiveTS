@@ -154,7 +154,8 @@ browser's network tab; `packages/core/src/protocol.ts` is the reference.
 servers accept.
 
 A patch is `[op, target, ...args]`, where `target` is the path of element-child
-indices from the component root (`""` is the root): `t` text, `a` set
+indices from the component root (`""` is the root; see [Templates](#one-root-element-or-a-wrapper)
+for what the root is): `t` text, `a` set
 attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
 `i` `[parent, index, html]` insert, `x` remove, `m` `[parent, from, to]` move.
 
@@ -221,6 +222,37 @@ Escaping makes values safe in text and quoted attributes. It does not make them 
 `html` returns an `Html` value: typed as a branded `string`, but at runtime a `String` object (`SafeHtml`) so nested templates can be recognised. It works with string methods, template literals and concatenation; use `String(value)` if you need a primitive (for `typeof` or `===` checks). `isSafeHtml(value)` tells you whether a value is trusted HTML. `escapeHtml(value)` is exported for manual use.
 
 `classNames` accepts strings, `{ className: condition }` objects and nested arrays, and skips falsy values.
+
+#### One root element, or a wrapper
+
+Patches address elements by path from the component root, so every component
+has exactly one root element:
+
+- When `render()` returns **one element** (whitespace and comments around it
+  are fine), that element is the root: it gets `data-livets-id` and nothing
+  is added to your markup.
+- Otherwise (**several top-level elements**, text only, text next to an
+  element, or nothing), LiveTS wraps the output in
+  `<div data-livets-id="…" data-livets-root style="display:contents">`. The
+  wrapper takes no box of its own, so `<nav>…</nav><main>…</main>` lays out
+  as if both were direct children of the parent, and both update.
+
+```typescript
+render(): string {
+  // Two roots: wrapped, both <nav> and <main> are patched.
+  return html`<nav>${this.state.page}</nav><main>${this.state.count}</main>`;
+}
+```
+
+A component can switch between one root and several from render to render;
+the root is then replaced (`["e", "", html]`), so client state inside it
+(focus, hook-created DOM) starts over. Things to know about the wrapper:
+
+- CSS that relies on the exact parent, such as `body > nav` or `.grid > *`,
+  sees the wrapper as the parent. Render one element when that matters.
+- Use one root element where a `<div>` is not allowed, for example a
+  component that renders table rows: put the `<tr>`s in a `<tbody>`.
+- `ts-update="ignore"` and hooks go on your own elements, never the wrapper.
 
 ### State Management
 
