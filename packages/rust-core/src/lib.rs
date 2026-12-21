@@ -85,6 +85,27 @@ impl LiveTSEngine {
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
+    /// Same as `renderComponentMessage`, but parses and diffs on a libuv
+    /// worker thread and returns a Promise, so a large diff does not block the
+    /// Node event loop. The strings are copied into Rust on the calling thread;
+    /// everything else runs off it. Diff errors reject the Promise.
+    ///
+    /// The hop to the thread pool and back costs more than diffing a small
+    /// component, so callers should only use this above a size threshold.
+    #[napi(ts_return_type = "Promise<string | null>")]
+    pub fn render_component_message_async(
+        &self,
+        component_id: String,
+        old_html: String,
+        new_html: String,
+    ) -> AsyncTask<DiffTask> {
+        AsyncTask::new(DiffTask {
+            component_id,
+            old_html,
+            new_html,
+        })
+    }
+
     /// Parses a raw client→server frame (wire protocol v2) and returns it
     /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
     /// `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
@@ -146,6 +167,31 @@ fn build_component_message(
         return Ok(None);
     }
     Ok(Some(patch_frame(component_id, &patches)))
+}
+
+/// Background job behind `renderComponentMessageAsync`: diffs on a libuv
+/// worker thread. `HtmlDiffer` is stateless, so each task uses its own.
+pub struct DiffTask {
+    component_id: String,
+    old_html: String,
+    new_html: String,
+}
+
+impl napi::Task for DiffTask {
+    type Output = Option<String>;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> napi::Result<Option<String>> {
+        // Drop the inputs on the worker thread too, not on the JS thread.
+        let old_html = std::mem::take(&mut self.old_html);
+        let new_html = std::mem::take(&mut self.new_html);
+        build_component_message(&HtmlDiffer::new(), &self.component_id, &old_html, &new_html)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Option<String>) -> napi::Result<Option<String>> {
+        Ok(output)
+    }
 }
 
 impl Default for LiveTSEngine {
@@ -377,5 +423,68 @@ impl LiveTSWebSocketBroker {
         self.connections
             .send_to_connection(&connection_id, &message)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use napi::Task;
+
+    fn task(old: &str, new: &str) -> DiffTask {
+        DiffTask {
+            component_id: "c1".to_string(),
+            old_html: old.to_string(),
+            new_html: new.to_string(),
+        }
+    }
+
+    #[test]
+    fn diff_task_matches_the_sync_path() {
+        let rows = |changed: Option<usize>| {
+            let mut s = String::from("<ul>");
+            for i in 0..500 {
+                if Some(i) == changed {
+                    s.push_str("<li>CHANGED</li>");
+                } else {
+                    s.push_str(&format!("<li>Row {}</li>", i));
+                }
+            }
+            s + "</ul>"
+        };
+        let (old, new) = (rows(None), rows(Some(250)));
+        let sync = build_component_message(&HtmlDiffer::new(), "c1", &old, &new).unwrap();
+        let async_out = task(&old, &new).compute().unwrap();
+        assert_eq!(async_out, sync);
+        assert!(async_out.unwrap().contains("CHANGED"));
+    }
+
+    #[test]
+    fn diff_task_returns_none_when_nothing_changed() {
+        assert_eq!(task("<p>a</p>", "<p>a</p>").compute().unwrap(), None);
+    }
+
+    #[test]
+    fn diff_task_propagates_diff_errors() {
+        // A render without a root element cannot be diffed.
+        let err = task("<div>a</div>", "just text").compute().unwrap_err();
+        assert!(err.reason.contains("no root element"), "{}", err.reason);
+    }
+
+    #[test]
+    fn diff_tasks_on_many_threads_are_independent() {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let old = format!("<div><span>{}</span></div>", i);
+                    let new = format!("<div><span>{}</span></div>", i + 100);
+                    let out = task(&old, &new).compute().unwrap().unwrap();
+                    assert!(out.contains(&(i + 100).to_string()), "{}", out);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

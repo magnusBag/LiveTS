@@ -8,7 +8,7 @@
 export { LiveView } from './live-view';
 export type { TimerHandle } from './live-view';
 export * from './pubsub';
-export { LiveTSServer } from './server';
+export { LiveTSServer, DEFAULT_ASYNC_DIFF_THRESHOLD } from './server';
 export { ComponentRenderer } from './renderer';
 export * from './types';
 export * from './decorators';

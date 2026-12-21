@@ -89,11 +89,24 @@ export function makeComponents(core) {
 
   /** <ul> of `rows` (array of strings). Built by concatenation: the original html`` escaped nested templates. */
   class BenchList extends LiveView {
+    static events = ['touch'];
+
     constructor(props) {
       super(props);
       this.state = { rows: [] };
     }
-    mount() {}
+    // `?rows=N` on the page URL (server benches); differ.mjs sets state directly.
+    mount() {
+      const n = Number(this.props?.rows ?? 0);
+      if (n > 0) this.setState({ rows: Array.from({ length: n }, (_, i) => `Row ${i}`) });
+    }
+    /** Changes the middle row's text (one text patch per event). */
+    touch() {
+      const rows = this.state.rows.slice();
+      this.ticks = (this.ticks ?? 0) + 1;
+      rows[rows.length >> 1] = `Row touched ${this.ticks}`;
+      this.setState({ rows });
+    }
     render() {
       let out = '<div class="list-wrap"><h2 class="title">Rows</h2><ul class="rows">';
       for (const r of this.state.rows) out += `<li class="row">${escapeHtml(r)}</li>`;
@@ -103,11 +116,18 @@ export function makeComponents(core) {
 
   /** A ~50 KB document-like page: sections with headings, paragraphs and tables. */
   class BenchPage extends LiveView {
+    static events = ['touch'];
+
     constructor(props) {
       super(props);
       this.state = { sections: 96, marker: 'initial' };
     }
     mount() {}
+    /** Changes one table cell (one text patch per event). */
+    touch() {
+      this.ticks = (this.ticks ?? 0) + 1;
+      this.setState({ marker: `touched ${this.ticks}` });
+    }
     render() {
       let out = '<main class="page"><header class="hdr"><h1>Report</h1></header>';
       for (let s = 0; s < this.state.sections; s++) {

@@ -6,10 +6,14 @@ import http from 'node:http';
 import { BENCH_DIR, findPortPair } from './common.mjs';
 
 /** Forks bench/lib/server-proc.mjs. Resolves once it is listening. */
-export async function startServer(root, { joinTimeoutMs, exposeGc = true } = {}) {
+export async function startServer(
+  root,
+  { joinTimeoutMs, asyncDiffThreshold, exposeGc = true, env = {} } = {}
+) {
   const port = await findPortPair();
+  const cfg = { root, port, joinTimeoutMs, asyncDiffThreshold };
   const child = fork(path.join(BENCH_DIR, 'lib/server-proc.mjs'), [], {
-    env: { ...process.env, BENCH_SERVER: JSON.stringify({ root, port, joinTimeoutMs }) },
+    env: { ...process.env, ...env, BENCH_SERVER: JSON.stringify(cfg) },
     // BENCH_SERVER_NODE_ARGS: extra Node flags for the server, e.g. "--cpu-prof --cpu-prof-dir=/tmp/prof"
     execArgv: [
       ...(exposeGc ? ['--expose-gc'] : []),
@@ -93,9 +97,9 @@ export function extractIds(body) {
  * `client.send(eventName)` resolves with {ms, outBytes, inBytes, frame} once
  * the patch frame for that event arrives (one outstanding event at a time).
  */
-export async function openClient(L, server) {
-  const { status, body } = await httpGet(server.port, '/');
-  if (status !== 200) throw new Error(`GET / → ${status}`);
+export async function openClient(L, server, page = '/') {
+  const { status, body } = await httpGet(server.port, page);
+  if (status !== 200) throw new Error(`GET ${page} → ${status}`);
   const { id, token } = extractIds(body);
   const v2 = server.version === 'v2';
   // v2 broker only accepts /livets-ws; the original broker accepts any path.
