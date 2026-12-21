@@ -20,6 +20,8 @@ const renders = new Map<string, number>();
 
 class Skippy extends LiveView {
   mount() {
+    // Development checks (#18) call render() twice; these tests count calls
+    this._setChecks(false);
     this.setState({ n: 0, items: [] as string[] });
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     lastInstance = this;
