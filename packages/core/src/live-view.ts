@@ -60,6 +60,7 @@ import type {
   ComponentId
 } from './types';
 import type { NavigateFrame } from './protocol';
+import type { StoreDefinition, StoreHandle, StoreHub, StoreLease, StoreScopeKeys } from './store';
 import { EventContext, runInComponentScope, type InputTap } from './event-context';
 
 /**
@@ -104,6 +105,7 @@ export interface LiveViewHost {
   readonly reporter?: ErrorReporter;
   /** Dev-only: inspects each render (look-alike attribute warnings). */
   inspectRender?(component: LiveView, html: string): void;
+  readonly stores: StoreHub;
 }
 
 /** Options for a managed timer or subscription callback. */
@@ -173,6 +175,10 @@ export abstract class LiveView<
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Shared stores -----
+  private _storeScope: StoreScopeKeys = {};
+  private _stores: Map<StoreDefinition<any, any>, StoreLease> = new Map();
+  private _usedSessionStore = false;
   // ----- Session recording / replay -----
   private _inputTap?: InputTap;
   private _ctx?: EventContext;
@@ -948,6 +954,9 @@ export abstract class LiveView<
     for (const subscription of subscriptions) {
       void this.releaseSubscription(subscription);
     }
+    const leases = [...this._stores.values()];
+    this._stores.clear();
+    for (const lease of leases) lease.release();
   }
 
   private async releaseSubscription(subscription: Promise<Unsubscribe | undefined>): Promise<void> {
@@ -1018,6 +1027,44 @@ export abstract class LiveView<
     } catch (error) {
       fail(error);
     }
+  }
+
+  // ===== Shared stores =====
+
+  /**
+   * Uses a shared store (see `defineStore`) for the lifetime of the
+   * component: returns `{ state, actions }`, and re-renders this component
+   * whenever the value changes, wherever the action ran. Call it in
+   * `mount()`; the first render waits until the value is loaded. Calling it
+   * again with the same definition returns the same handle. Session stores
+   * are per browser session, user stores per `resolveUser` id.
+   */
+  protected use<D extends StoreDefinition<any, any>>(store: D): StoreHandle<D> {
+    const existing = this._stores.get(store);
+    if (existing) return existing.handle as StoreHandle<D>;
+    if (this._disposed) {
+      throw new Error(`use() on unmounted component ${this.componentId}`);
+    }
+    const lease = this.requireHost('use').stores.acquire(store, this._storeScope, {
+      onStoreChange: () => {
+        if (this.metadata.mounted && !this._disposed) {
+          this._host?.requestRender(this.componentId);
+        }
+      }
+    });
+    this._stores.set(store, lease);
+    if (store.scope === 'session') this._usedSessionStore = true;
+    return lease.handle;
+  }
+
+  /** Sets the session/user scope keys stores are looked up by (internal use). */
+  _setStoreScope(keys: StoreScopeKeys): void {
+    this._storeScope = { ...keys };
+  }
+
+  /** True if the component used a session store (internal: sets the cookie). */
+  _usesSessionStore(): boolean {
+    return this._usedSessionStore;
   }
 
   // ===== Declared effects (see effects.ts and docs/design/effects.md) =====
@@ -1160,6 +1207,8 @@ export abstract class LiveView<
           this._runScoped('mount', 'mount', 'mount', undefined, () => this.mount())
         )
       );
+      // The first render shows loaded store values, never placeholders
+      await Promise.all([...this._stores.values()].map(lease => lease.ready));
       this._checkState('mount()');
       this.metadata.mounted = true;
     } catch (error) {

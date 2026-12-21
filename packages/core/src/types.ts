@@ -2,7 +2,7 @@
  * Type definitions for the LiveTS framework
  */
 
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
 import type { StateStore } from './state-store';
 import type { RecordOptions } from './trace';
@@ -112,6 +112,18 @@ export interface ServerOptions {
    * Redis- or NATS-backed adapter to deliver messages across several nodes.
    */
   pubsub?: PubSubAdapter;
+  /**
+   * Who the user of a page request is, for `scope: 'user'` stores: a stable
+   * id (e.g. from your auth middleware), or undefined for an anonymous
+   * request. Only a keyed hash of the id reaches the page and the StateStore.
+   */
+  resolveUser?: (c: Context) => string | undefined | null | Promise<string | undefined | null>;
+  /**
+   * A session or user store value no component on this node uses is dropped
+   * from memory after this long (re-read from `stateStore` on next use).
+   * Default 1800000 ms (30 min).
+   */
+  storeIdleMs?: number;
 
   /**
    * Declared effects (see docs/design/effects.md): the mode

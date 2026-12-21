@@ -76,6 +76,19 @@ export {
   type TemplateFinding
 } from './template-check';
 export { MemoryStateStore } from './state-store';
+export {
+  defineStore,
+  // Internal: @magnusbag/livets-testing gives each TestView its own hub
+  StoreHub,
+  type StoreDefinition,
+  type StoreHandle,
+  type StoreValue,
+  type StoreOptions,
+  type StoreScope,
+  type StoreAction,
+  type StoreActions,
+  type BoundStoreActions
+} from './store';
 export type { StateStore } from './state-store';
 export { createJoinToken, decodeJoinToken, verifyJoinToken } from './join-token';
 export type { MountDescriptor } from './join-token';

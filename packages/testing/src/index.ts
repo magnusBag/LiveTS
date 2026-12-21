@@ -23,6 +23,7 @@ import {
   EffectRuntime,
   EffectViolationError,
   InMemoryPubSub,
+  StoreHub,
   buildPatchFrame,
   createRustEngine,
   type ComponentProps,
@@ -120,6 +121,8 @@ export class TestView<T extends LiveView = LiveView> {
   /** The fake clock, or undefined with `timers: 'real'`. */
   readonly clock?: FakeClock;
   readonly pubsub: PubSubAdapter;
+  /** Shared stores of this view (global stores sync with other views over `pubsub`). */
+  private readonly stores: StoreHub;
 
   private readonly componentId: string;
   private readonly queue = new ComponentTaskQueue();
@@ -165,9 +168,15 @@ export class TestView<T extends LiveView = LiveView> {
         effects.onViolation?.(violation);
       }
     });
+    this.stores = new StoreHub({
+      pubsub: this.pubsub,
+      stateTtlMs: 24 * 60 * 60 * 1000,
+      idleMs: 30 * 60 * 1000
+    });
     const host: LiveViewHost = {
       requestRender: () => this.requestRender(),
       pubsub: this.pubsub,
+      stores: this.stores,
       clock,
       effects: this.effectRuntime
     };
@@ -401,6 +410,7 @@ export class TestView<T extends LiveView = LiveView> {
       await this.component._unmount();
     } finally {
       this.component._disposeResources();
+      await this.stores.close();
     }
   }
 
