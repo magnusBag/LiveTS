@@ -80,3 +80,6 @@ playwright-report/
 test-results/
 blob-report/
 playwright/.cache/
+
+# LiveTS development error log (ServerOptions.errorLog)
+.livets/
