@@ -1,5 +1,5 @@
 /**
- * Composition example (route /todos): a todo list whose rows are stateful
+ * Composition example (route /todo-app): a todo list whose rows are stateful
  * `TodoItem` children, inside a `Layout` component with named slots, plus a
  * stateless function component (`Badge`). See docs/design/composition.md.
  *
@@ -8,7 +8,7 @@
  * - Child state: a row's "editing" flag and draft live in the row, and
  *   survive the parent re-rendering (adding a todo, toggling another).
  * - Unmount: a removed todo's TodoItem is unmounted; `liveTodoItems` lets
- *   the e2e suite check that through /todos/status.
+ *   the e2e suite check that through /todo-app/status.
  */
 
 import { LiveView, LiveComponent, Event, html, classNames } from '@magnusbag/livets-core';
@@ -81,7 +81,7 @@ export class TodoItem extends LiveComponent<TodoItemProps> {
     liveTodoItems.delete(this);
   }
 
-  /** The todo's text (read by /todos/status). */
+  /** The todo's text (read by /todo-app/status). */
   get text(): string {
     return this.props.todo.text;
   }

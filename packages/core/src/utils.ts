@@ -63,6 +63,34 @@ export function isSafeHtml(value: unknown): value is Html {
   );
 }
 
+const HANDLER_REF_MARKER = Symbol.for('livets.handlerRef');
+
+/**
+ * A reference to a component's event handler, returned by
+ * `LiveView#handler(name)`. In an `html` template it renders as the
+ * handler's client-facing event name, adding quotes when the attribute value
+ * is unquoted: `ts-on:click=${ref}` and `ts-on:click="${ref}"` both render
+ * `ts-on:click="increment"`. Anywhere else it is the bare (escaped) name.
+ */
+export class HandlerRef {
+  readonly [HANDLER_REF_MARKER] = true;
+  constructor(readonly eventName: string) {}
+  toString(): string {
+    return this.eventName;
+  }
+}
+
+function isHandlerRef(value: unknown): value is HandlerRef {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { [HANDLER_REF_MARKER]?: unknown })[HANDLER_REF_MARKER] === true
+  );
+}
+
+/** True if the template so far ends at an unquoted attribute value (`attr=`). */
+const UNQUOTED_ATTR_VALUE = /=\s*$/;
+
 /**
  * Renders one interpolated value:
  * - `html``` results and `raw()` values are inserted as-is
@@ -96,7 +124,7 @@ function renderValue(value: unknown): string {
  * ```
  *
  * Interpolation rules: `html``` results and `raw()` values are inserted
- * as-is; arrays are flattened recursively and joined with `''`; `null`,
+ * as-is; `this.handler(name)` refs render as the quoted event name; arrays are flattened recursively and joined with `''`; `null`,
  * `undefined`, `false` and `true` render as `''`; everything else (strings,
  * numbers including `0`, objects) is stringified and escaped. Note that escaping covers text
  * and quoted attribute values; it does not make values safe inside
@@ -106,7 +134,15 @@ function renderValue(value: unknown): string {
 export function html(strings: TemplateStringsArray, ...values: unknown[]): Html {
   let result = strings[0] ?? '';
   for (let i = 0; i < values.length; i++) {
-    result += renderValue(values[i]) + (strings[i + 1] ?? '');
+    const value = values[i];
+    if (isHandlerRef(value)) {
+      // Unquoted `ts-on:click=${ref}` gets quotes; `ts-on:click="${ref}"` keeps its own
+      const name = escapeHtml(value.eventName);
+      result += UNQUOTED_ATTR_VALUE.test(strings[i] ?? '') ? `"${name}"` : name;
+    } else {
+      result += renderValue(value);
+    }
+    result += strings[i + 1] ?? '';
   }
   return new SafeHtml(result) as unknown as Html;
 }

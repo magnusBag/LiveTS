@@ -1,5 +1,5 @@
 /**
- * Composition (route /todos, src/todo-app.ts): stateful TodoItem children in
+ * Composition (route /todo-app, src/todo-app.ts): stateful TodoItem children in
  * a Layout with named slots. Covers child state kept across parent
  * re-renders, events flowing up through callbacks, slot handlers staying
  * with the parent, and removal unmounting the child on the server.
@@ -20,13 +20,13 @@ async function addTodo(page: Page, text: string): Promise<void> {
 }
 
 async function mountedTexts(page: Page): Promise<string[]> {
-  const res = await page.request.get('/todos/status');
+  const res = await page.request.get('/todo-app/status');
   return ((await res.json()) as { items: string[] }).items;
 }
 
 test.describe('composition: todo list with stateful children', () => {
   test.beforeEach(async ({ page }) => {
-    await openLive(page, '/todos');
+    await openLive(page, '/todo-app');
   });
 
   test('renders children and named slots inside one component root', async ({ page }) => {

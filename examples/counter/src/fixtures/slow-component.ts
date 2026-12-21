@@ -16,7 +16,7 @@ interface SlowState {
   text: string;
 }
 
-export class SlowFixture extends LiveView {
+export class SlowFixture extends LiveView<SlowState> {
   protected state: SlowState = { saves: 0, submits: 0, echoes: 0, text: '' };
 
   mount(): void {
@@ -28,17 +28,17 @@ export class SlowFixture extends LiveView {
     return html`<div id="slow-fixture">
       <h1>Slow fixture</h1>
       <p>Saves: <span id="save-count">${saves}</span></p>
-      <button id="slow-plain" ts-on:click="save">Save (no disable)</button>
-      <button id="slow-save" ts-on:click="save" ts-disable-with="Saving…">Save</button>
-      <button id="slow-noop" ts-on:click="wait" ts-disable-with="">Wait</button>
+      <button id="slow-plain" ts-on:click=${this.handler('save')}>Save (no disable)</button>
+      <button id="slow-save" ts-on:click=${this.handler('save')} ts-disable-with="Saving…">Save</button>
+      <button id="slow-noop" ts-on:click=${this.handler('wait')} ts-disable-with="">Wait</button>
 
-      <form id="slow-form" ts-on:submit="submit">
+      <form id="slow-form" ts-on:submit=${this.handler('submit')}>
         <input id="slow-form-field" name="title" />
         <button id="slow-submit" type="submit" ts-disable-with="Submitting…">Submit</button>
       </form>
       <p>Submits: <span id="submit-count">${submits}</span></p>
 
-      <input id="debounce-input" ts-on:input="echo" ts-debounce="200" />
+      <input id="debounce-input" ts-on:input=${this.handler('echo')} ts-debounce="200" />
       <p>Echo: <span id="debounce-output">${text}</span></p>
       <p>Echo events: <span id="echo-count">${echoes}</span></p>
     </div>`;

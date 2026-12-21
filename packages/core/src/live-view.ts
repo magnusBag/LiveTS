@@ -3,9 +3,49 @@
  */
 
 import { randomUUID } from 'crypto';
-import { escapeHtml, html, raw, type Html } from './utils';
-import { getDecoratedEventMethod } from './decorators';
+import { escapeHtml, html, raw, HandlerRef, type Html } from './utils';
+import {
+  getDecoratedEventMethod,
+  getDecoratedEventName,
+  getDecoratedEventMethods,
+  getDecoratedEventNames,
+  getDecoratedPayloadSchema
+} from './decorators';
+import {
+  LiveTSCheckError,
+  defaultChecksEnabled,
+  describeFirstDifference,
+  isStandardSchema,
+  previewJson,
+  stateSnapshot,
+  toCheckIssues,
+  type StandardSchemaV1
+} from './checks';
+import {
+  defaultErrorReporter,
+  didYouMean,
+  LiveTSError,
+  type ErrorReport,
+  type ErrorReporter
+} from './errors';
+import { singleRootTagEnd } from './root-shape';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
+import type { Presence, PresenceDiff, PresenceEntry } from './presence';
+import {
+  createCapabilities,
+  currentEffectScope,
+  defaultEffectRuntime,
+  getMethodEffects,
+  getStaticEffects,
+  runInEffectScope,
+  runInSyncEffectScope,
+  validateEffects,
+  type EffectCapabilities,
+  type EffectPhase,
+  type EffectRuntime,
+  type EffectScope
+} from './effects';
+import { installAmbientInterception } from './effects-ambient';
 import {
   resolveUploadConfig,
   type UploadConfig,
@@ -21,6 +61,8 @@ import type {
   ComponentId
 } from './types';
 import type { NavigateFrame } from './protocol';
+import type { StoreDefinition, StoreHandle, StoreHub, StoreLease, StoreScopeKeys } from './store';
+import { EventContext, runInComponentScope, type InputTap } from './event-context';
 
 /**
  * Names that can never be invoked as client events, regardless of how they are
@@ -33,7 +75,8 @@ const RESERVED_EVENT_NAMES = new Set([
   'render',
   'updated',
   'unmount',
-  'handleUpload'
+  'handleUpload',
+  'onPresenceDiff'
 ]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
@@ -80,6 +123,12 @@ interface ChildEntry {
 }
 
 /**
+ * Attributes of the container that wraps a render which is not exactly one
+ * element. `display:contents` keeps the wrapper out of layout.
+ */
+export const ROOT_WRAPPER_ATTRS = 'data-livets-root style="display:contents"';
+
+/**
  * What a component needs from the server that renders it (internal; set by
  * LiveTSServer before mount). Lets state changes made outside a client event
  * (timers, pub/sub, async callbacks) re-render and push patches.
@@ -88,15 +137,84 @@ export interface LiveViewHost {
   /** Schedules a re-render + patch push for a component (batched, queued). */
   requestRender(componentId: string): void;
   readonly pubsub: PubSubAdapter;
+  /**
+   * Clock behind LiveView#setTimeout / #setInterval. Defaults to the global
+   * timers; @magnusbag/livets-testing passes a fake one.
+   */
+  readonly clock?: LiveViewClock;
+  /** Declared-effects configuration (see effects.ts). Defaults to enforce mode. */
+  readonly effects?: EffectRuntime;
+  /** Where the component reports coded errors (server log, JSONL log in dev). */
+  readonly reporter?: ErrorReporter;
+  /** Dev-only: inspects each render (look-alike attribute warnings). */
+  inspectRender?(component: LiveView, html: string): void;
+  readonly stores: StoreHub;
+  readonly presence: Presence;
+}
+
+/** Options for a managed timer or subscription callback. */
+export interface EffectCallbackOptions {
+  /** Effects the callback may use, on top of the component's `static effects`. */
+  effects?: readonly string[];
+}
+
+interface PresenceTrack {
+  key: string;
+  meta: object;
+  /** Set once applied to the tracker (from the first join on). */
+  ref?: string;
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
-export abstract class LiveView {
-  protected state: LiveViewState = {};
+/** Timer functions used by a component's managed timers (see LiveViewHost.clock). */
+export interface LiveViewClock {
+  setTimeout(fn: () => void, ms: number): TimerHandle;
+  setInterval(fn: () => void, ms: number): TimerHandle;
+  /** Cancels a handle from either function. */
+  clear(handle: TimerHandle): void;
+}
+
+const GLOBAL_CLOCK: LiveViewClock = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clear: handle => {
+    clearTimeout(handle);
+    clearInterval(handle);
+  }
+};
+
+/** Public members of LiveView itself, which are never event handlers. */
+export type LiveViewMember = keyof LiveView<any, any>;
+
+/**
+ * Base class of every LiveTS component.
+ *
+ * ```ts
+ * interface State { count: number }
+ *
+ * class Counter extends LiveView<State> {
+ *   mount() { this.setState({ count: 0 }); }
+ *   render() {
+ *     return html`<button ts-on:click=${this.handler('increment')}>${this.state.count}</button>`;
+ *   }
+ *   @Event() increment() { this.setState({ count: this.state.count + 1 }); }
+ * }
+ * ```
+ *
+ * @typeParam State shape of `this.state`; `setState` accepts a `Partial<State>`.
+ * @typeParam Props shape of `this.props` (from the page's query string, so
+ *   string values that may be missing).
+ */
+export abstract class LiveView<
+  State extends object = LiveViewState,
+  Props extends object = ComponentProps
+> {
+  /** Set it in `mount()` with `setState`, or initialise it in the class body. */
+  protected state: State = {} as State;
   protected readonly componentId: ComponentId;
-  protected props: ComponentProps;
+  protected props: Props;
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
   private joinToken?: string;
@@ -107,18 +225,41 @@ export abstract class LiveView {
   private _timers: Set<TimerHandle> = new Set();
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
+  // ----- Presence -----
+  private _presenceTracks: Map<string, PresenceTrack> = new Map();
+  private _presenceWatches: Map<string, () => void> = new Map();
+  private _joined = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
   // ----- Composition (stateful children, see child()) -----
   // encoded child id -> child, kept across renders
   private _children: Map<string, ChildEntry> = new Map();
   // ids rendered by the render() currently running; undefined outside render()
   private _seenChildren?: Set<string>;
+  // ids rendered by the last completed render() call (checks render twice)
+  private _lastSeenChildren?: Set<string>;
   // path of this component from the root ('' for a root LiveView)
   private _childPath = '';
   // children's snapshots restored with a persisted root, applied on creation
   private _pendingChildSnapshots?: Record<string, unknown>;
+  // ----- Shared stores -----
+  private _storeScope: StoreScopeKeys = {};
+  private _stores: Map<StoreDefinition<any, any>, StoreLease> = new Map();
+  private _usedSessionStore = false;
+  // ----- Session recording / replay -----
+  private _inputTap?: InputTap;
+  private _ctx?: EventContext;
+  /** Managed timers created so far (their index in traces). */
+  private _timerCount = 0;
+  private _fx?: EffectCapabilities;
+  /** Effect scopes by phase/label/extra effects; immutable, so reused per event. */
+  private _scopes?: Map<string, EffectScope>;
+  // ----- Development checks (see checks.ts, docs/design/state-machines.md) -----
+  private _checks = defaultChecksEnabled();
+  private _rendering = false;
+  /** State object last checked against stateSchema/invariants (setState makes a new one). */
+  private _checkedState?: object;
 
-  constructor(props: ComponentProps = {}) {
+  constructor(props: Props = {} as Props) {
     // Component IDs are always server-generated; never derived from props/query.
     this.componentId = randomUUID();
     this.props = props;
@@ -164,7 +305,16 @@ export abstract class LiveView {
    * callbacks) on a joined component, the server re-renders and pushes the
    * patches; several calls in a row are batched into one render.
    */
-  protected setState(updates: Partial<LiveViewState>): void {
+  protected setState(updates: Partial<State>): void {
+    if (this._rendering && this._checks) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: 'setState() was called while rendering' }],
+        'render() must only read state; move the setState() call into mount() or an @Event() handler',
+        `${this.componentName()}: render() called setState()`
+      );
+    }
     this.state = { ...this.state, ...updates };
 
     if (this.metadata.mounted && !this._disposed) {
@@ -173,29 +323,129 @@ export abstract class LiveView {
 
     // Call updated lifecycle hook if it exists (only once mounted)
     if (this.metadata.mounted && this.updated) {
-      Promise.resolve(this.updated()).catch(error => {
-        console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
-      });
+      Promise.resolve(runInComponentScope(this, 'updated', undefined, () => this.updated!())).catch(
+        error => {
+          this._report({
+            code: 'LTS0008',
+            message: `${this._className()}.updated() threw: ${errorMessage(error)}`,
+            error
+          });
+        }
+      );
     }
   }
 
   /**
    * Gets the current state (read-only)
    */
-  protected getState(): Readonly<LiveViewState> {
+  protected getState(): Readonly<State> {
     return Object.freeze({ ...this.state });
+  }
+
+  // ===== Deterministic context =====
+
+  /**
+   * Time, randomness and ids for handlers and `render()`: `this.ctx.now()`,
+   * `this.ctx.date()`, `this.ctx.random()`, `this.ctx.randomInt(min, max)`,
+   * `this.ctx.id()`. Recorded in session traces and fed back on replay, so a
+   * recorded bug reproduces exactly. Use them instead of `Date.now()`,
+   * `new Date()` and `Math.random()` (in development LiveTS warns when
+   * component code calls those directly).
+   */
+  protected get ctx(): EventContext {
+    if (!this._ctx) this._ctx = new EventContext(this);
+    return this._ctx;
+  }
+
+  /** Where `this.ctx` values come from (internal: recorder or replay). */
+  _setInputTap(tap: InputTap | undefined): void {
+    this._inputTap = tap;
+  }
+
+  /** @internal */
+  _getInputTap(): InputTap | undefined {
+    return this._inputTap;
+  }
+
+  /** The full state, for trace checksums (internal use). */
+  _getStateForTrace(): unknown {
+    return this.state;
   }
 
   // ===== Event Handling =====
 
   /**
+   * References an event handler in a template, so a misspelled name is a
+   * compile error:
+   *
+   * ```ts
+   * html`<button ts-on:click=${this.handler('increment')}>+</button>`
+   * ```
+   *
+   * renders `ts-on:click="increment"` (the `@Event('alias')` alias if the
+   * method has one). `name` must be a public method of the component marked
+   * with `@Event()`; if it is not, rendering throws an error that names the
+   * fix and lists the component's handlers.
+   */
+  handler<K extends keyof this & string>(
+    name: K,
+    // LiveView's own members and `_` names are never handlers: demand an impossible 2nd argument
+    ...notAnEventHandler: K extends LiveViewMember | `_${string}` ? [notAnEventHandler: never] : []
+  ): HandlerRef {
+    void notAnEventHandler;
+    const eventName = this.eventNameForMethod(name);
+    if (eventName === undefined) {
+      throw new Error(this.describeMissingHandler(name));
+    }
+    return new HandlerRef(eventName);
+  }
+
+  /** Client-facing event name of an allowlisted handler method, if it is one. */
+  private eventNameForMethod(methodName: string): string | undefined {
+    if (!LiveView.isAllowedEventName(methodName)) return undefined;
+    if (typeof (this as Record<string, unknown>)[methodName] !== 'function') return undefined;
+    const decorated = getDecoratedEventName(this, methodName);
+    if (decorated !== undefined) return decorated;
+    // Deprecated forms: a static `events` entry or `this.on()` under the method's name
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    const listed = Array.isArray(staticEvents) && staticEvents.includes(methodName);
+    return listed || this.eventHandlers.has(methodName) ? methodName : undefined;
+  }
+
+  private describeMissingHandler(name: string): string {
+    const component = this.constructor.name || 'component';
+    const handlers = this.eventHandlerMethods();
+    const list = handlers.length > 0 ? handlers.join(', ') : '(none)';
+    let problem: string;
+    if (typeof (this as Record<string, unknown>)[name] !== 'function') {
+      problem = `${component} has no method '${name}'`;
+    } else if (!LiveView.isAllowedEventName(name)) {
+      problem = `'${name}' cannot be an event handler (LiveView methods and names starting with '_' are reserved)`;
+    } else {
+      problem = `${component}.${name} is not an event handler; mark it with @Event()`;
+    }
+    return `this.handler('${name}'): ${problem}. Event handlers on ${component}: ${list}.`;
+  }
+
+  /** Method names that are allowlisted event handlers (for error messages). */
+  private eventHandlerMethods(): string[] {
+    const names = new Set(getDecoratedEventMethods(this));
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    for (const name of this.eventHandlers.keys()) names.add(name);
+    return [...names].filter(LiveView.isAllowedEventName).sort();
+  }
+
+  /**
    * Handles events from the client.
    *
    * Only explicitly allowed handlers are invoked, in this order:
-   *  1. handlers registered with `this.on(event, handler)`
+   *  1. handlers registered with `this.on(event, handler)` (deprecated)
    *  2. methods decorated with `@Event()` / `@Event('name')`
    *  3. methods listed in a static `events` array on the component class
-   *     (`static events = ['increment', 'decrement']`)
+   *     (`static events = ['increment', 'decrement']`, deprecated)
    *
    * Event names starting with '_', lifecycle names (mount, render, updated,
    * unmount, constructor) and any LiveView base-class / Object.prototype member
@@ -205,12 +455,214 @@ export abstract class LiveView {
   handleEvent(event: string, payload: EventPayload): void | Promise<void> {
     const invoke = this.resolveEventHandler(event);
     if (!invoke) {
-      console.warn(
-        `Rejected event '${String(event).slice(0, MAX_EVENT_NAME_LENGTH)}' on component ${this.componentId}: not a declared event handler`
-      );
+      this._report(this._unknownEventReport(event));
       return;
     }
-    return invoke(payload);
+    // The handler's result is passed through (callers and tests may use it)
+    const run = (input: EventPayload): void | Promise<void> => {
+      const result = invoke(input);
+      if (result && typeof (result as Promise<void>).then === 'function') {
+        return (result as Promise<void>).then(value => {
+          this._checkState(`event '${event}'`, event);
+          return value;
+        });
+      }
+      this._checkState(`event '${event}'`, event);
+      return result;
+    };
+    const schema = getDecoratedPayloadSchema(this, event);
+    if (!schema) return run(payload);
+    // The payload is the trust boundary: validated in every environment
+    const result = schema['~standard'].validate(payload);
+    if (result instanceof Promise) {
+      return result.then(r => run(this.parsedPayload(event, payload, r)));
+    }
+    return run(this.parsedPayload(event, payload, result));
+  }
+
+  private parsedPayload(
+    event: string,
+    payload: unknown,
+    result: StandardSchemaV1.Result<unknown>
+  ): EventPayload {
+    if (!result.issues) return result.value as EventPayload;
+    const component = this.componentName();
+    const method = getDecoratedEventMethod(this, event) ?? event;
+    throw this.checkError(
+      'payload',
+      `event '${event}'`,
+      toCheckIssues(result.issues),
+      `send a payload that matches the @Event({ payload }) schema of ${component}.${method}, ` +
+        'or change the schema',
+      `${component}: payload of event '${event}' does not match its schema ` +
+        `(payload: ${previewJson(payload, 200)})`,
+      event
+    );
+  }
+
+  // ===== Development checks: state schema, invariants, pure render =====
+
+  /**
+   * Turns the development checks (state schema, invariants, pure render) on
+   * or off for this instance (internal; @magnusbag/livets-testing turns them
+   * on). Payload validation is not affected.
+   */
+  _setChecks(enabled: boolean): void {
+    this._checks = enabled;
+    this._checkedState = undefined;
+  }
+
+  /** Whether development checks run for this instance (internal). */
+  _checksEnabled(): boolean {
+    return this._checks;
+  }
+
+  /**
+   * Client-facing event names this component handles, with their payload
+   * schemas (internal; used by the explorer in @magnusbag/livets-testing).
+   */
+  _describeEvents(): Array<{ name: string; payload?: StandardSchemaV1 }> {
+    const names = new Set(getDecoratedEventNames(this));
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    for (const name of this.eventHandlers.keys()) names.add(name);
+    return [...names]
+      .filter(name => this.canHandleEvent(name))
+      .sort()
+      .map(name => {
+        const payload = getDecoratedPayloadSchema(this, name);
+        return payload ? { name, payload } : { name };
+      });
+  }
+
+  /**
+   * Checks the state against `static stateSchema` and `static invariants`
+   * (development checks only). `trigger` says what ran before, for messages.
+   * Each state object is checked once.
+   */
+  _checkState(trigger: string, event?: string): void {
+    if (!this._checks || this._checkedState === this.state) return;
+    const ctor = this.constructor as {
+      stateSchema?: unknown;
+      invariants?: Record<string, unknown>;
+    };
+    const component = this.componentName();
+    const state = this.state;
+
+    if (ctor.stateSchema !== undefined) {
+      if (!isStandardSchema(ctor.stateSchema)) {
+        throw new Error(
+          `${component}.stateSchema must be a Standard Schema (zod, valibot, arktype, ...)`
+        );
+      }
+      const result = ctor.stateSchema['~standard'].validate(state);
+      if (result instanceof Promise) {
+        throw new Error(
+          `${component}.stateSchema validated asynchronously; state schemas must be synchronous ` +
+            '(remove async refinements)'
+        );
+      }
+      if (result.issues) {
+        throw this.checkError(
+          'state',
+          trigger,
+          toCheckIssues(result.issues),
+          `make ${trigger} leave the state matching ${component}.stateSchema, or change the schema`,
+          `${component}: state after ${trigger} does not match stateSchema ` +
+            `(state: ${previewJson(state)})`,
+          event
+        );
+      }
+    }
+
+    for (const [name, rule] of Object.entries(ctor.invariants ?? {})) {
+      if (typeof rule !== 'function') {
+        throw new Error(`${component}.invariants.${name} must be a function (state) => boolean`);
+      }
+      let holds: boolean;
+      let thrown = '';
+      try {
+        holds = Boolean(rule(state));
+      } catch (error) {
+        holds = false;
+        thrown = ` (it threw: ${error instanceof Error ? error.message : String(error)})`;
+      }
+      if (!holds) {
+        throw this.checkError(
+          'invariant',
+          trigger,
+          [{ path: '', message: `invariant '${name}' is false${thrown}` }],
+          `change ${trigger} so '${name}' holds, or fix the invariant if the rule changed`,
+          `${component}: invariant '${name}' failed after ${trigger} (state: ${previewJson(state)})`,
+          event,
+          name
+        );
+      }
+    }
+    this._checkedState = state;
+  }
+
+  private componentName(): string {
+    return this.constructor.name || 'component';
+  }
+
+  private checkError(
+    kind: LiveTSCheckError['kind'],
+    trigger: string,
+    issues: LiveTSCheckError['issues'],
+    fix: string,
+    headline: string,
+    event?: string,
+    invariant?: string
+  ): LiveTSCheckError {
+    return new LiveTSCheckError(
+      { kind, component: this.componentName(), trigger, event, invariant, issues, fix },
+      headline
+    );
+  }
+
+  /**
+   * Renders and, with development checks on, verifies that render() is pure:
+   * the same state renders the same HTML twice and render() leaves the state
+   * as it found it.
+   */
+  private renderChecked(): string {
+    if (!this._checks) return this.renderTrackingChildren();
+    this._checkState('an update outside an event (mount, restore, timer, pub/sub or callback)');
+    const component = this.componentName();
+    const before = stateSnapshot(this.state);
+    let first: string;
+    let second: string;
+    this._rendering = true;
+    try {
+      first = this.renderTrackingChildren();
+      second = this.renderTrackingChildren();
+    } finally {
+      this._rendering = false;
+    }
+    if (first !== second) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: describeFirstDifference(first, second) }],
+        'render() must depend only on this.state and this.props: compute random values, ' +
+          'times and counters in a handler or mount() and keep them in state',
+        `${component}: render() returned different HTML for the same state`
+      );
+    }
+    if (before !== undefined && stateSnapshot(this.state) !== before) {
+      throw this.checkError(
+        'impure-render',
+        'render()',
+        [{ path: '', message: `state before: ${before.slice(0, 200)}` }],
+        'render() must not change this.state; copy before sorting or mutating ' +
+          '(e.g. [...items].sort())',
+        `${component}: render() mutated the state`
+      );
+    }
+    return first;
   }
 
   /**
@@ -218,6 +670,53 @@ export abstract class LiveView {
    */
   canHandleEvent(event: string): boolean {
     return this.resolveEventHandler(event) !== undefined;
+  }
+
+  /**
+   * Every event name this component would accept: `this.on()` handlers,
+   * `@Event()` methods and `static events` (internal; for error messages).
+   */
+  _allowedEventNames(): string[] {
+    const names = new Set<string>(this.eventHandlers.keys());
+    for (const name of getDecoratedEventNames(this)) names.add(name);
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    return [...names].filter(name => this.canHandleEvent(name));
+  }
+
+  /** LTS0001 report for an event with no allowlisted handler (internal). */
+  _unknownEventReport(event: string): ErrorReport {
+    const name = this._className();
+    const shown = String(event).slice(0, MAX_EVENT_NAME_LENGTH);
+    const handlers = this._allowedEventNames();
+    return {
+      code: 'LTS0001',
+      message: `${name} has no event handler '${shown}'; the event was ignored.`,
+      event: shown,
+      fix:
+        `Declare it on ${name}: decorate the method with @Event(), add '${shown}' to ` +
+        `static events, or register it with this.on('${shown}', handler) in mount(). ` +
+        'If it is a typo, fix the ts-on: attribute in render().',
+      options: handlers,
+      optionsLabel: `Valid handlers on ${name}`,
+      didYouMean: didYouMean(shown, handlers)
+    };
+  }
+
+  /** Reports a coded error with this component's class and id (internal). */
+  _report(report: ErrorReport): void {
+    (this._host?.reporter ?? defaultErrorReporter).report({
+      component: this._className(),
+      componentId: this.componentId,
+      ...report
+    });
+  }
+
+  /** The component's class name, for messages (internal). */
+  _className(): string {
+    return this.constructor?.name || 'LiveView';
   }
 
   private resolveEventHandler(
@@ -232,7 +731,10 @@ export abstract class LiveView {
 
     const handler = this.eventHandlers.get(event);
     if (handler) {
-      return payload => handler(event, payload);
+      return payload =>
+        runInComponentScope(this, 'event', event, () =>
+          this._runScoped('event', event, undefined, undefined, () => handler(event, payload))
+        );
     }
 
     let methodName = getDecoratedEventMethod(this, event);
@@ -251,7 +753,11 @@ export abstract class LiveView {
     if (typeof method !== 'function') {
       return undefined;
     }
-    return payload => method.call(this, payload);
+    const name = methodName;
+    return payload =>
+      runInComponentScope(this, 'event', event, () =>
+        this._runScoped('event', name, name, undefined, () => method.call(this, payload))
+      );
   }
 
   /**
@@ -290,14 +796,19 @@ export abstract class LiveView {
   }
 
   /**
-   * Registers an event handler
+   * Registers an event handler.
+   *
+   * @deprecated Mark a method with `@Event()` instead and bind it with
+   * `ts-on:click=${this.handler('name')}`. Still works.
    */
   protected on(event: string, handler: EventHandler): void {
     this.eventHandlers.set(event, handler);
   }
 
   /**
-   * Removes an event handler
+   * Removes an event handler registered with `on`.
+   *
+   * @deprecated Use `@Event()` handlers; see `on`.
    */
   protected off(event: string): void {
     this.eventHandlers.delete(event);
@@ -359,9 +870,12 @@ export abstract class LiveView {
 
   private queueNavigation(to: string, kind: NavigateFrame['kind'], replace?: boolean): void {
     if (!isNavigationTarget(to, kind === 'full')) {
-      throw new Error(
-        `Invalid ${kind === 'live' ? 'navigate' : 'redirect'} target ${JSON.stringify(String(to).slice(0, 200))}`
-      );
+      throw new LiveTSError({
+        code: 'LTS0016',
+        message: `${this._className()}.${kind === 'live' ? 'navigate' : 'redirect'}() got an invalid target ${JSON.stringify(String(to).slice(0, 200))}.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
     this.pendingNavigation = replace ? { to, kind, replace: true } : { to, kind };
     // Outside an event handler (timer, pub/sub) nothing else would send it:
@@ -378,11 +892,24 @@ export abstract class LiveView {
    * a disconnect). Errors thrown by `fn` (sync or async) are logged, never
    * crash the server. Call `setState` in `fn` to push an update.
    */
-  protected setTimeout(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+  protected setTimeout(
+    fn: () => void | Promise<void>,
+    ms: number,
+    options?: EffectCallbackOptions
+  ): TimerHandle | undefined {
     if (!this.canAcquireResource('setTimeout')) return undefined;
-    const handle: TimerHandle = setTimeout(() => {
+    this._requireEffect('timer', 'this.setTimeout');
+    const extra = LiveView.callbackEffects(options, 'setTimeout');
+    const index = ++this._timerCount;
+    const handle: TimerHandle = this.clock.setTimeout(() => {
       this._timers.delete(handle);
-      this.runGuarded('setTimeout callback', fn);
+      this.runGuarded(
+        'LTS0009',
+        'setTimeout callback',
+        this.tapTimer(index, () =>
+          this._runScoped('timer', 'setTimeout callback', undefined, extra, fn)
+        )
+      );
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -394,10 +921,23 @@ export abstract class LiveView {
    * automatically when it unmounts. Errors in `fn` are logged and the
    * interval keeps running.
    */
-  protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
+  protected setInterval(
+    fn: () => void | Promise<void>,
+    ms: number,
+    options?: EffectCallbackOptions
+  ): TimerHandle | undefined {
     if (!this.canAcquireResource('setInterval')) return undefined;
-    const handle: TimerHandle = setInterval(() => {
-      this.runGuarded('setInterval callback', fn);
+    this._requireEffect('timer', 'this.setInterval');
+    const extra = LiveView.callbackEffects(options, 'setInterval');
+    const index = ++this._timerCount;
+    const handle: TimerHandle = this.clock.setInterval(() => {
+      this.runGuarded(
+        'LTS0009',
+        'setInterval callback',
+        this.tapTimer(index, () =>
+          this._runScoped('timer', 'setInterval callback', undefined, extra, fn)
+        )
+      );
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -407,8 +947,7 @@ export abstract class LiveView {
   /** Cancels a timer created with this.setTimeout / this.setInterval. */
   protected clearTimer(handle: TimerHandle | undefined): void {
     if (handle === undefined) return;
-    clearTimeout(handle);
-    clearInterval(handle);
+    this.clock.clear(handle);
     this._timers.delete(handle);
   }
 
@@ -418,12 +957,27 @@ export abstract class LiveView {
    * or not a client is currently connected; call `setState` in the handler
    * to push an update. Returns a function to unsubscribe early.
    */
-  protected subscribe(topic: string, handler: PubSubHandler): () => void {
+  protected subscribe(
+    topic: string,
+    handler: PubSubHandler,
+    options?: EffectCallbackOptions
+  ): () => void {
     if (!this.canAcquireResource('subscribe')) return () => {};
     const pubsub = this.requireHost('subscribe').pubsub;
+    this._requireEffect(`pubsub:${topic}.subscribe`, 'this.subscribe');
+    const extra = LiveView.callbackEffects(options, 'subscribe');
     const guarded: PubSubHandler = (payload, t) => {
       if (this._disposed) return;
-      this.runGuarded(`pub/sub handler for '${t}'`, () => handler(payload, t));
+      const tap = this._inputTap;
+      const run = (): void | Promise<void> =>
+        this._runScoped('pubsub', `subscribe('${topic}') handler`, undefined, extra, () =>
+          handler(payload, t)
+        );
+      this.runGuarded(
+        'LTS0010',
+        `pub/sub handler for '${t}'`,
+        tap?.message ? () => tap.message!(t, payload, run) : run
+      );
     };
 
     const subscription: Promise<Unsubscribe | undefined> = Promise.resolve()
@@ -440,7 +994,11 @@ export abstract class LiveView {
           return unsubscribe;
         },
         error => {
-          console.error(`Error subscribing component ${this.componentId} to '${topic}':`, error);
+          this._report({
+            code: 'LTS0011',
+            message: `${this._className()} could not subscribe to '${topic}': ${errorMessage(error)}`,
+            error
+          });
           this._subscriptions.delete(subscription);
           return undefined;
         }
@@ -448,7 +1006,7 @@ export abstract class LiveView {
     this._subscriptions.add(subscription);
     return () => {
       if (this._subscriptions.delete(subscription)) {
-        void LiveView.releaseSubscription(subscription);
+        void this.releaseSubscription(subscription);
       }
     };
   }
@@ -460,23 +1018,121 @@ export abstract class LiveView {
    */
   protected broadcast(topic: string, payload: unknown): Promise<void> {
     const pubsub = this.requireHost('broadcast').pubsub;
+    this._requireEffect(`pubsub:${topic}.publish`, 'this.broadcast');
     return Promise.resolve()
       .then(() => pubsub.publish(topic, payload))
       .catch(error => {
-        console.error(`Error broadcasting to '${topic}' from ${this.componentId}:`, error);
+        this._report({
+          code: 'LTS0012',
+          message: `${this._className()} could not broadcast to '${topic}': ${errorMessage(error)}`,
+          error
+        });
       });
   }
 
+  // ===== Presence =====
+
+  /**
+   * Marks this component (one browser tab) present in `topic` under `key`
+   * (e.g. a user id) with `meta` (a small JSON object, e.g. a name). Several
+   * tabs of one user track the same key: `presence()` lists one entry with
+   * several metas. Calling it again for the same topic replaces key and meta.
+   * Takes effect when a browser first joins the component (not during the
+   * HTTP render), and is released when the component unmounts. The component
+   * re-renders when the topic's presence changes. Throws for an invalid
+   * topic/key or an oversized meta. See docs/design/presence.md.
+   */
+  protected track<M extends object>(topic: string, key: string, meta: M = {} as M): void {
+    if (!this.canAcquireResource('track')) return;
+    const presence = this.requireHost('track').presence;
+    // Validate now, so mistakes surface in mount() rather than at join time
+    presence.validate(topic, key, meta);
+    const previous = this._presenceTracks.get(topic);
+    if (previous?.ref) presence.untrack(previous.ref);
+    const entry: PresenceTrack = { key, meta };
+    this._presenceTracks.set(topic, entry);
+    this.watchPresenceTopic(topic);
+    if (this._joined) this.applyTrack(topic, entry);
+  }
+
+  /** Stops tracking this component in `topic` (it keeps re-rendering on changes). */
+  protected untrack(topic: string): void {
+    const entry = this._presenceTracks.get(topic);
+    if (!entry) return;
+    this._presenceTracks.delete(topic);
+    if (entry.ref) this._host?.presence.untrack(entry.ref);
+  }
+
+  /**
+   * Who is present in `topic`: one entry per key, oldest first, each with the
+   * metas of its connections (plus `presenceRef` and `onlineAt`). Includes
+   * every node. Reading a topic makes this component re-render when it changes.
+   */
+  protected presence<M extends object = Record<string, unknown>>(
+    topic: string
+  ): PresenceEntry<M>[] {
+    const presence = this.requireHost('presence').presence;
+    if (!this._disposed) this.watchPresenceTopic(topic);
+    return presence.list<M>(topic);
+  }
+
+  /**
+   * Optional: called with what changed in a watched topic (coalesced: one call
+   * per topic per batch window, however many joins/leaves it holds), just
+   * before the component re-renders. `diff.joined` / `diff.left` list keys
+   * that came online / went offline.
+   */
+  onPresenceDiff?(topic: string, diff: PresenceDiff<any>): void | Promise<void>;
+
+  private watchPresenceTopic(topic: string): void {
+    if (this._presenceWatches.has(topic)) return;
+    const stop = this.requireHost('presence').presence.watch(topic, diff => {
+      if (this._disposed) return;
+      if (this.onPresenceDiff) {
+        this.runGuarded('LTS0010', `onPresenceDiff for '${topic}'`, () =>
+          this.onPresenceDiff!(topic, diff)
+        );
+      }
+      if (this.metadata.mounted) this._host?.requestRender(this.componentId);
+    });
+    this._presenceWatches.set(topic, stop);
+  }
+
+  private applyTrack(topic: string, entry: PresenceTrack): void {
+    try {
+      entry.ref = this.requireHost('track').presence.track(topic, entry.key, entry.meta);
+    } catch (error) {
+      console.error(
+        `Presence: could not track component ${this.componentId} in '${topic}':`,
+        error
+      );
+    }
+  }
+
+  /**
+   * A browser joined this component (internal use, called by the server).
+   * Applies the presence tracked so far; later calls do nothing.
+   */
+  _markJoined(): void {
+    if (this._joined || this._disposed) return;
+    this._joined = true;
+    for (const [topic, entry] of this._presenceTracks) {
+      if (!entry.ref) this.applyTrack(topic, entry);
+    }
+  }
+
   /** Number of live managed timers and subscriptions (diagnostics; internal). */
-  _resourceCounts(): { timers: number; subscriptions: number } {
+  _resourceCounts(): { timers: number; subscriptions: number; presences: number } {
     let timers = this._timers.size;
     let subscriptions = this._subscriptions.size;
+    let presences = this._presenceTracks.size;
     for (const { instance } of this._children.values()) {
       const counts = instance._resourceCounts();
       timers += counts.timers;
       subscriptions += counts.subscriptions;
+      presences += counts.presences;
     }
-    return { timers, subscriptions };
+    return { timers, subscriptions, presences };
   }
 
   /** Connects the component to the server that renders it (internal use). */
@@ -491,31 +1147,49 @@ export abstract class LiveView {
       instance._disposeResources();
     }
     for (const handle of this._timers) {
-      clearTimeout(handle);
-      clearInterval(handle);
+      this.clock.clear(handle);
     }
     this._timers.clear();
+    const presence = this._host?.presence;
+    for (const entry of this._presenceTracks.values()) {
+      if (entry.ref) presence?.untrack(entry.ref);
+    }
+    this._presenceTracks.clear();
+    for (const stop of this._presenceWatches.values()) stop();
+    this._presenceWatches.clear();
     const subscriptions = [...this._subscriptions];
     this._subscriptions.clear();
     for (const subscription of subscriptions) {
-      void LiveView.releaseSubscription(subscription);
+      void this.releaseSubscription(subscription);
     }
+    const leases = [...this._stores.values()];
+    this._stores.clear();
+    for (const lease of leases) lease.release();
   }
 
-  private static async releaseSubscription(
-    subscription: Promise<Unsubscribe | undefined>
-  ): Promise<void> {
+  private async releaseSubscription(subscription: Promise<Unsubscribe | undefined>): Promise<void> {
     try {
       const unsubscribe = await subscription;
       await unsubscribe?.();
     } catch (error) {
-      console.error('Error unsubscribing:', error);
+      this._report({
+        code: 'LTS0013',
+        message: `Unsubscribing ${this._className()} from a topic failed: ${errorMessage(error)}`,
+        error
+      });
     }
+  }
+
+  private get clock(): LiveViewClock {
+    return this._host?.clock ?? GLOBAL_CLOCK;
   }
 
   private canAcquireResource(what: string): boolean {
     if (this._disposed) {
-      console.warn(`Ignoring ${what} on unmounted component ${this.componentId}`);
+      this._report({
+        code: 'LTS0014',
+        message: `${this._className()} called ${what}() after it was unmounted; the call was ignored.`
+      });
       return false;
     }
     return true;
@@ -523,25 +1197,169 @@ export abstract class LiveView {
 
   private requireHost(what: string): LiveViewHost {
     if (!this._host) {
-      throw new Error(
-        `${what}() needs a component rendered by a LiveTSServer (component ${this.componentId})`
-      );
+      throw new LiveTSError({
+        code: 'LTS0015',
+        message: `${this._className()} called ${what}() before it was attached to a LiveTSServer; ${what}() needs a component rendered by a LiveTSServer.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
     return this._host;
   }
 
-  private runGuarded(what: string, fn: () => void | Promise<void>): void {
+  /** Lets the input tap see a managed timer fire (session recording). */
+  private tapTimer(index: number, fn: () => void | Promise<void>): () => void | Promise<void> {
+    return () => {
+      const tap = this._inputTap;
+      return tap?.timer ? tap.timer(index, fn) : fn();
+    };
+  }
+
+  private runGuarded(
+    code: 'LTS0009' | 'LTS0010',
+    what: string,
+    fn: () => void | Promise<void>
+  ): void {
     if (this._disposed) return;
+    const fail = (error: unknown) =>
+      this._report({
+        code,
+        message: `Error in ${what} of ${this._className()}: ${errorMessage(error)}`,
+        error
+      });
     try {
-      const result = fn();
+      const result = runInComponentScope(this, what, undefined, fn);
       if (result && typeof (result as Promise<void>).catch === 'function') {
-        (result as Promise<void>).catch(error => {
-          console.error(`Error in ${what} of component ${this.componentId}:`, error);
-        });
+        (result as Promise<void>).catch(fail);
       }
     } catch (error) {
-      console.error(`Error in ${what} of component ${this.componentId}:`, error);
+      fail(error);
     }
+  }
+
+  // ===== Shared stores =====
+
+  /**
+   * Uses a shared store (see `defineStore`) for the lifetime of the
+   * component: returns `{ state, actions }`, and re-renders this component
+   * whenever the value changes, wherever the action ran. Call it in
+   * `mount()`; the first render waits until the value is loaded. Calling it
+   * again with the same definition returns the same handle. Session stores
+   * are per browser session, user stores per `resolveUser` id.
+   */
+  protected use<D extends StoreDefinition<any, any>>(store: D): StoreHandle<D> {
+    const existing = this._stores.get(store);
+    if (existing) return existing.handle as StoreHandle<D>;
+    if (this._disposed) {
+      throw new Error(`use() on unmounted component ${this.componentId}`);
+    }
+    const lease = this.requireHost('use').stores.acquire(store, this._storeScope, {
+      onStoreChange: () => {
+        if (this.metadata.mounted && !this._disposed) {
+          this._host?.requestRender(this.componentId);
+        }
+      }
+    });
+    this._stores.set(store, lease);
+    if (store.scope === 'session') this._usedSessionStore = true;
+    return lease.handle;
+  }
+
+  /** Sets the session/user scope keys stores are looked up by (internal use). */
+  _setStoreScope(keys: StoreScopeKeys): void {
+    this._storeScope = { ...keys };
+  }
+
+  /** True if the component used a session store (internal: sets the cookie). */
+  _usesSessionStore(): boolean {
+    return this._usedSessionStore;
+  }
+
+  // ===== Declared effects (see effects.ts and docs/design/effects.md) =====
+
+  /**
+   * Effect-scoped clients: `this.fx.fetch(url)`, `this.fx.db('todos').insert(row)`,
+   * `this.fx.env('API_KEY')`, `this.fx.fs.readFile(path)`, `this.fx.run('mail:send', fn)`.
+   * Each call checks the running handler's declared effects first
+   * (`@Event({ effects })`, `@Effects`, `static effects`) and throws
+   * EffectViolationError (code LTS0601) if the effect is not declared.
+   */
+  protected get fx(): EffectCapabilities {
+    this._fx ??= createCapabilities({
+      runtime: () => this._effectRuntime(),
+      scope: () => this._effectScopeForCall(),
+      componentName: this.constructor.name || 'component'
+    });
+    return this._fx;
+  }
+
+  private _effectRuntime(): EffectRuntime {
+    return this._host?.effects ?? defaultEffectRuntime();
+  }
+
+  /**
+   * Runs `fn` in an effect scope for `phase` if the component is checked.
+   * The allowed set is `static effects` ∪ the method's declaration ∪ `extra`;
+   * render() gets nothing.
+   */
+  private _runScoped<T>(
+    phase: EffectPhase,
+    label: string,
+    methodName: string | undefined,
+    extra: readonly string[] | undefined,
+    fn: () => T
+  ): T {
+    const runtime = this._effectRuntime();
+    if (!runtime.isChecked(this)) return fn();
+    const key = extra ? `${phase}\0${label}\0${extra.join('\0')}` : `${phase}\0${label}`;
+    this._scopes ??= new Map();
+    let scope = this._scopes.get(key);
+    if (!scope || scope.runtime !== runtime) {
+      if (runtime.ambient) installAmbientInterception();
+      let declared: readonly string[] = [];
+      if (phase !== 'render') {
+        const own = methodName === undefined ? undefined : getMethodEffects(this, methodName);
+        const base = getStaticEffects(this.constructor) ?? [];
+        declared = own || extra ? [...new Set([...base, ...(own ?? []), ...(extra ?? [])])] : base;
+      }
+      scope = runtime.createScope(this, phase, label, declared);
+      this._scopes.set(key, scope);
+    }
+    // render() is synchronous: a plain variable is enough (and cheaper)
+    return phase === 'render' ? runInSyncEffectScope(scope, fn) : runInEffectScope(scope, fn);
+  }
+
+  /** The scope `this.fx` and LiveView's own APIs check against. */
+  private _effectScopeForCall(): EffectScope | undefined {
+    const runtime = this._effectRuntime();
+    const current = currentEffectScope();
+    if (current && current.runtime === runtime) return current;
+    if (!runtime.isChecked(this)) return current;
+    // A checked component called outside any of its scopes: static effects apply
+    return runtime.createScope(
+      this,
+      'other',
+      '(outside a handler)',
+      getStaticEffects(this.constructor) ?? []
+    );
+  }
+
+  /** Checks a LiveView API effect (timer, pub/sub); throws if blocked. */
+  private _requireEffect(effect: string, via: string): void {
+    this._effectRuntime().enforce(
+      this._effectScopeForCall(),
+      { effect, via, source: 'framework' },
+      { component: this.constructor.name || 'component' }
+    );
+  }
+
+  private static callbackEffects(
+    options: EffectCallbackOptions | undefined,
+    what: string
+  ): readonly string[] | undefined {
+    return options?.effects === undefined
+      ? undefined
+      : validateEffects(options.effects, `${what}(..., { effects })`);
   }
 
   // ===== File uploads =====
@@ -569,6 +1387,13 @@ export abstract class LiveView {
    */
   handleUpload?(name: string, files: UploadedFile[]): void | Promise<void>;
 
+  /** Calls handleUpload in its effect scope (internal use, called by the server). */
+  _handleUpload(name: string, files: UploadedFile[]): void | Promise<void> {
+    return this._runScoped('upload', 'handleUpload', 'handleUpload', undefined, () =>
+      this.handleUpload!(name, files)
+    );
+  }
+
   /** Upload config for `name`, if declared (internal use, read by the server). */
   _getUploadConfig(name: string): ResolvedUploadConfig | undefined {
     return this.uploadConfigs.get(name);
@@ -585,12 +1410,23 @@ export abstract class LiveView {
     }
 
     try {
-      await Promise.resolve(this.mount());
+      await Promise.resolve(
+        runInComponentScope(this, 'mount', undefined, () =>
+          this._runScoped('mount', 'mount', 'mount', undefined, () => this.mount())
+        )
+      );
+      // The first render shows loaded store values, never placeholders
+      await Promise.all([...this._stores.values()].map(lease => lease.ready));
+      this._checkState('mount()');
       this.metadata.mounted = true;
     } catch (error) {
       // Timers/subscriptions started before the failure must not outlive it
       this._disposeResources();
-      console.error(`Error mounting component ${this.componentId}:`, error);
+      this._report({
+        code: 'LTS0005',
+        message: `${this._className()}.mount() threw: ${errorMessage(error)}`,
+        error
+      });
       throw error;
     }
   }
@@ -608,12 +1444,20 @@ export abstract class LiveView {
     try {
       // Call unmount lifecycle hook if it exists
       if (this.unmount) {
-        await Promise.resolve(this.unmount());
+        await Promise.resolve(
+          runInComponentScope(this, 'unmount', undefined, () =>
+            this._runScoped('unmount', 'unmount', 'unmount', undefined, () => this.unmount!())
+          )
+        );
       }
 
       this.metadata.mounted = false;
     } catch (error) {
-      console.error(`Error unmounting component ${this.componentId}:`, error);
+      this._report({
+        code: 'LTS0007',
+        message: `${this._className()}.unmount() threw: ${errorMessage(error)}`,
+        error
+      });
       throw error;
     } finally {
       // Managed timers and subscriptions never outlive the component
@@ -626,17 +1470,20 @@ export abstract class LiveView {
    */
   _render(): string {
     if (!this.metadata.mounted) {
-      throw new Error(`Cannot render unmounted component ${this.componentId}`);
+      throw new LiveTSError({
+        code: 'LTS0020',
+        message: `${this._className()} was rendered while not mounted.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
 
-    try {
-      // Patches address elements by child-index path from the root, so no
-      // per-element selector attributes are injected.
-      return this.wrapWithComponentId(this._renderTracked());
-    } catch (error) {
-      console.error(`Error rendering component ${this.componentId}:`, error);
-      throw error;
-    }
+    // Patches address elements by child-index path from the root, so no
+    // per-element selector attributes are injected. Errors propagate: the
+    // server logs them with the component class (and shows them in dev).
+    const html = this._renderTracked();
+    this._host?.inspectRender?.(this, html);
+    return this.wrapWithComponentId(html);
   }
 
   // ===== Utility Methods =====
@@ -651,7 +1498,7 @@ export abstract class LiveView {
   /**
    * Gets the component props
    */
-  getProps(): Readonly<ComponentProps> {
+  getProps(): Readonly<Props> {
     return Object.freeze({ ...this.props });
   }
 
@@ -689,7 +1536,7 @@ export abstract class LiveView {
    */
   protected restoreState(saved: unknown): void {
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-      this.state = { ...this.state, ...(saved as LiveViewState) };
+      this.state = { ...this.state, ...(saved as Partial<State>) };
     }
   }
 
@@ -746,15 +1593,31 @@ export abstract class LiveView {
   }
 
   /**
-   * Wraps the rendered HTML with component identification
+   * Marks the rendered HTML as this component's root.
+   *
+   * Patches address elements by path from one root element, so a component
+   * must have exactly one. When render() returns a single element, the id
+   * goes on that element. Otherwise (several top-level elements, text, or
+   * nothing) the output is wrapped in a framework-owned
+   * `<div data-livets-root style="display:contents">`, which takes no box of
+   * its own, so its children lay out as if they were direct children of the
+   * component's parent.
    */
   private wrapWithComponentId(html: string): string {
-    // Add data attributes to identify this component (values are always escaped)
+    // Values are always escaped.
     let attrs = ` data-livets-id="${escapeHtml(this.componentId)}"`;
     if (this.joinToken) {
       attrs += ` data-livets-token="${escapeHtml(this.joinToken)}"`;
     }
-    return addRootAttributes(html, () => attrs);
+
+    const tagEnd = singleRootTagEnd(html);
+    if (tagEnd === -1) {
+      return `<div${attrs} ${ROOT_WRAPPER_ATTRS}>${html}</div>`;
+    }
+    const selfClosing = html[tagEnd - 1] === '/';
+    return selfClosing
+      ? `${html.slice(0, tagEnd - 1).trimEnd()}${attrs} />${html.slice(tagEnd + 1)}`
+      : `${html.slice(0, tagEnd)}${attrs}>${html.slice(tagEnd + 1)}`;
   }
 
   // ===== Composition: stateful children =====
@@ -820,20 +1683,17 @@ export abstract class LiveView {
   }
 
   /**
-   * Runs render() while tracking which children it renders, then unmounts
-   * the children it no longer renders. Nothing is unmounted if render throws
-   * (internal use).
+   * Runs render() (scoped, and checked in development) while tracking which
+   * children it renders, then unmounts the children the last render() no
+   * longer renders. Nothing is unmounted if render throws (internal use).
    */
   _renderTracked(): string {
-    const seen = new Set<string>();
-    const outer = this._seenChildren;
-    this._seenChildren = seen;
-    let out: string;
-    try {
-      out = String(this.render());
-    } finally {
-      this._seenChildren = outer;
-    }
+    this._lastSeenChildren = undefined;
+    const out = runInComponentScope(this, 'render', undefined, () =>
+      this._runScoped('render', 'render', undefined, undefined, () => this.renderChecked())
+    );
+    const seen = this._lastSeenChildren ?? new Set<string>();
+    this._lastSeenChildren = undefined;
     for (const [key, { instance }] of this._children) {
       if (!seen.has(key)) {
         this._children.delete(key);
@@ -845,6 +1705,20 @@ export abstract class LiveView {
     return out;
   }
 
+  /** One render() call, recording the children it renders. */
+  private renderTrackingChildren(): string {
+    const seen = new Set<string>();
+    const outer = this._seenChildren;
+    this._seenChildren = seen;
+    try {
+      const out = String(this.render());
+      this._lastSeenChildren = seen;
+      return out;
+    } finally {
+      this._seenChildren = outer;
+    }
+  }
+
   /** Path of this component from its root ('' for a root LiveView; internal). */
   _getChildPath(): string {
     return this._childPath;
@@ -854,10 +1728,27 @@ export abstract class LiveView {
   _attachToParent(parent: LiveView, path: string): void {
     this._childPath = path;
     // setState in the child re-renders the root (through each ancestor's host)
+    // Shared stores use the root's session/user scope
+    this._storeScope = parent._storeScope;
     this._attachHost({
       requestRender: () => parent._host?.requestRender(parent.componentId),
       get pubsub(): PubSubAdapter {
         return parent.requireHost('subscribe').pubsub;
+      },
+      get stores(): StoreHub {
+        return parent.requireHost('use').stores;
+      },
+      get presence(): Presence {
+        return parent.requireHost('presence').presence;
+      },
+      get clock() {
+        return parent._host?.clock;
+      },
+      get effects() {
+        return parent._host?.effects;
+      },
+      get reporter() {
+        return parent._host?.reporter;
       }
     });
     this._setHookPushSink((name, payload) => parent.pushEvent(name, payload));
@@ -1043,4 +1934,8 @@ function isNavigationTarget(to: unknown, allowAbsolute: boolean): to is string {
   if (/[\u0000-\u001f\u007f]/.test(to)) return false;
   if (/^\/(?![/\\])/.test(to)) return true;
   return allowAbsolute && /^https?:\/\/[^/\\]/i.test(to);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
