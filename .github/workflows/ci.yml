@@ -103,7 +103,9 @@ jobs:
 
   e2e:
     name: E2E (Playwright)
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest is 26.04, where Playwright 1.54 cannot install
+    # Chromium or its system deps. Move to ubuntu-latest after upgrading Playwright.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +154,7 @@ jobs:
           {
             echo "## E2E"
             echo "- Playwright suite: $r"
-            echo "- Tests marked \`test.fail()\` document known bugs; see the HTML report artifact."
+            echo "- On failure, see the playwright-report artifact (HTML report and traces)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-matrix:
