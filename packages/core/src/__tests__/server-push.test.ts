@@ -264,7 +264,7 @@ test('setInterval ticks push updates and setTimeout fires once', async () => {
   assert.equal(ticks, at, 'clearTimer stops the interval');
   assert.equal(fired, 1);
   assert.ok(patchFrames(sent).length >= 3);
-  assert.deepEqual(component.counts(), { timers: 0, subscriptions: 0 });
+  assert.deepEqual(component.counts(), { timers: 0, subscriptions: 0, presences: 0 });
 });
 
 test('timer callback errors are caught and logged; the interval keeps running', async () => {
@@ -305,7 +305,7 @@ test('timers are cleared when the component is destroyed (reaped after disconnec
   await sleep(50);
   assert.equal(server.getStats().activeComponents, 0);
   assert.equal(server.getStats().timers, 0);
-  assert.deepEqual(component.counts(), { timers: 0, subscriptions: 0 });
+  assert.deepEqual(component.counts(), { timers: 0, subscriptions: 0, presences: 0 });
   const at = ticks;
   await sleep(30);
   assert.equal(ticks, at, 'no ticks after destroy');

@@ -8,6 +8,16 @@
 export { LiveView } from './live-view';
 export type { TimerHandle } from './live-view';
 export * from './pubsub';
+export {
+  Presence,
+  PresenceError,
+  type PresenceOptions,
+  type PresenceEntry,
+  type PresenceMeta,
+  type PresenceMetaInfo,
+  type PresenceDiff,
+  type PresenceListener
+} from './presence';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';
 export * from './types';

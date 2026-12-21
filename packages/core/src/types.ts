@@ -4,6 +4,7 @@
 
 import type { Hono } from 'hono';
 import type { PubSubAdapter } from './pubsub';
+import type { PresenceOptions } from './presence';
 import type { StateStore } from './state-store';
 
 export interface LiveViewState {
@@ -59,6 +60,11 @@ export interface ServerOptions {
    * Redis- or NATS-backed adapter to deliver messages across several nodes.
    */
   pubsub?: PubSubAdapter;
+  /**
+   * Presence (`this.track` / `this.presence`) tuning: heartbeat, TTL, batch
+   * window, size limits, drain handoff. Presence runs over `pubsub`.
+   */
+  presence?: PresenceOptions;
 
   // ----- Scaling / deploy -----
 

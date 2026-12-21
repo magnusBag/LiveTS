@@ -9,6 +9,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { LiveView, type LiveViewHost } from './live-view';
 import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
+import { Presence } from './presence';
 import { renderLayout } from './renderer';
 import {
   createJoinToken,
@@ -98,6 +99,8 @@ export class LiveTSServer {
   private allowedOrigins?: string[];
   // ----- Server-initiated updates -----
   private readonly pubsub: PubSubAdapter;
+  private readonly presence: Presence;
+  private readonly presenceHandoffMs?: number;
   // componentIds whose server-initiated render is scheduled but not started yet
   private pendingRenders: Set<string> = new Set();
   // componentIds currently running a client event (its own render covers setState)
@@ -131,9 +134,12 @@ export class LiveTSServer {
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.presence = new Presence(this.pubsub, options.presence);
+    this.presenceHandoffMs = options.presence?.handoffMs;
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
-      pubsub: this.pubsub
+      pubsub: this.pubsub,
+      presence: this.presence
     };
 
     // Initialize Rust engine/broker if available
@@ -240,6 +246,9 @@ export class LiveTSServer {
     if (options.drain) {
       await this.drain(options.drain === true ? {} : options.drain);
     }
+    // After a drain peers hold this node's presence for the handoff; without
+    // one they drop it now. Either way, unmounting below announces nothing.
+    this.presence.close();
     for (const timer of this.reapTimers.values()) {
       clearTimeout(timer);
     }
@@ -317,6 +326,8 @@ export class LiveTSServer {
     set.add(componentId);
 
     if (!alreadyBound) {
+      // Presence tracked in mount() takes effect now (and shows in the sync)
+      this.activeComponents.get(componentId)?._markJoined();
       // Bring the client up to date with state changed while it was not joined
       const reconnect = this.everJoined.has(componentId);
       this.everJoined.add(componentId);
@@ -521,6 +532,14 @@ export class LiveTSServer {
     return this.pubsub.subscribe(topic, handler);
   }
 
+  /**
+   * This node's presence tracker: `list(topic)`, `watch(topic, fn)`, and
+   * `track` / `untrack` for presence that no component owns.
+   */
+  getPresence(): Presence {
+    return this.presence;
+  }
+
   /** The PubSubAdapter this server uses (the in-memory default unless `pubsub` was given). */
   getPubSub(): PubSubAdapter {
     return this.pubsub;
@@ -568,15 +587,17 @@ export class LiveTSServer {
   }
 
   /** Managed timers and pub/sub subscriptions held by live components. */
-  private getResourceStats(): { timers: number; subscriptions: number } {
+  private getResourceStats(): { timers: number; subscriptions: number; presences: number } {
     let timers = 0;
     let subscriptions = 0;
+    let presences = 0;
     for (const component of this.activeComponents.values()) {
       const counts = component._resourceCounts();
       timers += counts.timers;
       subscriptions += counts.subscriptions;
+      presences += counts.presences;
     }
-    return { timers, subscriptions };
+    return { timers, subscriptions, presences };
   }
 
   // ===== Scaling / deploy: recovery, persistence, drain =====
@@ -602,6 +623,11 @@ export class LiveTSServer {
     this.draining = true;
     this.drainReconnectWindowMs = options.reconnectWindowMs ?? DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+
+    // Peers keep this node's presence while its clients reconnect elsewhere
+    this.presence.shutdown(
+      this.presenceHandoffMs ?? this.drainReconnectWindowMs + this.reconnectGraceMs
+    );
 
     this.drainPromise = (async () => {
       const inFlight = [
@@ -757,6 +783,7 @@ export class LiveTSServer {
     set.add(componentId);
     // A later join of this id (after a disconnect) is a reconnect: root replace
     this.everJoined.add(componentId);
+    component._markJoined();
 
     // Full replace of the root: the client's DOM may hold any older render
     this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));

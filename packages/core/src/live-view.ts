@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto';
 import { escapeHtml } from './utils';
 import { getDecoratedEventMethod } from './decorators';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
+import type { Presence, PresenceDiff, PresenceEntry } from './presence';
 import {
   resolveUploadConfig,
   type UploadConfig,
@@ -33,7 +34,8 @@ const RESERVED_EVENT_NAMES = new Set([
   'render',
   'updated',
   'unmount',
-  'handleUpload'
+  'handleUpload',
+  'onPresenceDiff'
 ]);
 
 const MAX_EVENT_NAME_LENGTH = 128;
@@ -47,6 +49,14 @@ export interface LiveViewHost {
   /** Schedules a re-render + patch push for a component (batched, queued). */
   requestRender(componentId: string): void;
   readonly pubsub: PubSubAdapter;
+  readonly presence: Presence;
+}
+
+interface PresenceTrack {
+  key: string;
+  meta: object;
+  /** Set once applied to the tracker (from the first join on). */
+  ref?: string;
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
@@ -66,6 +76,10 @@ export abstract class LiveView {
   private _timers: Set<TimerHandle> = new Set();
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
+  // ----- Presence -----
+  private _presenceTracks: Map<string, PresenceTrack> = new Map();
+  private _presenceWatches: Map<string, () => void> = new Map();
+  private _joined = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
 
   constructor(props: ComponentProps = {}) {
@@ -385,9 +399,102 @@ export abstract class LiveView {
       });
   }
 
+  // ===== Presence =====
+
+  /**
+   * Marks this component (one browser tab) present in `topic` under `key`
+   * (e.g. a user id) with `meta` (a small JSON object, e.g. a name). Several
+   * tabs of one user track the same key: `presence()` lists one entry with
+   * several metas. Calling it again for the same topic replaces key and meta.
+   * Takes effect when a browser first joins the component (not during the
+   * HTTP render), and is released when the component unmounts. The component
+   * re-renders when the topic's presence changes. Throws for an invalid
+   * topic/key or an oversized meta. See docs/design/presence.md.
+   */
+  protected track<M extends object>(topic: string, key: string, meta: M = {} as M): void {
+    if (!this.canAcquireResource('track')) return;
+    const presence = this.requireHost('track').presence;
+    // Validate now, so mistakes surface in mount() rather than at join time
+    presence.validate(topic, key, meta);
+    const previous = this._presenceTracks.get(topic);
+    if (previous?.ref) presence.untrack(previous.ref);
+    const entry: PresenceTrack = { key, meta };
+    this._presenceTracks.set(topic, entry);
+    this.watchPresenceTopic(topic);
+    if (this._joined) this.applyTrack(topic, entry);
+  }
+
+  /** Stops tracking this component in `topic` (it keeps re-rendering on changes). */
+  protected untrack(topic: string): void {
+    const entry = this._presenceTracks.get(topic);
+    if (!entry) return;
+    this._presenceTracks.delete(topic);
+    if (entry.ref) this._host?.presence.untrack(entry.ref);
+  }
+
+  /**
+   * Who is present in `topic`: one entry per key, oldest first, each with the
+   * metas of its connections (plus `presenceRef` and `onlineAt`). Includes
+   * every node. Reading a topic makes this component re-render when it changes.
+   */
+  protected presence<M extends object = Record<string, unknown>>(
+    topic: string
+  ): PresenceEntry<M>[] {
+    const presence = this.requireHost('presence').presence;
+    if (!this._disposed) this.watchPresenceTopic(topic);
+    return presence.list<M>(topic);
+  }
+
+  /**
+   * Optional: called with what changed in a watched topic (coalesced: one call
+   * per topic per batch window, however many joins/leaves it holds), just
+   * before the component re-renders. `diff.joined` / `diff.left` list keys
+   * that came online / went offline.
+   */
+  onPresenceDiff?(topic: string, diff: PresenceDiff<any>): void | Promise<void>;
+
+  private watchPresenceTopic(topic: string): void {
+    if (this._presenceWatches.has(topic)) return;
+    const stop = this.requireHost('presence').presence.watch(topic, diff => {
+      if (this._disposed) return;
+      if (this.onPresenceDiff) {
+        this.runGuarded(`onPresenceDiff for '${topic}'`, () => this.onPresenceDiff!(topic, diff));
+      }
+      if (this.metadata.mounted) this._host?.requestRender(this.componentId);
+    });
+    this._presenceWatches.set(topic, stop);
+  }
+
+  private applyTrack(topic: string, entry: PresenceTrack): void {
+    try {
+      entry.ref = this.requireHost('track').presence.track(topic, entry.key, entry.meta);
+    } catch (error) {
+      console.error(
+        `Presence: could not track component ${this.componentId} in '${topic}':`,
+        error
+      );
+    }
+  }
+
+  /**
+   * A browser joined this component (internal use, called by the server).
+   * Applies the presence tracked so far; later calls do nothing.
+   */
+  _markJoined(): void {
+    if (this._joined || this._disposed) return;
+    this._joined = true;
+    for (const [topic, entry] of this._presenceTracks) {
+      if (!entry.ref) this.applyTrack(topic, entry);
+    }
+  }
+
   /** Number of live managed timers and subscriptions (diagnostics; internal). */
-  _resourceCounts(): { timers: number; subscriptions: number } {
-    return { timers: this._timers.size, subscriptions: this._subscriptions.size };
+  _resourceCounts(): { timers: number; subscriptions: number; presences: number } {
+    return {
+      timers: this._timers.size,
+      subscriptions: this._subscriptions.size,
+      presences: this._presenceTracks.size
+    };
   }
 
   /** Connects the component to the server that renders it (internal use). */
@@ -403,6 +510,13 @@ export abstract class LiveView {
       clearInterval(handle);
     }
     this._timers.clear();
+    const presence = this._host?.presence;
+    for (const entry of this._presenceTracks.values()) {
+      if (entry.ref) presence?.untrack(entry.ref);
+    }
+    this._presenceTracks.clear();
+    for (const stop of this._presenceWatches.values()) stop();
+    this._presenceWatches.clear();
     const subscriptions = [...this._subscriptions];
     this._subscriptions.clear();
     for (const subscription of subscriptions) {
