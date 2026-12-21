@@ -116,6 +116,8 @@ expect(view.html()).toContain('1');
 It drives the real `LiveView` lifecycle and diff, so tests see the same output
 the client would.
 
+Done: `packages/testing` (see "Testing components" in the README).
+
 ### 6. Project scaffolding
 
 `npm create livets` with one or two templates (the counter, and a page with

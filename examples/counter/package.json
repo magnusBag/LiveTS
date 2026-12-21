@@ -8,6 +8,7 @@
     "dev": "tsx src/index.ts",
     "build": "tsc",
     "test": "playwright test",
+    "test:unit": "tsx --test src/__tests__/*.test.ts",
     "test:ui": "playwright test --ui",
     "test:debug": "playwright test --debug",
     "test:headed": "playwright test --headed",
@@ -19,6 +20,7 @@
     "@magnusbag/livets-core": "*"
   },
   "devDependencies": {
+    "@magnusbag/livets-testing": "*",
     "@playwright/test": "^1.66.1",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"

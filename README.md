@@ -167,6 +167,7 @@ Only the text between `<!-- BEGIN:livets-agent-rules -->` and
 
 ```bash
 npm install @magnusbag/livets-core @magnusbag/livets-client @magnusbag/livets-rust-core
+npm install --save-dev @magnusbag/livets-testing   # optional: component tests, see below
 ```
 
 ### Basic Counter Example
@@ -1046,6 +1047,55 @@ so a typo shows up when the page renders, not when someone clicks.
 | [LTS0405](packages/core/docs/errors.md#lts0405) | error | Upload failed |
 | [LTS0406](packages/core/docs/errors.md#lts0406) | warn | Upload temp dir not removed |
 
+## Testing components
+
+`@magnusbag/livets-testing` runs a component without a browser or a server.
+It drives the real `LiveView` lifecycle the way `LiveTSServer` does: `mount()`
+and the first render, client events through the same allowlist and the same
+per-component queue (handler, then render, then diff), renders triggered by
+`setState` outside an event (timers, pub/sub), hook pushes, navigation and
+`unmount()`. Patches come from the same Rust differ the server uses. It works
+with any test runner (`node:test`, Vitest, Jest...); failures are plain
+thrown errors.
+
+```bash
+npm install --save-dev @magnusbag/livets-testing
+```
+
+```typescript
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mount } from '@magnusbag/livets-testing';
+import { CounterComponent } from '../counter-component';
+
+test('increments', async () => {
+  const view = await mount(CounterComponent, { start: 0 }); // props
+  await view.event('increment'); // optional payload: view.event('setStep', { target: { value: '5' } })
+  assert.match(view.html(), /Count is positive/);
+  assert.equal(view.state.count, 1);
+});
+```
+
+What a `TestView` gives you:
+
+| | |
+|---|---|
+| `view.event(name, payload?)` | Sends a client event and waits for its render. Throws if `name` is not a declared handler (the server would log and ignore it) and rethrows handler errors. |
+| `view.html()` | The component HTML the client has now (root element with `data-livets-id`). |
+| `view.state` | Read-only snapshot of the component state. |
+| `view.patches()` | The patch list of the last render, as `[op, target, ...args]` (wire protocol v2). Empty if nothing changed. |
+| `view.pushed()` | Every `this.pushEvent(name, payload)` the client received, JSON round-tripped. Pushes made during `mount()` are dropped, as on the server. |
+| `view.navigatedTo()` / `view.navigation()` | Target (or full frame) of the last `navigate()`/`redirect()`. |
+| `view.advanceTime(ms)` | Managed timers (`this.setTimeout`/`this.setInterval`) use a fake clock by default: this runs every timer due within `ms`, in order, and waits for the renders they cause. `view.clock.pending()` counts live timers. |
+| `view.broadcast(topic, payload)` / `view.settle()` | Publish on the view's pub/sub, or wait for pending renders after async work. |
+| `view.unmount()` | Unmounts like the server does when the client leaves (runs `unmount()`, clears timers and subscriptions). |
+| `view.component` | The component instance. |
+
+Options (third argument of `mount`): `pubsub` to share one adapter between
+views (two chat windows talking to each other), and `timers: 'real'` to use the
+global timers. See `examples/counter/src/__tests__/components.test.ts` for
+tests of every example component.
+
 ## Performance
 
 Rendering happens on the server. On each event LiveTS re-renders the
@@ -1272,8 +1322,11 @@ npm run build
 ### Running tests
 
 ```bash
-npm test                          # Rust tests + TypeScript unit tests (node:test via tsx)
-npm run test:e2e                  # Playwright suite against examples/counter
+npm test                          # Rust tests, then the TypeScript unit tests below
+cd packages/core && npm test      # core tests (node:test via tsx)
+cd packages/testing && npm test   # @magnusbag/livets-testing
+cd examples/counter && npm run test:unit  # example component tests (no browser)
+npm run test:e2e                  # Playwright suite (examples/counter/e2e)
 npm run test:create               # npm create livets end to end (after npm run build)
 ```
 

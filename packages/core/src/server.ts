@@ -40,6 +40,8 @@ import {
   type ClientFrame,
   type DevErrorKind
 } from './protocol';
+import { ComponentTaskQueue } from './component-queue';
+import { RustBroker, createRustEngine, buildPatchFrame } from './native';
 import {
   acquireDevLock,
   devLockEnabledByDefault,
@@ -50,7 +52,6 @@ import {
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 import {
   createErrorReporter,
-  defaultErrorReporter,
   didYouMean,
   isReported,
   LiveTSError,
@@ -72,44 +73,24 @@ const STATE_KEY_PREFIX = 'livets:state:';
 
 type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
 
-// Import the Rust core engine types
-import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust-core';
-
-// Import the Rust core engine
-let LiveTSEngine: typeof LiveTsEngine | null;
-let LiveTSWebSocketBroker: typeof LiveTsWebSocketBroker | null;
-try {
-  // Optional native module: loaded with require so a missing binary is not fatal
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const rustCore = require('@magnusbag/livets-rust-core');
-  LiveTSEngine = rustCore.LiveTsEngine; // Note: lowercase 's' in generated binding
-  LiveTSWebSocketBroker = rustCore.LiveTsWebSocketBroker;
-} catch (error) {
-  defaultErrorReporter.report({
-    code: 'LTS0301',
-    message:
-      'The Rust core (@magnusbag/livets-rust-core) could not be loaded; using the JavaScript fallback.',
-    error
-  });
-  LiveTSEngine = null;
-  LiveTSWebSocketBroker = null;
-}
+type RustEngineInstance = NonNullable<ReturnType<typeof createRustEngine>>;
+type RustBrokerInstance = InstanceType<NonNullable<typeof RustBroker>>;
 
 export class LiveTSServer {
   private components: Map<string, ComponentClass> = new Map();
   private activeComponents: Map<string, LiveView> = new Map();
   // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
   private componentHtmlCache: Map<string, string> = new Map();
-  private rustEngine?: LiveTsEngine;
+  private rustEngine?: RustEngineInstance;
   // Rust WS broker
-  private rustBroker?: LiveTsWebSocketBroker;
+  private rustBroker?: RustBrokerInstance;
   private connectionComponents: Map<string, Set<string>> = new Map();
   // componentId -> connectionId that joined it (with a valid join token)
   private componentConnection: Map<string, string> = new Map();
   // componentId -> timer that reaps it if it isn't (re)joined in time
   private reapTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   // componentId -> tail of the per-component event queue (serializes events)
-  private eventQueues: Map<string, Promise<void>> = new Map();
+  private eventQueues = new ComponentTaskQueue();
   // componentId -> hook pushes made while one of its events is running (sent after its patch)
   private hookPushBuffers: Map<string, string[]> = new Map();
   // componentId -> temp dirs of uploads not yet handed to (or finished by) the component
@@ -191,16 +172,15 @@ export class LiveTSServer {
     this.takeDevLock(options.devLock);
 
     // Initialize Rust engine/broker if available
-    if (LiveTSEngine) {
-      this.rustEngine = new LiveTSEngine();
-    } else {
+    this.rustEngine = createRustEngine();
+    if (!this.rustEngine) {
       console.log('📝 Using JavaScript fallback for DOM manipulation');
     }
 
     // Initialize Rust broker if available
-    if (LiveTSWebSocketBroker) {
+    if (RustBroker) {
       try {
-        this.rustBroker = new LiveTSWebSocketBroker();
+        this.rustBroker = new RustBroker();
         this.rustBroker.setEventHandler((...args: any[]) => {
           // Handle broker events from Rust
           const evtJson = args[1];
@@ -548,23 +528,14 @@ export class LiveTSServer {
     label: string,
     task: () => Promise<void>
   ): Promise<void> {
-    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
-    const run = previous.then(task);
-    const tail = run.catch(e => {
+    return this.eventQueues.enqueue(componentId, label, task, e =>
       this.reporter.report({
         code: 'LTS0021',
         message: `Error processing ${label} for component ${componentId}: ${errorMessage(e)}`,
         ...this.componentFields(componentId),
         error: e
-      });
-    });
-    this.eventQueues.set(componentId, tail);
-    void tail.then(() => {
-      if (this.eventQueues.get(componentId) === tail) {
-        this.eventQueues.delete(componentId);
-      }
-    });
-    return tail;
+      })
+    );
   }
 
   // ===== Client hooks (JS interop) =====
@@ -749,7 +720,7 @@ export class LiveTSServer {
 
     this.drainPromise = (async () => {
       const inFlight = [
-        ...this.eventQueues.values(),
+        ...this.eventQueues.pending(),
         ...this.recovering.values(),
         ...this.persistQueues.values()
       ];
@@ -1716,21 +1687,14 @@ export class LiveTSServer {
 
   /** Builds a v2 patch frame, or null if nothing changed. */
   private buildPatchMessage(componentId: string, oldHtml: string, newHtml: string): string | null {
-    if (this.rustEngine) {
-      try {
-        return this.rustEngine.renderComponentMessage(componentId, oldHtml, newHtml);
-      } catch (e) {
-        this.reporter.report({
-          code: 'LTS0307',
-          message: `The Rust differ failed for component ${componentId}; sending a full replace instead: ${errorMessage(e)}`,
-          ...this.componentFields(componentId),
-          error: e
-        });
-      }
-    }
-    if (oldHtml === newHtml) return null;
-    // Full replace of the component root ("" target); newHtml includes the root element.
-    return encodePatchFrame(componentId, [['e', '', newHtml]]);
+    return buildPatchFrame(this.rustEngine, componentId, oldHtml, newHtml, e =>
+      this.reporter.report({
+        code: 'LTS0307',
+        message: `The Rust differ failed for component ${componentId}; sending a full replace instead: ${errorMessage(e)}`,
+        ...this.componentFields(componentId),
+        error: e
+      })
+    );
   }
 
   private send(connectionId: string, message: string): void {
