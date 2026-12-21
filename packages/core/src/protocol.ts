@@ -19,6 +19,8 @@
  *                                            could not be recovered)
  *   ["d", reconnectWindowMs]                 server is draining (deploy/restart):
  *                                            reconnect within the window, no reload
+ *   ["x", DevError]                          development only (`dev: true`): an error
+ *                                            to show in the browser's error overlay
  *
  * Event refs (loading states): a client may append an integer `ref` to an
  * event frame. The server acknowledges every ref exactly once after the event
@@ -188,4 +190,41 @@ export function encodeNavigateFrame(nav: NavigateFrame): string {
  */
 export function encodeDrainFrame(reconnectWindowMs: number): string {
   return JSON.stringify(['d', Math.max(0, Math.floor(reconnectWindowMs))]);
+}
+
+// ===== Development errors =====
+
+/** What failed, for a development error frame. */
+export type DevErrorKind = 'handler' | 'render' | 'event-not-allowed' | 'upload';
+
+/**
+ * Body of a server→client development error frame. Only ever sent when the
+ * server runs with `dev: true`; production servers never send message or stack.
+ */
+export interface DevError {
+  kind: DevErrorKind;
+  componentId: string;
+  /** Component class name. */
+  component: string;
+  /** Event (or upload) name, when the error happened while handling one. */
+  event?: string;
+  message: string;
+  /** Server-side stack trace. */
+  stack?: string;
+  /** How to fix it, for common mistakes. */
+  hint?: string;
+}
+
+/** Encodes a server→client development error frame: `["x", DevError]`. */
+export function encodeDevErrorFrame(error: DevError): string {
+  const body: DevError = {
+    kind: error.kind,
+    componentId: error.componentId,
+    component: error.component,
+    message: error.message
+  };
+  if (error.event !== undefined) body.event = error.event;
+  if (error.stack !== undefined) body.stack = error.stack;
+  if (error.hint !== undefined) body.hint = error.hint;
+  return JSON.stringify(['x', body]);
 }

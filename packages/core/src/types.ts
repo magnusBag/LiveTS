@@ -80,6 +80,18 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+
+  // ----- Development -----
+
+  /**
+   * Development mode. When true, handler and render errors are also sent to
+   * the browser (component, event, message and server stack) and shown in a
+   * dismissible overlay, and a failed initial page render answers with the
+   * error instead of a bare 500. Never enable it in production: it exposes
+   * error messages and stack traces to every client.
+   * Default: `process.env.NODE_ENV !== 'production'`.
+   */
+  dev?: boolean;
 }
 
 export interface DrainOptions {

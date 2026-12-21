@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { FaultyFixture } from './fixtures/faulty-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -74,6 +75,10 @@ server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart 
 // Loading states and uploads (see e2e/loading-uploads.spec.ts)
 server.registerComponent('/fixtures/slow', SlowFixture, { title: 'Slow fixture' });
 server.registerComponent('/fixtures/upload', UploadFixture, { title: 'Upload fixture' });
+
+// Development error overlay (see e2e/dev-errors.spec.ts). `dev` defaults to
+// NODE_ENV !== 'production', so the overlay is on when running the example.
+server.registerComponent('/fixtures/faulty', FaultyFixture, { title: 'Faulty fixture' });
 app.get('/fixtures/upload/preview/:key', c => {
   const preview = getPreview(c.req.param('key'));
   if (!preview) return c.notFound();

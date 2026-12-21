@@ -36,7 +36,9 @@ import {
   withPatchRef,
   isEventRef,
   RELOAD_FRAME,
-  type ClientFrame
+  encodeDevErrorFrame,
+  type ClientFrame,
+  type DevErrorKind
 } from './protocol';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 
@@ -116,6 +118,8 @@ export class LiveTSServer {
   private draining = false;
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
+  /** Development mode: errors are sent to the browser overlay (see ServerOptions.dev). */
+  readonly dev: boolean;
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -131,6 +135,7 @@ export class LiveTSServer {
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.dev = options.dev ?? process.env.NODE_ENV !== 'production';
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
       pubsub: this.pubsub
@@ -225,7 +230,10 @@ export class LiveTSServer {
 
         return c.html(fullHtml);
       } catch (error) {
-        console.error(`Error rendering component for ${path}:`, error);
+        console.error(`Error rendering ${ComponentClass.name || 'component'} for ${path}:`, error);
+        if (this.dev) {
+          return c.html(renderDevErrorPage(ComponentClass.name, path, error), 500 as any);
+        }
         return c.text('Internal Server Error', 500 as any);
       }
     });
@@ -673,6 +681,7 @@ export class LiveTSServer {
   ): Promise<boolean> {
     const descriptor = decodeJoinToken(this.secret, token);
     if (!descriptor || descriptor.componentId !== componentId || !this.canRecover(descriptor)) {
+      console.warn(this.unknownComponentMessage(componentId, descriptor));
       this.send(connectionId, RELOAD_FRAME);
       return false;
     }
@@ -697,6 +706,28 @@ export class LiveTSServer {
       );
     }
     return ok;
+  }
+
+  /** Server log line for a join of a component this server cannot re-mount. */
+  private unknownComponentMessage(componentId: string, descriptor: MountDescriptor | null): string {
+    const id = componentId.slice(0, 64);
+    const prefix = `Unknown component ${id} on join; telling the client to reload.`;
+    if (!descriptor || descriptor.componentId !== componentId) {
+      return (
+        `${prefix} Its join token is invalid or was signed with another secret. ` +
+        'Fix: give every node (and every restart) the same `secret` option or LIVETS_SECRET.'
+      );
+    }
+    if (descriptor.route === undefined || !this.components.has(descriptor.route)) {
+      return (
+        `${prefix} No component is registered for route ${JSON.stringify(descriptor.route)} ` +
+        'on this server. Fix: call server.registerComponent(route, ComponentClass) for it on every node.'
+      );
+    }
+    return (
+      `${prefix} Its join token is older than recoveryMaxAgeMs (${this.recoveryMaxAgeMs} ms). ` +
+      'Fix: raise recoveryMaxAgeMs (0 disables the limit) if tabs stay open longer.'
+    );
   }
 
   private canRecover(descriptor: MountDescriptor): boolean {
@@ -1001,17 +1032,24 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     if (!component) return false;
 
+    if (isUnhandledEvent(component, eventName)) {
+      this.reportNotAllowedEvent(connectionId, component, eventName);
+      return false;
+    }
+
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
     let newHtml: string;
     // setState inside the handler is covered by this render; no extra push
     this.componentsInEvent.add(componentId);
+    let phase: DevErrorKind = 'handler';
     try {
       await Promise.resolve(component.handleEvent(eventName, payload));
+      phase = 'render';
       newHtml = component._render();
     } catch (e) {
-      console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
       component._takeNavigation(); // a failed handler does not navigate
+      this.reportComponentError(connectionId, component, phase, e, eventName);
       return false;
     } finally {
       this.componentsInEvent.delete(componentId);
@@ -1129,7 +1167,12 @@ export class LiveTSServer {
         });
       },
       e => {
-        console.error(`Error handling upload '${name}' for component ${componentId}:`, e);
+        const connectionId = this.componentConnection.get(componentId);
+        if (connectionId !== undefined && this.activeComponents.get(componentId) === component) {
+          this.reportComponentError(connectionId, component, 'upload', e, name);
+        } else {
+          console.error(`Error handling upload '${name}' for component ${componentId}:`, e);
+        }
         status = 500;
         body = { error: 'Upload handler failed' };
       }
@@ -1225,7 +1268,13 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     // Disconnected or destroyed meanwhile: skip; a rejoin re-syncs the client
     if (connectionId === undefined || !component || !component.isMounted()) return;
-    this.renderAndPush(connectionId, componentId, component);
+    try {
+      this.renderAndPush(connectionId, componentId, component);
+    } catch (e) {
+      component._takeNavigation();
+      this.reportComponentError(connectionId, component, 'render', e);
+      return;
+    }
     // navigate()/redirect() from a timer or pub/sub handler
     this.flushNavigation(connectionId, component);
   }
@@ -1244,13 +1293,74 @@ export class LiveTSServer {
     if (this.componentConnection.get(componentId) !== connectionId) return;
     const component = this.activeComponents.get(componentId);
     if (!component || !component.isMounted()) return;
-    if (!reconnect) {
-      this.renderAndPush(connectionId, componentId, component);
-      return;
+    try {
+      if (!reconnect) {
+        this.renderAndPush(connectionId, componentId, component);
+        return;
+      }
+      const html = component._render();
+      this.setCachedHtml(componentId, html);
+      this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+    } catch (e) {
+      this.reportComponentError(connectionId, component, 'render', e);
     }
-    const html = component._render();
-    this.setCachedHtml(componentId, html);
-    this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+  }
+
+  // ----- Error reporting (server log; browser overlay in dev) -----
+
+  /**
+   * Logs a handler/render/upload error with the component class, and in dev
+   * mode also sends it to the browser. In production the client gets nothing
+   * beyond the usual ack: no message, no stack.
+   */
+  private reportComponentError(
+    connectionId: string,
+    component: LiveView,
+    kind: DevErrorKind,
+    error: unknown,
+    event?: string
+  ): void {
+    const componentId = component.getComponentId();
+    const name = componentName(component);
+    const what = describeFailure(kind, event);
+    console.error(`Error in ${name} ${what} (component ${componentId}):`, error);
+    if (!this.dev) return;
+    const err = error instanceof Error ? error : undefined;
+    this.send(
+      connectionId,
+      encodeDevErrorFrame({
+        kind,
+        componentId,
+        component: name,
+        event,
+        message: err ? err.message : String(error),
+        stack: err?.stack
+      })
+    );
+  }
+
+  /** A `ts-on:` event that names no allowlisted handler (a common mistake). */
+  private reportNotAllowedEvent(connectionId: string, component: LiveView, event: string): void {
+    const componentId = component.getComponentId();
+    const name = componentName(component);
+    const shown = String(event).slice(0, 100);
+    const hint =
+      `Declare it on ${name}: decorate the method with @Event(), add '${shown}' to ` +
+      `static events, or register it with this.on('${shown}', handler) in mount().`;
+    const message = `${name} has no event handler '${shown}'; the event was ignored.`;
+    console.warn(`${message} ${hint} (component ${componentId})`);
+    if (!this.dev) return;
+    this.send(
+      connectionId,
+      encodeDevErrorFrame({
+        kind: 'event-not-allowed',
+        componentId,
+        component: name,
+        event: shown,
+        message,
+        hint
+      })
+    );
   }
 
   private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
@@ -1413,4 +1523,44 @@ function uploadResponse(status: number, body: Record<string, unknown>): Response
     status,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
   });
+}
+
+/** True if the default allowlist (not an overridden handleEvent) rejects `event`. */
+function isUnhandledEvent(component: LiveView, event: string): boolean {
+  return (
+    component.handleEvent === LiveView.prototype.handleEvent && !component.canHandleEvent(event)
+  );
+}
+
+/** "handler for event 'x'" etc., for server log lines. */
+function describeFailure(kind: DevErrorKind, event?: string): string {
+  if (kind === 'handler') return `handler for event '${event}'`;
+  if (kind === 'upload') return `upload handler for '${event}'`;
+  return event !== undefined ? `render after event '${event}'` : 'render()';
+}
+
+function componentName(component: LiveView): string {
+  return component.constructor?.name || 'LiveView';
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Development-only 500 page for a component that failed its initial render. */
+function renderDevErrorPage(component: string, path: string, error: unknown): string {
+  const err = error instanceof Error ? error : undefined;
+  const detail = err ? (err.stack ?? err.message) : String(error);
+  return (
+    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>LiveTS error</title></head>' +
+    '<body style="font:14px/1.5 system-ui,sans-serif;margin:2rem;color:#1a1a1a">' +
+    `<h1 style="font-size:1.25rem;color:#b00020">${escapeHtml(component || 'Component')} failed to render ${escapeHtml(path)}</h1>` +
+    `<pre style="white-space:pre-wrap;background:#f6f6f6;padding:1rem;border-radius:6px">${escapeHtml(detail)}</pre>` +
+    '<p style="color:#666">Shown because the LiveTS server runs with <code>dev: true</code>.</p>' +
+    '</body></html>'
+  );
 }
