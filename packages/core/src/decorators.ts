@@ -2,6 +2,8 @@
  * Decorators for LiveTS components
  */
 
+import { isStandardSchema, type InferOutput, type StandardSchemaV1 } from './checks';
+
 /**
  * Registry of client-callable event handlers declared with `@Event`.
  * Keyed by the class prototype the decorator was applied to; maps the
@@ -9,13 +11,58 @@
  */
 const EVENT_REGISTRY = new WeakMap<object, Map<string, string>>();
 
-function registerEvent(proto: object, eventName: string, methodName: string): void {
+/** Payload schemas declared with `@Event({ payload })`, by prototype and event name. */
+const PAYLOAD_REGISTRY = new WeakMap<object, Map<string, StandardSchemaV1>>();
+
+function registerEvent(
+  proto: object,
+  eventName: string,
+  methodName: string,
+  payload?: StandardSchemaV1
+): void {
   let map = EVENT_REGISTRY.get(proto);
   if (!map) {
     map = new Map();
     EVENT_REGISTRY.set(proto, map);
   }
   map.set(eventName, methodName);
+  if (payload) {
+    let schemas = PAYLOAD_REGISTRY.get(proto);
+    if (!schemas) {
+      schemas = new Map();
+      PAYLOAD_REGISTRY.set(proto, schemas);
+    }
+    schemas.set(eventName, payload);
+  }
+}
+
+/**
+ * The payload schema declared with `@Event({ payload })` for the client-facing
+ * `eventName`, walking the prototype chain (the nearest declaration wins).
+ */
+export function getDecoratedPayloadSchema(
+  instance: object,
+  eventName: string
+): StandardSchemaV1 | undefined {
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    if (EVENT_REGISTRY.get(proto)?.has(eventName)) {
+      return PAYLOAD_REGISTRY.get(proto)?.get(eventName);
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return undefined;
+}
+
+/** Client-facing event names declared with `@Event` on `instance`'s class chain. */
+export function getDecoratedEventNames(instance: object): string[] {
+  const names = new Set<string>();
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    for (const name of EVENT_REGISTRY.get(proto)?.keys() ?? []) names.add(name);
+    proto = Object.getPrototypeOf(proto);
+  }
+  return [...names];
 }
 
 /**
@@ -66,11 +113,47 @@ export function getDecoratedEventMethods(instance: object): string[] {
 }
 
 function assertValidEventName(name: string, what: string): void {
-  if (typeof name !== 'string' || name.length === 0 || name.startsWith('_')) {
+  if (
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    name.startsWith('_') ||
+    name.startsWith('@')
+  ) {
     throw new Error(
-      `@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_')`
+      `@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_' or '@')`
     );
   }
+}
+
+/** Options for `@Event({ payload })`. */
+export interface EventOptions<S extends StandardSchemaV1 = StandardSchemaV1> {
+  /**
+   * Schema the payload must match (any Standard Schema: zod, valibot,
+   * arktype, ...). Checked before the handler runs, in every environment; the
+   * handler receives the schema's output. A payload that does not match is
+   * rejected with a LiveTSCheckError and the handler does not run.
+   */
+  payload: S;
+}
+
+/** A handler whose payload parameter accepts what schema `S` produces. */
+export type PayloadHandler<S extends StandardSchemaV1> = (
+  payload: InferOutput<S>
+) => void | Promise<void>;
+
+/**
+ * The decorator `@Event({ payload })` returns. Its parameter types make a
+ * handler whose payload parameter does not accept the schema's output a
+ * compile error (legacy and TC39 decorators).
+ */
+export interface PayloadEventDecorator<S extends StandardSchemaV1> {
+  (
+    target: object,
+    propertyKey: string | symbol,
+    // Only `value` is checked, so a handler that ignores the payload still fits
+    descriptor: { value?: PayloadHandler<S> }
+  ): void;
+  (value: PayloadHandler<S>, context: ClassMethodDecoratorContext): void;
 }
 
 /**
@@ -87,11 +170,36 @@ function assertValidEventName(name: string, what: string): void {
  * base-class methods) is rejected. (The older static `events` array and
  * `this.on()` still work but are deprecated.)
  *
+ * Give the payload a schema to validate it at the boundary and type the
+ * handler from it:
+ *
+ * ```ts
+ * const SetStep = z.object({ target: z.object({ value: z.coerce.number().int().min(1) }) });
+ * @Event({ payload: SetStep }) setStep(e: InferOutput<typeof SetStep>) { ... }
+ * ```
+ *
  * @param eventName client-facing event name; defaults to the method name.
  *
  * Works with both `experimentalDecorators` (legacy) and standard (TC39) decorators.
  */
-export function Event(eventName?: string): any {
+export function Event<S extends StandardSchemaV1>(
+  options: EventOptions<S>
+): PayloadEventDecorator<S>;
+export function Event<S extends StandardSchemaV1>(
+  eventName: string,
+  options: EventOptions<S>
+): PayloadEventDecorator<S>;
+export function Event(eventName?: string): any;
+export function Event(nameOrOptions?: string | EventOptions, maybeOptions?: EventOptions): any {
+  const eventName = typeof nameOrOptions === 'string' ? nameOrOptions : undefined;
+  const options = typeof nameOrOptions === 'object' ? nameOrOptions : maybeOptions;
+  const payload = options?.payload;
+  if (options !== undefined && !isStandardSchema(payload)) {
+    throw new Error(
+      '@Event({ payload }): payload must be a Standard Schema (zod, valibot, arktype, ...); ' +
+        `got ${payload === null ? 'null' : typeof payload}`
+    );
+  }
   return function (target: any, keyOrContext: any, _descriptor?: PropertyDescriptor): void {
     // Standard (TC39) decorator: (value, context)
     if (keyOrContext && typeof keyOrContext === 'object' && 'kind' in keyOrContext) {
@@ -110,7 +218,7 @@ export function Event(eventName?: string): any {
       assertValidEventName(methodName, 'method name');
       assertValidEventName(name, 'event name');
       context.addInitializer(function (this: any) {
-        registerEvent(Object.getPrototypeOf(this), name, methodName);
+        registerEvent(Object.getPrototypeOf(this), name, methodName, payload);
       });
       return;
     }
@@ -123,6 +231,6 @@ export function Event(eventName?: string): any {
     const name = eventName ?? methodName;
     assertValidEventName(methodName, 'method name');
     assertValidEventName(name, 'event name');
-    registerEvent(target, name, methodName);
+    registerEvent(target, name, methodName, payload);
   };
 }

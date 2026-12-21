@@ -120,6 +120,8 @@ const patchFrames = (sent: Array<[string, unknown[]]>) => sent.filter(([, f]) =>
 
 test('setState outside an event pushes one batched patch frame', async () => {
   const { component, sent, id } = await joined();
+  // Counts render() calls; the dev pure-render check renders twice
+  component._setChecks(false);
   const before = renders.get(id)!;
   component.set(1);
   component.set(2);
