@@ -42,6 +42,7 @@ import {
   type ClientFrame
 } from './protocol';
 import { ComponentTaskQueue } from './component-queue';
+import { EffectRuntime } from './effects';
 import { RustBroker, createRustEngine, buildPatchFrame } from './native';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 
@@ -123,7 +124,11 @@ export class LiveTSServer {
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
-      pubsub: this.pubsub
+      pubsub: this.pubsub,
+      effects:
+        options.effects instanceof EffectRuntime
+          ? options.effects
+          : new EffectRuntime(options.effects ?? {})
     };
 
     // Initialize Rust engine/broker if available
@@ -1095,7 +1100,7 @@ export class LiveTSServer {
           let newHtml: string;
           this.componentsInEvent.add(componentId);
           try {
-            await Promise.resolve(component.handleUpload!(name, files));
+            await Promise.resolve(component._handleUpload(name, files));
             newHtml = component._render();
           } catch (e) {
             component._takeNavigation(); // a failed handler does not navigate
