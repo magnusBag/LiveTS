@@ -893,6 +893,13 @@ npm test                          # Rust tests
 cd packages/core && npm test      # TypeScript tests (node:test via tsx)
 ```
 
+### Agent evals
+
+`evals/` holds tasks that measure how well AI coding agents build with LiveTS
+(for example with and without an `AGENTS.md`). `npm run eval:reference` checks
+the graders against reference solutions and runs in CI; agent runs are manual
+and cost money. See [`evals/README.md`](evals/README.md).
+
 ### Running examples
 
 ```bash

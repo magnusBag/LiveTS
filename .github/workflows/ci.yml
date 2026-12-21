@@ -42,6 +42,10 @@ jobs:
         id: eslint_packages
         run: npm run lint:ts:packages
 
+      - name: ESLint (evals)
+        id: eslint_evals
+        run: npm run lint:ts:evals
+
       - name: Prettier
         id: prettier
         run: npm run format:check
@@ -66,6 +70,7 @@ jobs:
             echo "|---|---|---|"
             echo "| ESLint (examples) | $(icon '${{ steps.eslint_examples.outcome }}') ${{ steps.eslint_examples.outcome }} | yes |"
             echo "| ESLint (packages) | $(icon '${{ steps.eslint_packages.outcome }}') ${{ steps.eslint_packages.outcome }} | yes |"
+            echo "| ESLint (evals) | $(icon '${{ steps.eslint_evals.outcome }}') ${{ steps.eslint_evals.outcome }} | yes |"
             echo "| Prettier | $(icon '${{ steps.prettier.outcome }}') ${{ steps.prettier.outcome }} | yes |"
             echo "| cargo fmt | $(icon '${{ steps.rustfmt.outcome }}') ${{ steps.rustfmt.outcome }} | yes |"
             echo "| cargo clippy | $(icon '${{ steps.clippy.outcome }}') ${{ steps.clippy.outcome }} | yes |"
@@ -135,6 +140,13 @@ jobs:
         # webServer in playwright.config.ts starts the example (:3000 + broker :3001).
         run: npm run test:e2e
 
+      - name: Agent eval self-test
+        id: evals
+        # Grades each eval task's reference solution (must pass) and its unsolved
+        # starting project (must fail). No agent or LLM; see evals/README.md.
+        if: ${{ !cancelled() }}
+        run: npm run eval:reference
+
       - name: Upload Playwright report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -153,6 +165,7 @@ jobs:
           {
             echo "## E2E"
             echo "- Playwright suite: $r"
+            echo "- Eval self-test (evals/run.mjs --reference): ${{ steps.evals.outcome }}"
             echo "- On failure, see the playwright-report artifact (HTML report and traces)."
           } >> "$GITHUB_STEP_SUMMARY"
 

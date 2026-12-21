@@ -1,0 +1,1 @@
+{ "title": "Multi-user chat room", "difficulty": 4, "features": ["pub/sub", "shared state", "escaping"] }
