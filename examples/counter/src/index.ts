@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { TodoApp, liveTodoItems } from './todo-app';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -30,6 +31,11 @@ app.get('/api/status', c => {
 server.registerComponent('/', CounterComponent, {
   styles: ['https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css']
 });
+
+// Composition: stateful TodoItem children inside a Layout with named slots
+server.registerComponent('/todos', TodoApp, { title: 'Todos' });
+// Texts of the TodoItem children mounted right now (e2e: removal unmounts)
+app.get('/todos/status', c => c.json({ items: [...liveTodoItems].map(item => item.text) }));
 
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });

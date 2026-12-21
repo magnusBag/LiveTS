@@ -149,7 +149,7 @@ child's handler with the same allowlist rules as any LiveView (`@Event()`,
 `static events`, `this.on()`; lifecycle and base-class names refused). An
 event for a child that no longer exists is rejected like an unknown handler.
 
-Slot content is scoped *lexically*: markup passed as a slot belongs to the
+Slot content is scoped _lexically_: markup passed as a slot belongs to the
 component that wrote it (the parent), not to the child that places it. The
 child's render outputs a placeholder for each slot; scoping runs on the
 child's own markup first and the slot content is substituted afterwards, so
@@ -158,13 +158,13 @@ grandchild (`{ default: this.slot() }`) works the same way.
 
 ### Lifecycle
 
-| moment | what happens |
-| --- | --- |
-| parent renders a new `id` | instance created with the props, `mount()` runs synchronously, then `render()` |
-| parent renders a known `id` | props replaced, `render()` |
-| child `setState` (event, timer, pub/sub) | the root component re-renders (batched, on the root's queue) |
-| parent render no longer includes the `id` | child (and its children) unmounted after that render: `unmount()` runs, timers and subscriptions are cleared |
-| root unmounted (navigated away, reaped, server closed) | all descendants unmounted |
+| moment                                                 | what happens                                                                                                 |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| parent renders a new `id`                              | instance created with the props, `mount()` runs synchronously, then `render()`                               |
+| parent renders a known `id`                            | props replaced, `render()`                                                                                   |
+| child `setState` (event, timer, pub/sub)               | the root component re-renders (batched, on the root's queue)                                                 |
+| parent render no longer includes the `id`              | child (and its children) unmounted after that render: `unmount()` runs, timers and subscriptions are cleared |
+| root unmounted (navigated away, reaped, server closed) | all descendants unmounted                                                                                    |
 
 `mount()` of a child must be synchronous (it runs inside the parent's
 `render()`); returning a promise throws. Load data in the parent and pass it

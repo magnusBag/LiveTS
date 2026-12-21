@@ -13,6 +13,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - ⚡ **High performance**: Rust tree differ and WebSocket broker ([benchmarks](bench/RESULTS.md))
 - 🎯 **TypeScript-first**: full type safety, `html` templates that escape by default
 - 🔒 **Secure by default**: signed join tokens, allowlisted event handlers, one connection per component
+- 🪆 **Composition**: stateful child components with keys, typed props and callbacks, named slots
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
@@ -234,6 +235,107 @@ Use `ts-on:` attributes to bind events:
 ```
 
 Supported events: `click`, `input`, `change`, `submit`. `submit` always prevents the default; other events only with `.prevent`. `.stop` stops propagation and `.once` fires once.
+
+### Composition: children and slots
+
+Two kinds of component, one way to do each thing
+([design note](docs/design/composition.md)):
+
+- **Function components** for markup without state: a plain function that
+  returns `html`. Use these by default.
+- **`LiveComponent`** for a child that keeps its own state between renders
+  (an "editing" flag, a draft, an open/closed toggle). The parent renders it
+  with `this.child(Class, props, slots?)`.
+
+```typescript
+import { LiveView, LiveComponent, Event, html } from '@magnusbag/livets-core';
+
+// Function component: no state, no events of its own
+const Badge = (p: { count: number }) => html`<span class="badge">${p.count} open</span>`;
+
+interface TodoItemProps {
+  todo: Todo;
+  onRemove: (id: string) => void; // events go up through typed callbacks
+}
+
+class TodoItem extends LiveComponent<TodoItemProps> {
+  mount() {
+    this.setState({ editing: false }); // synchronous; this.props is set
+  }
+  render() {
+    return html`<li>
+      <span ts-on:click="edit">${this.props.todo.text}</span>
+      <button ts-on:click="remove">×</button>
+    </li>`;
+  }
+  @Event() edit() {
+    this.setState({ editing: true }); // the child's own state
+  }
+  @Event() remove() {
+    this.props.onRemove(this.props.todo.id); // up to the parent
+  }
+}
+
+// Slot names are typed: 'default' plus the ones you list
+class Card extends LiveComponent<{ title: string }, 'default' | 'footer'> {
+  render() {
+    return html`<section>
+      <h2>${this.props.title}</h2>
+      ${this.slot()}
+      ${this.hasSlot('footer') && html`<footer>${this.slot('footer')}</footer>`}
+    </section>`;
+  }
+}
+
+class TodoList extends LiveView {
+  render() {
+    return html`<div>
+      ${this.child(
+        Card,
+        { id: 'list', title: 'Todos' },
+        {
+          default: html`<ul>
+            ${this.state.todos.map((t: Todo) =>
+              this.child(TodoItem, { id: t.id, todo: t, onRemove: id => this.remove(id) })
+            )}
+          </ul>`,
+          footer: html`${Badge({ count: this.state.todos.length })}
+            <button ts-on:click="clear">Clear</button>`
+        }
+      )}
+    </div>`;
+  }
+  // ...
+}
+```
+
+The rules:
+
+- **`id` is required** and unique among one parent's children. The same `id`
+  on the next render reuses the instance, so its state survives; `this.props`
+  is replaced with the new props each time. A duplicate `id` throws.
+- **Props down, callbacks up.** Read `this.props` in `render()`; call a
+  callback prop to tell the parent something. Keep in a child's `state` only
+  what the child owns.
+- **`ts-on:` in a child's markup calls the child's handler.** The server
+  renders it as `ts-on:click="@<child path>:remove"` and the root routes it,
+  with the usual `@Event()` allowlist. **Slot content belongs to the
+  component that wrote it**: the `Clear` button above calls `TodoList.clear`.
+- **Unmount.** When the parent stops rendering an `id`, that child (and its
+  children) is unmounted after the render: `unmount()` runs and its timers
+  and subscriptions are cleared. Unmounting the root unmounts every child.
+- **One diff root.** Children render into the parent's HTML: one join token,
+  one event queue, one patch frame per update. A child's `setState` (also
+  from a timer or pub/sub) re-renders the root. The child's root element gets
+  `ts-key` (its path) so lists of children diff by key.
+- **Recovery.** Children are re-created from the props when a root is
+  recovered. With `static persist = true` on the root, children's state is
+  saved and restored with it.
+- **Limits.** A child's `mount()` must be synchronous (load data in the
+  parent). `ts-hook` pushes and `allowUpload` belong to the root. A
+  `LiveComponent` can't be registered as a route.
+
+A full example is `examples/counter/src/todo-app.ts` (route `/todos`).
 
 ### Server-initiated updates
 
