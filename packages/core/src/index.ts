@@ -6,6 +6,8 @@
  */
 
 export { LiveView } from './live-view';
+export type { TimerHandle } from './live-view';
+export * from './pubsub';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';
 export * from './types';

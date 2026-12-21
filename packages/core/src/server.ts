@@ -4,7 +4,8 @@
 
 import { Hono } from 'hono';
 import { readFileSync } from 'fs';
-import { LiveView } from './live-view';
+import { LiveView, type LiveViewHost } from './live-view';
+import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
 import { renderLayout } from './renderer';
 import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
 import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
@@ -55,6 +56,15 @@ export class LiveTSServer {
   private wsPort: number;
   private wsPublicUrl?: string;
   private allowedOrigins?: string[];
+  // ----- Server-initiated updates -----
+  private readonly pubsub: PubSubAdapter;
+  // componentIds whose server-initiated render is scheduled but not started yet
+  private pendingRenders: Set<string> = new Set();
+  // componentIds currently running a client event (its own render covers setState)
+  private componentsInEvent: Set<string> = new Set();
+  // componentIds that have been joined at least once (a later join is a reconnect)
+  private everJoined: Set<string> = new Set();
+  private readonly liveViewHost: LiveViewHost;
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -66,6 +76,11 @@ export class LiveTSServer {
     this.secret = options.secret ?? generateServerSecret();
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+    this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.liveViewHost = {
+      requestRender: componentId => this.requestRender(componentId),
+      pubsub: this.pubsub
+    };
 
     // Initialize Rust engine/broker if available
     if (LiveTSEngine) {
@@ -119,6 +134,7 @@ export class LiveTSServer {
         const component = new ComponentClass(props);
         const componentId = component.getComponentId();
         component._setJoinToken(createJoinToken(this.secret, componentId));
+        component._attachHost(this.liveViewHost);
 
         // Mount the component
         await component._mount();
@@ -172,6 +188,9 @@ export class LiveTSServer {
     this.componentConnection.clear();
     this.connectionComponents.clear();
     this.eventQueues.clear();
+    this.pendingRenders.clear();
+    this.componentsInEvent.clear();
+    this.everJoined.clear();
   }
 
   /**
@@ -200,6 +219,7 @@ export class LiveTSServer {
       );
       return false;
     }
+    const alreadyBound = boundTo === connectionId;
 
     this.clearReap(componentId);
     this.componentConnection.set(componentId, connectionId);
@@ -209,6 +229,15 @@ export class LiveTSServer {
       this.connectionComponents.set(connectionId, set);
     }
     set.add(componentId);
+
+    if (!alreadyBound) {
+      // Bring the client up to date with state changed while it was not joined
+      const reconnect = this.everJoined.has(componentId);
+      this.everJoined.add(componentId);
+      await this.enqueueComponentTask(componentId, 'join sync', () =>
+        this.syncJoinedClient(connectionId, componentId, reconnect)
+      );
+    }
     return true;
   }
 
@@ -239,12 +268,25 @@ export class LiveTSServer {
       return Promise.resolve();
     }
 
-    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
-    const run = previous.then(() =>
+    return this.enqueueComponentTask(componentId, `event '${eventName}'`, () =>
       this.runClientEvent(connectionId, componentId, eventName, payload ?? {})
     );
+  }
+
+  /**
+   * Appends a task to a component's queue. Client events, server-initiated
+   * renders and join syncs all go through it, so they never interleave.
+   * The returned promise never rejects.
+   */
+  private enqueueComponentTask(
+    componentId: string,
+    label: string,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const previous = this.eventQueues.get(componentId) ?? Promise.resolve();
+    const run = previous.then(task);
     const tail = run.catch(e => {
-      console.error(`Error processing event '${eventName}' for component ${componentId}:`, e);
+      console.error(`Error processing ${label} for component ${componentId}:`, e);
     });
     this.eventQueues.set(componentId, tail);
     void tail.then(() => {
@@ -255,6 +297,26 @@ export class LiveTSServer {
     return tail;
   }
 
+  // ===== Server-initiated updates: pub/sub =====
+
+  /**
+   * Publishes `payload` to every subscriber of `topic` through the configured
+   * PubSubAdapter. Usable outside components, e.g. from an HTTP route.
+   */
+  async broadcast(topic: string, payload: unknown): Promise<void> {
+    await this.pubsub.publish(topic, payload);
+  }
+
+  /** Subscribes outside a component (e.g. for logging); returns the unsubscribe function. */
+  subscribe(topic: string, handler: PubSubHandler): Unsubscribe | Promise<Unsubscribe> {
+    return this.pubsub.subscribe(topic, handler);
+  }
+
+  /** The PubSubAdapter this server uses (the in-memory default unless `pubsub` was given). */
+  getPubSub(): PubSubAdapter {
+    return this.pubsub;
+  }
+
   /**
    * Gets server statistics
    */
@@ -262,8 +324,21 @@ export class LiveTSServer {
     return {
       activeComponents: this.activeComponents.size,
       registeredRoutes: this.components.size,
-      wsConnections: this.rustBroker?.connectionCount ?? 0
+      wsConnections: this.rustBroker?.connectionCount ?? 0,
+      ...this.getResourceStats()
     };
+  }
+
+  /** Managed timers and pub/sub subscriptions held by live components. */
+  private getResourceStats(): { timers: number; subscriptions: number } {
+    let timers = 0;
+    let subscriptions = 0;
+    for (const component of this.activeComponents.values()) {
+      const counts = component._resourceCounts();
+      timers += counts.timers;
+      subscriptions += counts.subscriptions;
+    }
+    return { timers, subscriptions };
   }
 
   // ===== Private Methods =====
@@ -435,16 +510,84 @@ export class LiveTSServer {
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
 
     let newHtml: string;
+    // setState inside the handler is covered by this render; no extra push
+    this.componentsInEvent.add(componentId);
     try {
       await Promise.resolve(component.handleEvent(eventName, payload));
       newHtml = component._render();
     } catch (e) {
       console.error(`Error handling event '${eventName}' for component ${componentId}:`, e);
       return;
+    } finally {
+      this.componentsInEvent.delete(componentId);
     }
 
     this.setCachedHtml(componentId, newHtml);
 
+    const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
+    if (message) {
+      this.send(connectionId, message);
+    }
+  }
+
+  // ===== Server-initiated updates: rendering outside client events =====
+
+  /**
+   * Called by LiveView#setState. Outside a client event, on a joined
+   * component, schedules one render (batched per microtask and coalesced
+   * until it starts) on the component's queue.
+   */
+  private requestRender(componentId: string): void {
+    if (this.componentsInEvent.has(componentId)) return;
+    if (!this.activeComponents.has(componentId)) return;
+    // Not joined (yet, or during the reconnect grace period): the join syncs it
+    if (!this.componentConnection.has(componentId)) return;
+    if (this.pendingRenders.has(componentId)) return;
+    this.pendingRenders.add(componentId);
+    queueMicrotask(() => {
+      void this.enqueueComponentTask(componentId, 'server render', () =>
+        this.runServerRender(componentId)
+      );
+    });
+  }
+
+  /** Renders a component and pushes the diff to its connection, if any. */
+  private async runServerRender(componentId: string): Promise<void> {
+    this.pendingRenders.delete(componentId);
+    const connectionId = this.componentConnection.get(componentId);
+    const component = this.activeComponents.get(componentId);
+    // Disconnected or destroyed meanwhile: skip; a rejoin re-syncs the client
+    if (connectionId === undefined || !component || !component.isMounted()) return;
+    this.renderAndPush(connectionId, componentId, component);
+  }
+
+  /**
+   * Runs (queued) after a successful join. A first join diffs against the
+   * server-rendered HTML the page was loaded with. A rejoin after a
+   * disconnect replaces the whole component root: patches sent just before
+   * the socket dropped may never have arrived, so the client's DOM is unknown.
+   */
+  private async syncJoinedClient(
+    connectionId: string,
+    componentId: string,
+    reconnect: boolean
+  ): Promise<void> {
+    if (this.componentConnection.get(componentId) !== connectionId) return;
+    const component = this.activeComponents.get(componentId);
+    if (!component || !component.isMounted()) return;
+    if (!reconnect) {
+      this.renderAndPush(connectionId, componentId, component);
+      return;
+    }
+    const html = component._render();
+    this.setCachedHtml(componentId, html);
+    this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+  }
+
+  private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
+    const oldHtml = this.getCachedHtml(componentId) ?? component._render();
+    const newHtml = component._render();
+    this.setCachedHtml(componentId, newHtml);
     const message = this.buildPatchMessage(componentId, oldHtml, newHtml);
     if (message) {
       this.send(connectionId, message);
@@ -477,6 +620,9 @@ export class LiveTSServer {
     const component = this.activeComponents.get(componentId);
     this.activeComponents.delete(componentId);
     this.eventQueues.delete(componentId);
+    this.pendingRenders.delete(componentId);
+    this.componentsInEvent.delete(componentId);
+    this.everJoined.delete(componentId);
     try {
       this.deleteCachedHtml(componentId);
     } catch {
@@ -494,6 +640,9 @@ export class LiveTSServer {
         await component._unmount();
       } catch (e) {
         console.error(`Error unmounting component ${componentId}:`, e);
+      } finally {
+        // Belt and braces: _unmount already does this, even when it throws
+        component._disposeResources();
       }
     }
   }
