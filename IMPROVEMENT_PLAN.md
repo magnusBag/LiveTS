@@ -12,23 +12,24 @@ _Last reviewed: December 2026 (after PR #5)_
 
 ### Shipped
 
-| Area                     | What exists                                                                                                                                  | Where                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| Rendering and diffing    | html5ever tree diff in Rust; keyed children via `ts-key`, else `id`, else tag position                                                       | `packages/rust-core/src/differ.rs`                       |
-| Transport                | Rust WebSocket broker, frame parsing in Rust, v2 array protocol, HTML cache in Rust (TS `Map` fallback)                                      | `broker.rs`, `parser.rs`, `cache.rs`, `core/protocol.ts` |
-| Events                   | `click`, `input`, `change`, `submit` delegated on `document`                                                                                 | `client/src/connector.ts`                                |
-| Event modifiers          | `.prevent`, `.stop`, `.once`                                                                                                                 | `connector.ts`                                           |
-| Rate control             | `ts-debounce="ms"`, `ts-throttle="ms"` (leading + trailing)                                                                                  | `connector.ts`                                           |
-| Security                 | Signed join tokens, handler allowlist (`@Event`, static `events`, `this.on()`), one connection per component                                 | `join-token.ts`, `decorators.ts`, `server.ts`            |
-| Server-initiated updates | `setState` pushes, managed timers, pub/sub (`InMemoryPubSub`, pluggable `PubSubAdapter`)                                                     | `live-view.ts`, `pubsub.ts`                              |
-| JS interop               | Client hooks (mounted/updated/destroyed, `pushEvent`, server → hook pushes), `ts-update="ignore"` regions                                    | `connector.ts`                                           |
-| Navigation               | `ts-nav` links swap views over the open socket; server-side `navigate`                                                                       | `connector.ts`, `server.ts`                              |
-| Loading states           | Event refs and acks, `ts-loading` class, `ts-disable-with`                                                                                   | `connector.ts`, `server.ts`                              |
-| File uploads             | Streamed HTTP uploads tied to a component                                                                                                    | `core/src/uploads.ts`                                    |
-| Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub               | `server.ts`, `state-store.ts`                            |
-| Type safety              | `strict` TypeScript in core                                                                                                                  | `packages/core/tsconfig.json`                            |
-| Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI | `.github/workflows/ci.yml`                               |
-| Benchmarks               | Reproducible suite: round trip, throughput, diff, render                                                                                     | `bench/`, `bench/RESULTS.md`                             |
+| Area                     | What exists                                                                                                                                            | Where                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| Rendering and diffing    | html5ever tree diff in Rust; keyed children via `ts-key`, else `id`, else tag position                                                                 | `packages/rust-core/src/differ.rs`                       |
+| Transport                | Rust WebSocket broker, frame parsing in Rust, v2 array protocol, HTML cache in Rust (TS `Map` fallback)                                                | `broker.rs`, `parser.rs`, `cache.rs`, `core/protocol.ts` |
+| Events                   | `click`, `input`, `change`, `submit` delegated on `document`                                                                                           | `client/src/connector.ts`                                |
+| Event modifiers          | `.prevent`, `.stop`, `.once`                                                                                                                           | `connector.ts`                                           |
+| Rate control             | `ts-debounce="ms"`, `ts-throttle="ms"` (leading + trailing)                                                                                            | `connector.ts`                                           |
+| Security                 | Signed join tokens, handler allowlist (`@Event`, static `events`, `this.on()`), one connection per component                                           | `join-token.ts`, `decorators.ts`, `server.ts`            |
+| Server-initiated updates | `setState` pushes, managed timers, pub/sub (`InMemoryPubSub`, pluggable `PubSubAdapter`)                                                               | `live-view.ts`, `pubsub.ts`                              |
+| JS interop               | Client hooks (mounted/updated/destroyed, `pushEvent`, server → hook pushes), `ts-update="ignore"` regions                                              | `connector.ts`                                           |
+| Navigation               | `ts-nav` links swap views over the open socket; server-side `navigate`                                                                                 | `connector.ts`, `server.ts`                              |
+| Loading states           | Event refs and acks, `ts-loading` class, `ts-disable-with`                                                                                             | `connector.ts`, `server.ts`                              |
+| File uploads             | Streamed HTTP uploads tied to a component                                                                                                              | `core/src/uploads.ts`                                    |
+| Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub                         | `server.ts`, `state-store.ts`                            |
+| Type safety              | `strict` TypeScript in core                                                                                                                            | `packages/core/tsconfig.json`                            |
+| Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI           | `.github/workflows/ci.yml`                               |
+| Dev reload               | `livets dev`: CSS reload, in-place component swap, restart with state kept, `[livets] reload …` lines and `/livets/dev/status` (PR #26, pending merge) | `core/src/dev*.ts`, `docs/design/dev-reload.md`          |
+| Benchmarks               | Reproducible suite: round trip, throughput, diff, render                                                                                               | `bench/`, `bench/RESULTS.md`                             |
 
 Current numbers (Ryzen 7 5800H, loopback, see `bench/RESULTS.md`): event round
 trip p50 0.15 ms, ~13,800 events/s per Node process, 1000-row list diff 1.6 ms,
@@ -129,9 +130,8 @@ note in an issue.
 
 **Developer experience**
 
-- Dev server that restarts on change and reconnects clients (the drain and
-  recovery path already makes this cheap). Full HMR with state kept is a
-  bigger step and depends on state persistence.
+- Dev reload follow-ups (see `docs/design/dev-reload.md`): a browser error
+  overlay, re-swapping subclasses defined in other files.
 - VS Code support for `ts-on:` and other `ts-*` attributes (completion,
   go to handler).
 - DevTools panel: component list, state, WebSocket frames.
