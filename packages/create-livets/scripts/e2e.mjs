@@ -6,9 +6,9 @@
 //   2. run the packed create-livets bin to scaffold each template;
 //   3. point the @magnusbag/livets-* dependencies at the tarballs and
 //      `npm install` (the rest, e.g. hono and tsx, comes from the registry);
-//   4. `npm run typecheck` and `npm run build`; `npx livets agents-md --check`
-//      (the installed core's bin agrees with the scaffolded AGENTS.md, and
-//      every doc it links to is installed);
+//   4. `npm run typecheck`, `npm run check` (livets check) and `npm run build`;
+//      `npx livets agents-md --check` (the installed core's bin agrees with the
+//      scaffolded AGENTS.md, and every doc it links to is installed);
 //   5. start the built server (`npm start`) and the dev entry (tsx), fetch
 //      each page, the connector script and a live-navigation payload.
 //
@@ -220,6 +220,7 @@ try {
 
     run(npm, ['install', '--no-audit', '--no-fund'], dir);
     run(npm, ['run', 'typecheck'], dir);
+    run(npm, ['run', 'check'], dir);
     run(npm, ['run', 'build'], dir);
     run(npm, ['exec', '--no', '--', 'livets', 'agents-md', '--check'], dir);
     const docs = path.join(dir, 'node_modules', '@magnusbag', 'livets-core', 'docs');

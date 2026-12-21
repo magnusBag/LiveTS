@@ -143,6 +143,7 @@ for (const template of ['counter', 'app'] as const) {
         `^${workspaceVersion('rust-core')}`
       );
       assert.ok(pkg.scripts.dev, 'has a dev script');
+      assert.equal(pkg.scripts.check, 'livets check');
       for (const file of listFiles(dir)) {
         const text = fs.readFileSync(path.join(dir, file), 'utf8');
         assert.doesNotMatch(text, /\{\{\w+\}\}/, `${file} has no unfilled placeholder`);

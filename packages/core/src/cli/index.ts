@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
  * The `livets` command. Each subcommand lives in its own file in this
- * directory and exports `summary` and `run(argv, io)`; add it to COMMANDS.
+ * directory and exports `summary` and `run(argv, io)` (or a `command` object
+ * with both); add it to COMMANDS.
  */
 
 import * as agentsMd from './agents-md';
+import { command as check } from './check';
 
 export interface CliIo {
   cwd: string;
@@ -17,8 +19,12 @@ export interface Command {
   run(argv: string[], io: CliIo): Promise<number>;
 }
 
+/** Same as Command; `check` is written against this name. */
+export type CliCommand = Command;
+
 export const COMMANDS: Record<string, Command> = {
-  'agents-md': agentsMd
+  'agents-md': agentsMd,
+  check
 };
 
 export function usage(): string {

@@ -40,6 +40,13 @@ import {
   type ClientFrame,
   type DevErrorKind
 } from './protocol';
+import {
+  acquireDevLock,
+  devLockEnabledByDefault,
+  DevServerRunningError,
+  findProjectRoot,
+  type DevLockHandle
+} from './dev-lock';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 import {
   createErrorReporter,
@@ -136,6 +143,8 @@ export class LiveTSServer {
   private draining = false;
   private drainReconnectWindowMs = DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
   private drainPromise?: Promise<void>;
+  private devLock?: DevLockHandle;
+  private releaseDevLockOnExit?: () => void;
   /** Development mode: errors are sent to the browser overlay (see ServerOptions.dev). */
   readonly dev: boolean;
   /** Coded error log: console, plus the JSONL file in dev (see ServerOptions.errorLog). */
@@ -178,6 +187,9 @@ export class LiveTSServer {
       inspectRender: this.dev ? (component, html) => this.inspectRender(component, html) : undefined
     };
 
+    // Before binding any port: a second dev server says where the first one is
+    this.takeDevLock(options.devLock);
+
     // Initialize Rust engine/broker if available
     if (LiveTSEngine) {
       this.rustEngine = new LiveTSEngine();
@@ -211,6 +223,52 @@ export class LiveTSServer {
     if (options.healthPath) {
       this.setupHealthCheck(options.healthPath);
     }
+  }
+
+  /** Path of the dev lock file this server holds, if any. */
+  get devLockPath(): string | undefined {
+    return this.devLock?.path;
+  }
+
+  private takeDevLock(option: ServerOptions['devLock']): void {
+    const enabled = option === undefined ? devLockEnabledByDefault() : option !== false;
+    if (!enabled) return;
+    const root =
+      typeof option === 'object' && option.root ? option.root : findProjectRoot(process.cwd());
+    const wildcard = ['0.0.0.0', '::', '[::]', ''].includes(this.host);
+    let urlHost = wildcard ? 'localhost' : this.host;
+    if (urlHost.includes(':') && !urlHost.startsWith('[')) urlHost = `[${urlHost}]`;
+    try {
+      const result = acquireDevLock({
+        root,
+        port: this.port,
+        wsPort: this.wsPort,
+        url: `http://${urlHost}:${this.port}`
+      });
+      if (result.status === 'other-port') {
+        console.log(
+          `ℹ️  LiveTS: another dev server runs in this project at ${result.running.url} ` +
+            `(pid ${result.running.pid}); this one is not recorded in .livets/dev.json`
+        );
+        return;
+      }
+      this.devLock = result.handle;
+      this.releaseDevLockOnExit = () => this.devLock?.release();
+      process.once('exit', this.releaseDevLockOnExit);
+    } catch (e) {
+      if (e instanceof DevServerRunningError) {
+        console.error(e.message);
+        process.exit(1);
+      }
+      // A read-only checkout must not stop the app from starting
+      console.warn(`⚠️  LiveTS: could not write the dev lock: ${(e as Error).message}`);
+    }
+  }
+
+  private releaseDevLock(): void {
+    this.devLock?.release();
+    if (this.releaseDevLockOnExit) process.removeListener('exit', this.releaseDevLockOnExit);
+    this.releaseDevLockOnExit = undefined;
   }
 
   /**
@@ -302,6 +360,7 @@ export class LiveTSServer {
    * reconnect to another node / the restarted process without a page reload.
    */
   async close(options: CloseOptions = {}): Promise<void> {
+    this.releaseDevLock();
     if (options.drain) {
       await this.drain(options.drain === true ? {} : options.drain);
     }
@@ -683,6 +742,8 @@ export class LiveTSServer {
   drain(options: DrainOptions = {}): Promise<void> {
     if (this.drainPromise) return this.drainPromise;
     this.draining = true;
+    // The next process (e.g. a watch-mode restart) may take the lock now
+    this.releaseDevLock();
     this.drainReconnectWindowMs = options.reconnectWindowMs ?? DEFAULT_DRAIN_RECONNECT_WINDOW_MS;
     const timeoutMs = options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
 

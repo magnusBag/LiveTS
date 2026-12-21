@@ -50,3 +50,10 @@ export {
   DEFAULT_MAX_FILE_SIZE,
   DEFAULT_MAX_ENTRIES
 } from './uploads';
+export {
+  DevServerRunningError,
+  readDevLock,
+  devLockPath,
+  findProjectRoot,
+  type DevLockInfo
+} from './dev-lock';

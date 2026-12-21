@@ -24,7 +24,8 @@ npm run dev
 | `app`     | Home, shared counter and chat pages, linked with `ts-nav`; counter and chat use pub/sub. |
 
 Both are TypeScript with a `tsconfig.json`, a `dev` script (tsx, watching
-files), `build`, `start` and `typecheck` scripts, and a README. They depend on
+files), `build`, `start`, `typecheck` and `check` (`livets check`) scripts,
+and a README. They depend on
 the `@magnusbag/livets-*` release this package was built with.
 
 ## Options
