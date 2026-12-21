@@ -9,13 +9,15 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 
 ## Features
 
-- 🚀 **Real-time updates** - Live DOM updates over WebSockets
-- ⚡ **High performance** - Rust-powered HTML diffing and patching
-- 🎯 **TypeScript-first** - Full type safety and excellent DX
-- 🔄 **Intelligent diffing** - Minimal DOM updates with smart class change detection
-- 🌐 **Server-rendered** - SEO-friendly with progressive enhancement
-- 📦 **Lightweight client** - Minimal JavaScript footprint
-- 🎨 **Framework agnostic** - Works with any CSS framework (Tailwind, Bootstrap, etc.)
+- 🚀 **Real-time updates**: DOM patches over WebSockets, from user events, timers or pub/sub between users
+- ⚡ **High performance**: Rust tree differ and WebSocket broker ([benchmarks](bench/RESULTS.md))
+- 🎯 **TypeScript-first**: full type safety, `html` templates that escape by default
+- 🔒 **Secure by default**: signed join tokens, allowlisted event handlers, one connection per component
+- 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
+- 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
+- ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
+- ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
+- 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
 ## Quick Start
 
@@ -98,195 +100,57 @@ console.log('🚀 Simple counter running on http://localhost:3000');
 
 ## Architecture
 
-LiveTS uses a hybrid architecture combining the best of both worlds:
+- **TypeScript layer** (`@magnusbag/livets-core`): components, state, routing on Hono, the event queue per component, pub/sub and recovery.
+- **Rust core** (`@magnusbag/livets-rust-core`, napi-rs): the WebSocket broker, frame parsing, the HTML cache and the HTML tree differ.
+- **Client connector** (`@magnusbag/livets-client`): a small browser script that joins components, sends events and applies patches, plus hooks, navigation, loading states and uploads.
 
-- **TypeScript Layer** (`@magnusbag/livets-core`) - Component definitions, state management, routing
-- **Rust Core** (`@magnusbag/livets-rust-core`) - High-performance HTML diffing, WebSocket handling, state storage
-- **Client Connector** (`@magnusbag/livets-client`) - Lightweight browser client for DOM patching
-
-```mermaid
-graph TD
-    A[Browser] <-->|WebSocket| B[LiveTS Server]
-    B --> C[TypeScript Components]
-    B --> D[Rust Core Engine]
-    D --> E[HTML Diffing]
-    D --> F[State Management]
-    D --> G[Event Routing]
-    A --> H[Client Connector]
-    H --> I[DOM Patching]
-```
-
-## Event Flow Architecture
-
-LiveTS features a highly optimized event processing pipeline that minimizes overhead while maintaining developer productivity. Here's how an event flows from user interaction to DOM update:
-
-### High-Level Event Flow
+### How an event flows
 
 ```mermaid
 sequenceDiagram
-    participant User
-    participant Browser
-    participant Client as LiveTS Client
-    participant WS as WebSocket Broker (Rust)
-    participant Parser as Event Parser (Rust)
-    participant Cache as HTML Cache (Rust)
-    participant Server as TypeScript Server
-    participant Component as User Component
-    participant Differ as HTML Differ (Rust)
+    participant Browser as Browser + connector
+    participant Broker as WebSocket broker (Rust)
+    participant Server as LiveTSServer (TS)
+    participant Component as Your LiveView
+    participant Differ as Differ (Rust)
 
-    User->>Browser: Click button
-    Browser->>Client: DOM event captured
-    Client->>WS: Compact event message
-    Note over Client,WS: "e|abc123|increment||0|button"
-
-    WS->>Parser: Raw message
-    Parser->>Parser: Parse event format
-    Parser->>Cache: Get cached HTML
-
-    Note over Parser,Server: Only 1 FFI crossing!
-    Parser->>Server: Structured event data + old HTML
-    Server->>Component: component.handleEvent()
-    Component->>Component: Update state
-    Component->>Component: component._render()
-    Component->>Server: New HTML
-    Server->>Differ: Process response
-
-    Differ->>Cache: Update HTML cache
-    Differ->>Differ: Generate minimal diff
-    Differ->>WS: Compact patch message
-    WS->>Client: {"t":"p","c":"abc123","d":["t|sel1|newText"]}
-    Client->>Browser: Apply DOM patches
-    Browser->>User: Updated UI
+    Browser->>Broker: ["e", id, "increment", "", false, "button", 7]
+    Broker->>Server: frame (parsed in Rust)
+    Server->>Server: joined on this connection? allowlisted handler?
+    Server->>Component: handleEvent() on the component's queue
+    Component->>Server: render() → new HTML
+    Server->>Differ: diff(old HTML, new HTML)
+    Differ->>Server: ["p", id, [["t", "1.0", "1"]]]
+    Server->>Broker: patch frame + ref 7
+    Broker->>Browser: applies patches, clears loading state
 ```
 
-### Detailed Event Processing Steps
+Server-initiated updates (timers, pub/sub) take the same path from
+`render()` on, through the same per-component queue.
 
-#### 1. **Client-Side Event Capture**
+### Wire protocol (v2)
 
-```javascript
-// Ultra-lightweight event delegation
-document.addEventListener('click', e => {
-  const element = e.target.closest('[ts-on\\:click]');
-  if (element) {
-    const componentId = element.closest('[data-livets-id]').dataset.livetsId;
-    const eventName = element.getAttribute('ts-on:click');
+Every WebSocket frame is a JSON array. You only need this when debugging in the
+browser's network tab; `packages/core/src/protocol.ts` is the reference.
 
-    // Send compact event: ~30 bytes vs ~200 bytes (85% reduction)
-    ws.send(`"e|${componentId.slice(0, 8)}|${eventName}|${value}|${checked}|${tagName}"`);
-  }
-});
-```
+| Direction       | Frame                                         | Meaning                                             |
+| --------------- | --------------------------------------------- | --------------------------------------------------- |
+| client → server | `["j", id, token]`                            | join a rendered component (signed token)            |
+| client → server | `["e", id, event, value, checked, tag, ref?]` | DOM event; `ref` drives loading states              |
+| client → server | `["h", id, event, payload]`                   | event from a client hook                            |
+| client → server | `["l", id]`                                   | leave (navigated away)                              |
+| client → server | `["p"]`                                       | ping                                                |
+| server → client | `["p", id, patches, ref?]`                    | patches, with the ref of the event that caused them |
+| server → client | `["a", id, ref]`                              | event done, nothing to patch                        |
+| server → client | `["h", id, event, payload]`                   | push to client hooks                                |
+| server → client | `["n", {to, kind, replace?}]`                 | navigate (`live` or `full`)                         |
+| server → client | `["d", reconnectWindowMs]`                    | server draining: reconnect, no reload               |
+| server → client | `["r"]`                                       | reload (component unknown and not recoverable)      |
 
-#### 2. **Rust-Native Event Parsing** (Phase 1 Optimization)
-
-```rust
-// High-performance parsing entirely in Rust
-pub fn parse_message(&self, raw_message: &str) -> Result<ParsedEvent> {
-    if raw_message.starts_with("\"e|") {
-        self.parse_compact_event(raw_message)  // Ultra-fast splitting
-    } else {
-        self.parse_json_event(raw_message)     // Regex + fallback
-    }
-}
-```
-
-#### 3. **Rust HTML Cache Lookup** (Phase 2 Optimization)
-
-```rust
-// Get cached HTML without FFI crossing
-let old_html = self.component_cache
-    .get_html(&parsed_event.component_id)
-    .unwrap_or_else(|| String::new());
-```
-
-#### 4. **TypeScript Business Logic** (1 FFI Crossing - Essential)
-
-```typescript
-// The only data that crosses Rust ↔ Node.js boundary
-const component = this.activeComponents.get(component_id);
-await component.handleEvent(event_name, payload); // User business logic
-const newHtml = component._render(); // Generate new HTML
-```
-
-#### 5. **Rust HTML Diffing & Response** (No FFI)
-
-```rust
-// Update cache and generate response entirely in Rust
-self.component_cache.set_html(&component_id, new_html.clone());
-let patches = self.html_differ.diff(&old_html, &new_html)?;
-let message = self.build_compact_message(component_id, patches);
-```
-
-#### 6. **Client-Side DOM Patching**
-
-```javascript
-// Server sends ["p", componentId, [[op, target, ...args], ...]].
-// target is an element-child index path from the component root ("" = root, "0.3.1").
-applyPatches(componentId, patches);
-//   ["t", target, text]          set textContent
-//   ["a", target, attr, value]   set attribute (also syncs .value / .checked)
-//   ["r", target, attr]          remove attribute
-//   ["h", target, html]          set innerHTML
-//   ["e", target, html]          replace element
-//   ["i", parent, index, html]   insert child at index
-//   ["x", target]                remove element
-//   ["m", parent, from, to]      move child
-```
-
-### Performance Optimizations
-
-#### **Before Optimization (4 FFI Crossings)**
-
-```
-Event → Rust Broker → Node.js Parse → Rust Diff → Node.js Response → Rust Send
-```
-
-#### **After Optimization (1 FFI Crossing)**
-
-```
-Event → Rust Parse → Rust Cache → [TypeScript Logic] → Rust Diff → Response
-```
-
-#### **Message Size Optimization**
-
-- **Event Messages**: `"e|abc123|increment||0|button"` (~30 bytes vs ~200 bytes)
-- **Patch Messages**: `{"t":"p","c":"abc123","d":["t|sel1|text"]}` (~40 bytes vs ~150 bytes)
-- **Overall Reduction**: ~85% smaller messages
-
-#### **Processing Speed Improvements**
-
-- **Event Parsing**: ~50% faster (Rust vs Node.js JSON.parse)
-- **HTML Caching**: ~90% faster (Rust DashMap vs Node.js Map + serialization)
-- **DOM Diffing**: ~80% faster (Rust vs JavaScript)
-- **Overall**: ~75% reduction in event processing latency
-
-### Event Message Formats
-
-#### **Compact Event Format**
-
-```
-"e|shortId|eventName|value|checked|tagName"
-Examples:
-  "e|abc12345|increment||0|button"           # Button click
-  "e|xyz98765|input|hello world|1|input"     # Input change
-  "e|def67890|submit||0|form"                # Form submission
-```
-
-#### **Compact Patch Format**
-
-```json
-{
-  "t": "p", // type: patches
-  "c": "abc123", // component short ID
-  "d": [
-    // data: array of patches
-    "t|selector1|newText", // t=text, a=attribute, h=html, e=element
-    "a|selector2|class|new-class"
-  ]
-}
-```
-
-This optimized architecture achieves **near-optimal performance** while maintaining the simplicity and developer experience that makes LiveTS powerful for building real-time web applications.
+A patch is `[op, target, ...args]`, where `target` is the path of element-child
+indices from the component root (`""` is the root): `t` text, `a` set
+attribute, `r` remove attribute, `h` innerHTML, `e` replace element,
+`i` `[parent, index, html]` insert, `x` remove, `m` `[parent, from, to]` move.
 
 ## Key Concepts
 
@@ -997,9 +861,13 @@ described above. See `examples/counter/src/index.ts`.
 
 Check out the `examples/` directory for complete working examples:
 
-- **Counter** - Basic state management and events
-- **Counter fixtures** - `/fixtures/clock` (a timer-driven clock) and `/fixtures/chat?room=…&name=…` (pub/sub chat; open it in two browsers)
-- **Dashboard** (coming soon) - Complex UI with live data
+- **Counter** (`/`): basic state and events.
+- **Fixtures** used by the e2e suite, each a small working example:
+  - `/fixtures/clock`: a timer-driven clock; `/fixtures/chat?room=…&name=…`: pub/sub chat (open it in two browsers)
+  - `/fixtures/hooks`: a client hook drawing a widget inside `ts-update="ignore"`
+  - `/fixtures/nav-a` and `/fixtures/nav-b`: live navigation
+  - `/fixtures/slow` and `/fixtures/upload`: loading states and file uploads
+  - `/fixtures/restart`: recovery after a restart (see `e2e/restart.spec.ts`)
 
 ## Development
 
