@@ -1150,7 +1150,9 @@ export abstract class LiveView<
       this.clock.clear(handle);
     }
     this._timers.clear();
-    const presence = this._host?.presence;
+    // Read the host's presence only when needed: a child's host forwards it
+    // from its parent, which may never have been attached to a server
+    const presence = this._presenceTracks.size > 0 ? this._host?.presence : undefined;
     for (const entry of this._presenceTracks.values()) {
       if (entry.ref) presence?.untrack(entry.ref);
     }

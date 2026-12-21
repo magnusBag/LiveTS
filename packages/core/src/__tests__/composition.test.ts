@@ -148,7 +148,7 @@ test('events flow up through callback props; dropped children unmount', async ()
   const b = list.kid('b');
   const handle = b.tick(1000);
   assert.ok(handle);
-  assert.deepEqual(list._resourceCounts(), { timers: 1, subscriptions: 0 });
+  assert.deepEqual(list._resourceCounts(), { timers: 1, subscriptions: 0, presences: 0 });
 
   await list.handleEvent('@b:remove', {});
   assert.deepEqual(
@@ -161,7 +161,7 @@ test('events flow up through callback props; dropped children unmount', async ()
   assert.deepEqual(list.kids(), ['a']);
   assert.deepEqual(unmounted, ['b']);
   assert.equal(b.isMounted(), false);
-  assert.deepEqual(list._resourceCounts(), { timers: 0, subscriptions: 0 });
+  assert.deepEqual(list._resourceCounts(), { timers: 0, subscriptions: 0, presences: 0 });
 
   // Re-adding the id mounts a fresh instance
   list.set({
