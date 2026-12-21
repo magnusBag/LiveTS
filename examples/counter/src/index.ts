@@ -10,6 +10,7 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { ShopFixture, CartFixture, SharedCounterFixture } from './fixtures/store-components';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -83,6 +84,14 @@ app.get('/fixtures/upload/preview/:key', c => {
     'Content-Type': type,
     'X-Content-Type-Options': 'nosniff'
   });
+});
+
+// Shared stores (see e2e/stores.spec.ts): a session cart shown on two pages,
+// and a global counter every browser shares
+server.registerComponent('/fixtures/shop', ShopFixture, { title: 'Shop fixture' });
+server.registerComponent('/fixtures/cart', CartFixture, { title: 'Cart fixture' });
+server.registerComponent('/fixtures/shared-counter', SharedCounterFixture, {
+  title: 'Shared counter fixture'
 });
 
 // Start the Hono server

@@ -1,6 +1,6 @@
 # Design: shared stores
 
-Status: implemented in `packages/core/src/store.ts`.
+Status: implemented in `packages/core/src/store.ts`; user docs in the README's "Shared stores" section.
 
 ## Problem
 

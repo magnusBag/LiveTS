@@ -16,6 +16,7 @@ LiveTS is a modern framework for building real-time, server-rendered web applica
 - 🧩 **JS interop**: client hooks and `ts-update="ignore"` for charts, maps and pickers
 - 🧭 **Live navigation**: `ts-nav` links swap views over the open socket
 - ⏳ **Loading states and uploads**: `ts-loading`, `ts-disable-with`, streamed file uploads
+- 🛒 **Shared stores**: one value per browser session, user or app, shown by every component that uses it
 - ♻️ **Deploy-safe**: clients recover after restarts or on another node, with optional persisted state
 - 🎨 **Framework agnostic**: works with any CSS framework (Tailwind, Bootstrap, etc.)
 
@@ -404,6 +405,86 @@ Notes for several nodes:
 
 `server.getStats()` reports `timers` and `subscriptions` held by live
 components, which is handy for spotting leaks.
+
+### Shared stores
+
+A store is state that several components show: a cart in the header and on
+the cart page, a count everyone sees, feature flags. Define it once, `use` it
+in `mount()`, change it through its actions; every component that uses it
+re-renders, in every tab and on every node. Design notes:
+[docs/design/stores.md](docs/design/stores.md).
+
+```typescript
+import { defineStore, LiveView, Event, html, type StoreHandle } from '@magnusbag/livets-core';
+
+export const cart = defineStore('cart', {
+  scope: 'session', // 'session' | 'user' | 'global'
+  initial: { items: [] as string[] },
+  actions: {
+    // Pure and synchronous: return the new value, never mutate `state`
+    add: (state, sku: string) => ({ items: [...state.items, sku] }),
+    clear: () => ({ items: [] })
+  }
+});
+
+export class CartBadge extends LiveView {
+  private cart!: StoreHandle<typeof cart>;
+  mount() {
+    this.cart = this.use(cart); // the first render waits until it is loaded
+  }
+  render() {
+    return html`<a href="/cart">Cart (${this.cart.state.items.length})</a>
+      <button ts-on:click="add" value="apple">Add an apple</button>`;
+  }
+  @Event() add(e: any) {
+    this.cart.actions.add(e.target.value); // re-renders every component using this cart
+  }
+}
+```
+
+| Scope     | One value per                  | Identity                                                     |
+| --------- | ------------------------------ | ------------------------------------------------------------ |
+| `session` | browser session (all its tabs) | `livets_sid` cookie (`HttpOnly`, `SameSite=Lax`), set on use |
+| `user`    | user, across browsers          | your `resolveUser(c)` server option                          |
+| `global`  | the whole app                  | none                                                         |
+
+```typescript
+const server = new LiveTSServer({
+  app,
+  resolveUser: c => c.get('userId'), // from your auth middleware; undefined = anonymous
+  stateStore, // optional: store values survive restarts and are shared with new nodes
+  storeIdleMs: 30 * 60_000 // drop unused session/user values from memory (default 30 min)
+});
+
+// Global stores outside components, e.g. an admin route
+app.post('/admin/flags/beta', async c => {
+  (await server.store(flags)).actions.enable('beta');
+  return c.json({ ok: true });
+});
+```
+
+Rules:
+
+- **Actions are the only way to change a value.** `handle.actions.x(...)`
+  runs the reducer synchronously and throws if it throws (the value is then
+  unchanged). Do async work (database calls) in the event handler first.
+- **Values are JSON**, deep-frozen. They are round-tripped through JSON when
+  set, so every node holds the same thing.
+- **`use()` in `mount()`.** `use` of a `user` store on a page rendered without
+  a user throws.
+- **Only keyed hashes of the session id and user id** reach the page (in the
+  join token, so a recovered component finds its stores after a restart) or
+  the StateStore.
+- **Several nodes: last writer wins.** A change applies at once on its node,
+  is written to the `stateStore` and published as the whole value with a
+  version. Every node keeps the highest `(version, node)`, so all nodes
+  converge. Two actions that run on *different* nodes at the same moment
+  can lose one of them; actions on one node never do. Keep values that must
+  not lose updates (money, stock) in a database.
+- **Cleanup.** A component releases its stores on unmount. A session or user
+  value nobody on the node uses is dropped after `storeIdleMs` (re-read from
+  the `stateStore` on next use, or back to `initial` without one). Global
+  values stay. `server.getStats().stores` counts values in memory.
 
 ### Client hooks (JS interop)
 
