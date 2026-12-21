@@ -311,7 +311,6 @@ async fn handle_connection(
             incoming = read.next() => match incoming {
                 Some(Ok(msg)) => {
                     last_seen = Instant::now();
-                    let _ = connections.update_ping(&connection_id);
                     match msg {
                         Message::Text(data) => sink(BrokerEvent::Message {
                             connection_id: connection_id.clone(),

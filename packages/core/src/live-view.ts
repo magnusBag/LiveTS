@@ -10,9 +10,7 @@ import type {
   EventPayload,
   ComponentProps,
   EventHandler,
-  PubSubHandler,
   LiveViewMetadata,
-  PubSubMessage,
   ComponentId
 } from './types';
 
@@ -31,7 +29,6 @@ export abstract class LiveView {
   protected props: ComponentProps;
   protected metadata: LiveViewMetadata;
   protected eventHandlers: Map<string, EventHandler> = new Map();
-  protected subscriptions: Map<string, PubSubHandler> = new Map();
   private joinToken?: string;
 
   constructor(props: ComponentProps = {}) {
@@ -40,8 +37,7 @@ export abstract class LiveView {
     this.props = props;
     this.metadata = {
       componentId: this.componentId,
-      mounted: false,
-      subscriptions: new Set()
+      mounted: false
     };
   }
 
@@ -49,7 +45,7 @@ export abstract class LiveView {
 
   /**
    * Called when the component is first mounted
-   * Use this to initialize state and set up subscriptions
+   * Use this to initialize state
    */
   abstract mount(): void | Promise<void>;
 
@@ -69,22 +65,18 @@ export abstract class LiveView {
 
   /**
    * Called when the component is being unmounted
-   * Use this to clean up subscriptions and resources
+   * Use this to clean up timers and other resources
    */
   unmount?(): void | Promise<void>;
 
   // ===== State Management =====
 
   /**
-   * Updates the component state and triggers a re-render
+   * Updates the component state. The server re-renders and sends patches
+   * after each client event is handled.
    */
   protected setState(updates: Partial<LiveViewState>): void {
     this.state = { ...this.state, ...updates };
-
-    // Trigger re-render if mounted
-    if (this.metadata.mounted) {
-      this.scheduleRerender();
-    }
 
     // Call updated lifecycle hook if it exists (only once mounted)
     if (this.metadata.mounted && this.updated) {
@@ -191,53 +183,6 @@ export abstract class LiveView {
     this.eventHandlers.delete(event);
   }
 
-  // ===== Pub/Sub Messaging =====
-
-  /**
-   * Subscribes to a pub/sub channel
-   */
-  protected subscribe(channel: string, handler: PubSubHandler): void {
-    this.subscriptions.set(channel, handler);
-    this.metadata.subscriptions.add(channel);
-
-    // TODO: Register with the Rust core engine
-    console.log(`Component ${this.componentId} subscribed to channel: ${channel}`);
-  }
-
-  /**
-   * Unsubscribes from a pub/sub channel
-   */
-  protected unsubscribe(channel: string): void {
-    this.subscriptions.delete(channel);
-    this.metadata.subscriptions.delete(channel);
-
-    // TODO: Unregister with the Rust core engine
-    console.log(`Component ${this.componentId} unsubscribed from channel: ${channel}`);
-  }
-
-  /**
-   * Broadcasts a message to a pub/sub channel
-   */
-  protected broadcast(channel: string, data: any): void {
-    // TODO: Send through the Rust core engine
-    console.log(`Component ${this.componentId} broadcasting to channel ${channel}:`, data);
-  }
-
-  /**
-   * Handles incoming pub/sub messages
-   */
-  handlePubSubMessage(message: PubSubMessage): void {
-    const handler = this.subscriptions.get(message.channel);
-    if (handler) {
-      Promise.resolve(handler(message.data)).catch(error => {
-        console.error(
-          `Error handling pub/sub message for channel ${message.channel} on component ${this.componentId}:`,
-          error
-        );
-      });
-    }
-  }
-
   // ===== Component Lifecycle Management =====
 
   /**
@@ -266,11 +211,6 @@ export abstract class LiveView {
     }
 
     try {
-      // Clean up subscriptions
-      for (const channel of this.metadata.subscriptions) {
-        this.unsubscribe(channel);
-      }
-
       // Call unmount lifecycle hook if it exists
       if (this.unmount) {
         await Promise.resolve(this.unmount());
@@ -329,14 +269,6 @@ export abstract class LiveView {
    */
   _setJoinToken(token: string): void {
     this.joinToken = token;
-  }
-
-  /**
-   * Schedules a re-render (internal use)
-   */
-  private scheduleRerender(): void {
-    // TODO: Communicate with the Rust core to trigger a re-render
-    console.log(`Scheduling re-render for component ${this.componentId}`);
   }
 
   /**

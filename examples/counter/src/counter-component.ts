@@ -24,11 +24,6 @@ export class CounterComponent extends LiveView {
       step: 1
     });
 
-    // Subscribe to pub/sub events (example)
-    this.subscribe('counter-updates', data => {
-      console.log('Received counter update:', data);
-    });
-
     console.log('Counter component mounted');
   }
 

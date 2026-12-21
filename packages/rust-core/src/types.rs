@@ -1,26 +1,12 @@
 //! Type definitions for the LiveTS core engine
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// Unique identifier for a WebSocket connection
 pub type ConnectionId = String;
 
 /// Unique identifier for a component instance
 pub type ComponentId = String;
-
-/// Unique identifier for a pub/sub channel
-pub type ChannelId = String;
-
-/// Client event sent from the browser
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientEvent {
-    pub event_type: String,
-    pub event_name: String,
-    pub component_id: String,
-    pub payload: serde_json::Value,
-    pub target: Option<EventTarget>,
-}
 
 /// A decoded client→server WebSocket frame (wire protocol v2).
 ///
@@ -54,15 +40,6 @@ pub struct CachedComponent {
     pub component_id: String,
     pub current_html: String,
     pub last_updated: u64,
-}
-
-/// Information about the DOM element that triggered the event
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EventTarget {
-    pub tag_name: String,
-    pub attributes: HashMap<String, String>,
-    pub value: Option<String>,
-    pub checked: Option<bool>,
 }
 
 /// DOM patch operation for updating the client-side DOM.
@@ -132,11 +109,6 @@ impl DomPatch {
             DomPatch::MoveChild { parent, from, to } => json!(["m", parent, from, to]),
         }
     }
-
-    /// Encodes a list of patches as a protocol v2 JSON array of patch arrays.
-    pub fn list_to_wire(patches: &[DomPatch]) -> serde_json::Value {
-        serde_json::Value::Array(patches.iter().map(DomPatch::to_wire).collect())
-    }
 }
 
 /// Builds a server→client patch frame: `["p", componentId, [patch, ...]]`.
@@ -145,47 +117,17 @@ pub fn patch_frame(component_id: &str, patches: &[DomPatch]) -> String {
     serde_json::json!(["p", component_id, wire]).to_string()
 }
 
-/// WebSocket message types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum WebSocketMessage {
-    Patches {
-        patches: Vec<DomPatch>,
-    },
-    Event {
-        event: ClientEvent,
-    },
-    PubSub {
-        channel: String,
-        data: serde_json::Value,
-    },
-    Ping,
-    Pong,
-}
-
 /// Error types for the LiveTS engine
 #[derive(thiserror::Error, Debug)]
 pub enum LiveTSError {
     #[error("Connection not found: {0}")]
     ConnectionNotFound(String),
 
-    #[error("Component not found: {0}")]
-    ComponentNotFound(String),
-
     #[error("WebSocket error: {0}")]
     WebSocketError(String),
 
     #[error("HTML parsing error: {0}")]
     HtmlParsingError(String),
-
-    #[error("Serialization error: {0}")]
-    SerializationError(String),
-
-    #[error("Event routing error: {0}")]
-    EventRoutingError(String),
-
-    #[error("PubSub error: {0}")]
-    PubSubError(String),
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),

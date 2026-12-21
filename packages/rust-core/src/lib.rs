@@ -1,10 +1,9 @@
 //! LiveTS Core - High-performance Rust engine for real-time web applications
 //!
 //! This module provides the core functionality for LiveTS, including:
-//! - WebSocket connection management
-//! - HTML diffing and patching
-//! - Event routing and handling
-//! - Pub/Sub messaging system
+//! - WebSocket connection management (the broker)
+//! - HTML diffing and patch-frame generation
+//! - Client frame parsing
 
 #![deny(clippy::all)]
 
@@ -14,19 +13,14 @@ mod broker;
 mod cache;
 mod connection;
 mod differ;
-mod events;
 mod parser;
-mod pubsub;
 mod types;
 
-pub use broker::{BrokerConfig, BrokerEvent, BrokerServer};
-pub use cache::ComponentCache;
-pub use connection::ConnectionManager;
-pub use differ::HtmlDiffer;
-pub use events::EventRouter;
-pub use parser::EventParser;
-pub use pubsub::PubSubSystem;
-pub use types::*;
+use broker::{BrokerConfig, BrokerEvent, BrokerServer};
+use cache::ComponentCache;
+use differ::HtmlDiffer;
+use parser::EventParser;
+use types::*;
 
 use dashmap::DashMap;
 use napi::bindgen_prelude::AsyncTask;
@@ -372,30 +366,6 @@ impl LiveTSWebSocketBroker {
     pub fn send_to_connection(&self, connection_id: String, message: String) -> napi::Result<()> {
         self.connections
             .send_to_connection(&connection_id, &message)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))
-    }
-
-    /// Register a component to a connection (for targeted broadcasts)
-    #[napi]
-    pub fn register_component(
-        &self,
-        component_id: String,
-        connection_id: String,
-    ) -> napi::Result<()> {
-        self.connections
-            .register_component(component_id, connection_id)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))
-    }
-
-    /// Unregister a component from a connection
-    #[napi]
-    pub fn unregister_component(
-        &self,
-        component_id: String,
-        connection_id: String,
-    ) -> napi::Result<()> {
-        self.connections
-            .unregister_component(&component_id, &connection_id)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 }

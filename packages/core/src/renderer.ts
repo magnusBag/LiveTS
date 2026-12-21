@@ -33,51 +33,36 @@ export class ComponentRenderer {
     options?: RenderOptions
   ): Promise<string> {
     const componentHtml = await this.renderToString(ComponentClass, props);
-    return this.wrapInLayout(componentHtml, options);
+    return renderLayout(componentHtml, options);
   }
+}
 
-  /**
-   * Hydrates a component for client-side interactivity
-   */
-  static async hydrateComponent<T extends LiveView>(
-    component: T,
-    connection_id: string
-  ): Promise<void> {
-    if (!component.isMounted()) {
-      await component._mount();
-    }
+/**
+ * Wraps rendered component HTML in a full HTML page that loads the LiveTS
+ * connector. Every user-supplied value is escaped. `inlineScript` (trusted,
+ * framework-generated) is placed before the connector script.
+ */
+export function renderLayout(html: string, options?: RenderOptions, inlineScript = ''): string {
+  const title = options?.title ?? 'LiveTS App';
+  const meta = options?.meta ?? {};
+  const scripts = options?.scripts ?? [];
+  const styles = options?.styles ?? [];
 
-    // Associate component with connection
-    // TODO: Register with Rust core engine
-    console.log(
-      `Hydrating component ${component.getComponentId()} with connection ${connection_id}`
-    );
-  }
+  const metaTags = Object.entries(meta)
+    .map(
+      ([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`
+    )
+    .join('\n    ');
 
-  /**
-   * Wraps HTML content in a full page layout
-   */
-  private static wrapInLayout(html: string, options?: RenderOptions): string {
-    const title = options?.title ?? 'LiveTS App';
-    const meta = options?.meta ?? {};
-    const scripts = options?.scripts ?? [];
-    const styles = options?.styles ?? [];
+  const styleTags = styles
+    .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
+    .join('\n    ');
 
-    const metaTags = Object.entries(meta)
-      .map(
-        ([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`
-      )
-      .join('\n    ');
+  const scriptTags = scripts
+    .map(src => `<script src="${escapeHtml(src)}"></script>`)
+    .join('\n    ');
 
-    const styleTags = styles
-      .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
-      .join('\n    ');
-
-    const scriptTags = scripts
-      .map(src => `<script src="${escapeHtml(src)}"></script>`)
-      .join('\n    ');
-
-    return `<!DOCTYPE html>
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -91,9 +76,9 @@ export class ComponentRenderer {
         ${html}
     </div>
 
+    ${inlineScript}
     <script src="/livets/connector.js"></script>
     ${scriptTags}
 </body>
 </html>`;
-  }
 }

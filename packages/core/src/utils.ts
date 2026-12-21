@@ -223,23 +223,6 @@ export function deepMerge<T extends Record<string, any>>(target: T, source: Part
 }
 
 /**
- * Validates that a string is a valid CSS selector
- */
-export function isValidSelector(selector: string): boolean {
-  if (typeof document === 'undefined') {
-    // Server-side: basic validation
-    return selector.length > 0 && !selector.includes('<');
-  }
-
-  try {
-    document.querySelector(selector);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Extracts data attributes from an element
  */
 export function extractDataAttributes(attributes: Record<string, string>): Record<string, any> {
@@ -284,24 +267,4 @@ export function isBrowser(): boolean {
  */
 export function isServer(): boolean {
   return !isBrowser();
-}
-
-/**
- * Calculates size savings from using compact format
- */
-export function calculateSavings(
-  verbose: any[],
-  compact: string[]
-): {
-  verboseSize: number;
-  compactSize: number;
-  savings: number;
-  percentage: number;
-} {
-  const verboseSize = JSON.stringify(verbose).length;
-  const compactSize = compact.length;
-  const savings = verboseSize - compactSize;
-  const percentage = Math.round((savings / verboseSize) * 100);
-
-  return { verboseSize, compactSize, savings, percentage };
 }

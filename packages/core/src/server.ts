@@ -5,7 +5,7 @@
 import { Hono } from 'hono';
 import { readFileSync } from 'fs';
 import { LiveView } from './live-view';
-import { escapeHtml } from './utils';
+import { renderLayout } from './renderer';
 import { createJoinToken, generateServerSecret, verifyJoinToken } from './join-token';
 import type { ServerOptions, ComponentProps, RenderOptions, EventPayload } from './types';
 import { parseClientFrame, encodePatchFrame, RELOAD_FRAME, type ClientFrame } from './protocol';
@@ -37,9 +37,9 @@ export class LiveTSServer {
   // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
   private componentHtmlCache: Map<string, string> = new Map();
   private rustEngine?: LiveTsEngine;
-  // Rust WS broker and mapping of connection->components
+  // Rust WS broker
   private rustBroker?: LiveTsWebSocketBroker;
-  private brokerConnComponents: Map<string, Set<string>> = new Map();
+  private connectionComponents: Map<string, Set<string>> = new Map();
   // componentId -> connectionId that joined it (with a valid join token)
   private componentConnection: Map<string, string> = new Map();
   // componentId -> timer that reaps it if it isn't (re)joined in time
@@ -170,7 +170,7 @@ export class LiveTSServer {
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
     this.componentConnection.clear();
-    this.brokerConnComponents.clear();
+    this.connectionComponents.clear();
     this.eventQueues.clear();
   }
 
@@ -203,19 +203,12 @@ export class LiveTSServer {
 
     this.clearReap(componentId);
     this.componentConnection.set(componentId, connectionId);
-    let set = this.brokerConnComponents.get(connectionId);
+    let set = this.connectionComponents.get(connectionId);
     if (!set) {
       set = new Set();
-      this.brokerConnComponents.set(connectionId, set);
+      this.connectionComponents.set(connectionId, set);
     }
-    if (!set.has(componentId)) {
-      set.add(componentId);
-      try {
-        this.rustBroker?.registerComponent(componentId, connectionId);
-      } catch {
-        // best effort: the broker/cache may already have dropped it
-      }
-    }
+    set.add(componentId);
     return true;
   }
 
@@ -493,12 +486,7 @@ export class LiveTSServer {
     const connectionId = this.componentConnection.get(componentId);
     if (connectionId !== undefined) {
       this.componentConnection.delete(componentId);
-      this.brokerConnComponents.get(connectionId)?.delete(componentId);
-      try {
-        this.rustBroker?.unregisterComponent(componentId, connectionId);
-      } catch {
-        // best effort: the broker/cache may already have dropped it
-      }
+      this.connectionComponents.get(connectionId)?.delete(componentId);
     }
 
     if (component) {
@@ -515,15 +503,10 @@ export class LiveTSServer {
    * reconnectGraceMs unless a reconnecting client joins them again.
    */
   private handleConnectionClosed(connectionId: string): void {
-    const set = this.brokerConnComponents.get(connectionId);
-    this.brokerConnComponents.delete(connectionId);
+    const set = this.connectionComponents.get(connectionId);
+    this.connectionComponents.delete(connectionId);
     if (!set) return;
     for (const componentId of set) {
-      try {
-        this.rustBroker?.unregisterComponent(componentId, connectionId);
-      } catch {
-        // best effort: the broker/cache may already have dropped it
-      }
       if (this.componentConnection.get(componentId) !== connectionId) continue;
       this.componentConnection.delete(componentId);
       if (this.reconnectGraceMs > 0) {
@@ -571,49 +554,11 @@ export class LiveTSServer {
 
   // Injects page layout with optional WS URL override when using Rust broker
   private wrapInLayout(html: string, options?: RenderOptions): string {
-    const title = options?.title ?? 'LiveTS App';
-    const meta = options?.meta ?? {};
-    const scripts = options?.scripts ?? [];
-    const styles = options?.styles ?? [];
-
-    const metaTags = Object.entries(meta)
-      .map(
-        ([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`
-      )
-      .join('\n    ');
-
-    const styleTags = styles
-      .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
-      .join('\n    ');
-
-    const scriptTags = scripts
-      .map(src => `<script src="${escapeHtml(src)}"></script>`)
-      .join('\n    ');
-
     // If broker is active, inject a global override for the client to use
     const wsOverrideScript = this.rustBroker
       ? `<script>window.LIVETS_WS_URL = ${this.getBrokerWsUrl()};</script>`
       : '';
-
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${escapeHtml(title)}</title>
-    ${metaTags}
-    ${styleTags}
-</head>
-<body>
-    <div data-livets-root>
-        ${html}
-    </div>
-
-    ${wsOverrideScript}
-    <script src="/livets/connector.js"></script>
-    ${scriptTags}
-</body>
-</html>`;
+    return renderLayout(html, options, wsOverrideScript);
   }
 
   /**

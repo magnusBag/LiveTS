@@ -80,8 +80,4 @@ export declare class LiveTsWebSocketBroker {
    * (in which case the slow connection is closed).
    */
   sendToConnection(connectionId: string, message: string): void
-  /** Register a component to a connection (for targeted broadcasts) */
-  registerComponent(componentId: string, connectionId: string): void
-  /** Unregister a component from a connection */
-  unregisterComponent(componentId: string, connectionId: string): void
 }

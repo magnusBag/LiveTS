@@ -1045,8 +1045,8 @@ mod tests {
             },
         ];
         assert_eq!(
-            DomPatch::list_to_wire(&patches).to_string(),
-            r#"[["t","0","a\"b"],["i","",3,"<li>x</li>"],["m","1",4,0],["x","0.1"]]"#
+            crate::types::patch_frame("c1", &patches),
+            r#"["p","c1",[["t","0","a\"b"],["i","",3,"<li>x</li>"],["m","1",4,0],["x","0.1"]]]"#
         );
     }
 

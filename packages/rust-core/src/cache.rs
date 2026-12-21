@@ -52,11 +52,6 @@ impl ComponentCache {
             .map(|entry| entry.current_html.clone())
     }
 
-    /// Check if component exists in cache
-    pub fn has_component(&self, component_id: &str) -> bool {
-        self.html_cache.contains_key(component_id)
-    }
-
     /// Remove component from cache
     pub fn remove_component(&self, component_id: &str) -> Option<CachedComponent> {
         self.html_cache.remove(component_id).map(|(_, v)| v)
@@ -67,13 +62,7 @@ impl ComponentCache {
         CacheStats {
             size: self.html_cache.len(),
             max_size: self.max_size,
-            hit_ratio: 0.0, // TODO: Implement hit tracking
         }
-    }
-
-    /// Clear all cached components
-    pub fn clear(&self) {
-        self.html_cache.clear();
     }
 
     /// Evict oldest cache entries to maintain size limit
@@ -94,47 +83,6 @@ impl ComponentCache {
             self.html_cache.remove(&key);
         }
     }
-
-    /// Update component's last access time
-    pub fn touch_component(&self, component_id: &str) {
-        if let Some(mut entry) = self.html_cache.get_mut(component_id) {
-            entry.last_updated = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-        }
-    }
-
-    /// Get components that haven't been accessed for a given time (in milliseconds)
-    pub fn get_stale_components(&self, max_age_ms: u64) -> Vec<String> {
-        let current_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        self.html_cache
-            .iter()
-            .filter_map(|entry| {
-                if current_time - entry.last_updated > max_age_ms {
-                    Some(entry.component_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Clean up stale components
-    pub fn cleanup_stale(&self, max_age_ms: u64) -> usize {
-        let stale_components = self.get_stale_components(max_age_ms);
-        let count = stale_components.len();
-
-        for component_id in stale_components {
-            self.html_cache.remove(&component_id);
-        }
-
-        count
-    }
 }
 
 /// Cache performance statistics
@@ -142,7 +90,6 @@ impl ComponentCache {
 pub struct CacheStats {
     pub size: usize,
     pub max_size: usize,
-    pub hit_ratio: f64,
 }
 
 impl Default for ComponentCache {
@@ -166,14 +113,12 @@ mod tests {
             Some("<div>Hello</div>".to_string())
         );
 
-        // Test has_component
-        assert!(cache.has_component("comp1"));
-        assert!(!cache.has_component("comp2"));
+        assert_eq!(cache.get_html("comp2"), None);
 
         // Test remove
         let removed = cache.remove_component("comp1");
         assert!(removed.is_some());
-        assert!(!cache.has_component("comp1"));
+        assert_eq!(cache.get_html("comp1"), None);
     }
 
     #[test]
@@ -201,20 +146,5 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.size, 2);
         assert_eq!(stats.max_size, 10);
-    }
-
-    #[test]
-    fn test_stale_cleanup() {
-        let cache = ComponentCache::new(10);
-        cache.set_html("comp1", "<div>1</div>".to_string());
-
-        // Manually set old timestamp to simulate stale component
-        if let Some(mut entry) = cache.html_cache.get_mut("comp1") {
-            entry.last_updated = 0; // Very old timestamp
-        }
-
-        let cleaned = cache.cleanup_stale(1000); // Components older than 1 second
-        assert_eq!(cleaned, 1);
-        assert!(!cache.has_component("comp1"));
     }
 }
