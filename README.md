@@ -631,7 +631,7 @@ The rules:
   parent). `ts-hook` pushes and `allowUpload` belong to the root. A
   `LiveComponent` can't be registered as a route.
 
-A full example is `examples/counter/src/todo-app.ts` (route `/todos`).
+A full example is `examples/counter/src/todo-app.ts` (route `/todo-app`).
 
 ### Server-initiated updates
 
