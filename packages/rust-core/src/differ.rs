@@ -20,10 +20,12 @@ impl HtmlDiffer {
             return Ok(patches);
         }
 
-        // Strategy 2: Fallback to full replacement if no intelligent diff found
+        // Strategy 2: Fallback to full replacement if no intelligent diff found.
+        // An empty selector targets the component root ([data-livets-id=componentId]);
+        // the rendered HTML includes that root element, so replace it (outerHTML).
         if old_html.trim() != new_html.trim() {
-            patches.push(DomPatch::ReplaceInnerHtml {
-                selector: "[data-livets-root]".to_string(),
+            patches.push(DomPatch::ReplaceElement {
+                selector: String::new(),
                 html: new_html.to_string(),
             });
         }
@@ -305,42 +307,6 @@ impl HtmlDiffer {
             }
             _ => patch, // Keep other patches as-is
         }
-    }
-
-    /// Converts a DomPatch directly to ultra-compact string format
-    /// Format: "op|selector|data"
-    /// Operations: t=UpdateText, a=SetAttribute, r=RemoveAttribute, h=ReplaceInnerHtml, e=ReplaceElement
-    fn patch_to_compact(&self, patch: DomPatch) -> String {
-        match patch {
-            DomPatch::UpdateText { selector, text } => {
-                let compact_selector = self.optimize_selector(selector);
-                format!("t|{}|{}", compact_selector, text)
-            }
-            DomPatch::SetAttribute { selector, attr, value } => {
-                let compact_selector = self.optimize_selector(selector);
-                format!("a|{}|{}|{}", compact_selector, attr, value)
-            }
-            DomPatch::RemoveAttribute { selector, attr } => {
-                let compact_selector = self.optimize_selector(selector);
-                format!("r|{}|{}", compact_selector, attr)
-            }
-            DomPatch::ReplaceInnerHtml { selector, html } => {
-                let compact_selector = self.optimize_selector(selector);
-                format!("h|{}|{}", compact_selector, html)
-            }
-            DomPatch::ReplaceElement { selector, html } => {
-                let compact_selector = self.optimize_selector(selector);
-                format!("e|{}|{}", compact_selector, html)
-            }
-            _ => String::new(), // Fallback for unknown patch types
-        }
-    }
-
-    /// Converts a vector of DomPatches to compact string format
-    pub fn patches_to_compact(&self, patches: Vec<DomPatch>) -> Vec<String> {
-        patches.into_iter()
-            .map(|patch| self.patch_to_compact(patch))
-            .collect()
     }
 
     /// Convert full CSS selector to compact format for WebSocket transmission
