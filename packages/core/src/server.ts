@@ -20,6 +20,8 @@ import type { LiveTsEngine, LiveTsWebSocketBroker } from '@magnusbag/livets-rust
 let LiveTSEngine: typeof LiveTsEngine | null;
 let LiveTSWebSocketBroker: typeof LiveTsWebSocketBroker | null;
 try {
+  // Optional native module: loaded with require so a missing binary is not fatal
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const rustCore = require('@magnusbag/livets-rust-core');
   LiveTSEngine = rustCore.LiveTsEngine; // Note: lowercase 's' in generated binding
   LiveTSWebSocketBroker = rustCore.LiveTsWebSocketBroker;
@@ -193,7 +195,9 @@ export class LiveTSServer {
     const boundTo = this.componentConnection.get(componentId);
     if (boundTo !== undefined && boundTo !== connectionId) {
       // Already driven by another live connection
-      console.warn(`Rejected join for component ${componentId}: already joined by another connection`);
+      console.warn(
+        `Rejected join for component ${componentId}: already joined by another connection`
+      );
       return false;
     }
 
@@ -208,7 +212,9 @@ export class LiveTSServer {
       set.add(componentId);
       try {
         this.rustBroker?.registerComponent(componentId, connectionId);
-      } catch {}
+      } catch {
+        // best effort: the broker/cache may already have dropped it
+      }
     }
     return true;
   }
@@ -318,7 +324,9 @@ export class LiveTSServer {
       allowedOrigins: this.getBrokerAllowedOrigins()
     });
     this.wsPort = boundPort;
-    console.log(`🦀 Rust WebSocket broker listening on ws://${this.host}:${boundPort}${LiveTSServer.WS_PATH}`);
+    console.log(
+      `🦀 Rust WebSocket broker listening on ws://${this.host}:${boundPort}${LiveTSServer.WS_PATH}`
+    );
   }
 
   private static readonly WS_PATH = '/livets-ws';
@@ -478,7 +486,9 @@ export class LiveTSServer {
     this.eventQueues.delete(componentId);
     try {
       this.deleteCachedHtml(componentId);
-    } catch {}
+    } catch {
+      // best effort: the broker/cache may already have dropped it
+    }
 
     const connectionId = this.componentConnection.get(componentId);
     if (connectionId !== undefined) {
@@ -486,7 +496,9 @@ export class LiveTSServer {
       this.brokerConnComponents.get(connectionId)?.delete(componentId);
       try {
         this.rustBroker?.unregisterComponent(componentId, connectionId);
-      } catch {}
+      } catch {
+        // best effort: the broker/cache may already have dropped it
+      }
     }
 
     if (component) {
@@ -509,7 +521,9 @@ export class LiveTSServer {
     for (const componentId of set) {
       try {
         this.rustBroker?.unregisterComponent(componentId, connectionId);
-      } catch {}
+      } catch {
+        // best effort: the broker/cache may already have dropped it
+      }
       if (this.componentConnection.get(componentId) !== connectionId) continue;
       this.componentConnection.delete(componentId);
       if (this.reconnectGraceMs > 0) {
@@ -563,7 +577,9 @@ export class LiveTSServer {
     const styles = options?.styles ?? [];
 
     const metaTags = Object.entries(meta)
-      .map(([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`)
+      .map(
+        ([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`
+      )
       .join('\n    ');
 
     const styleTags = styles

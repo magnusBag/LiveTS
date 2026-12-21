@@ -19,7 +19,11 @@ export function createJoinToken(secret: string | Buffer, componentId: string): s
     .digest('base64url');
 }
 
-export function verifyJoinToken(secret: string | Buffer, componentId: string, token: unknown): boolean {
+export function verifyJoinToken(
+  secret: string | Buffer,
+  componentId: string,
+  token: unknown
+): boolean {
   if (typeof token !== 'string' || typeof componentId !== 'string') {
     return false;
   }

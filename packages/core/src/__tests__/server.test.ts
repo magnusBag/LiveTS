@@ -14,6 +14,7 @@ class Counter extends LiveView {
   unmounted = false;
   mount() {
     this.setState({ count: 0 });
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
     lastInstance = this;
   }
   render() {
@@ -48,7 +49,10 @@ function makeServer(opts: { joinTimeoutMs?: number; reconnectGraceMs?: number } 
   const server = new LiveTSServer({ app, port: nextPort, ...opts });
   nextPort += 2;
   servers.push(server);
-  server.registerComponent('/', Counter, { title: '</title><script>x</script>', meta: { 'a"': 'b"<' } });
+  server.registerComponent('/', Counter, {
+    title: '</title><script>x</script>',
+    meta: { 'a"': 'b"<' }
+  });
   return { app, server };
 }
 
@@ -66,7 +70,10 @@ async function render(app: Hono, query = '') {
 
 test('?id= query is ignored; id is a server UUID; layout is escaped; no CORS', async () => {
   const { app } = makeServer();
-  const { res, html, id } = await render(app, '?id=' + encodeURIComponent('x"><script>alert(1)</script>'));
+  const { res, html, id } = await render(
+    app,
+    '?id=' + encodeURIComponent('x"><script>alert(1)</script>')
+  );
   assert.match(id, /^[0-9a-f-]{36}$/);
   assert.ok(!html.includes('<script>alert(1)'));
   assert.ok(!html.includes('<script>x</script>'));

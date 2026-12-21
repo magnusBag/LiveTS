@@ -29,11 +29,14 @@ pub use pubsub::PubSubSystem;
 pub use types::*;
 
 use dashmap::DashMap;
+use napi::bindgen_prelude::AsyncTask;
+use napi::{
+    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
+    Env, JsFunction, Result as NapiResult,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use napi::bindgen_prelude::AsyncTask;
-use napi::{Env, JsFunction, Result as NapiResult, threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode}};
 
 /// The main LiveTS engine that coordinates all core functionality
 #[napi]
@@ -68,8 +71,8 @@ impl LiveTSEngine {
             .diff(&old_html, &new_html)
             .map_err(|e| napi::Error::from_reason(e.to_string()))?;
 
-        let serialized = serde_json::to_string(&patches)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        let serialized =
+            serde_json::to_string(&patches).map_err(|e| napi::Error::from_reason(e.to_string()))?;
 
         Ok(serialized)
     }
@@ -122,7 +125,9 @@ impl LiveTSEngine {
     /// Remove component from cache
     #[napi]
     pub fn remove_component_cache(&self, component_id: String) -> bool {
-        self.component_cache.remove_component(&component_id).is_some()
+        self.component_cache
+            .remove_component(&component_id)
+            .is_some()
     }
 
     /// Get cache statistics
@@ -289,9 +294,16 @@ impl LiveTSWebSocketBroker {
     /// (default "/livets-ws"). Fails (instead of crashing) if the port is in use.
     /// Returns the bound port (useful with port 0).
     #[napi]
-    pub fn listen(&mut self, host: String, port: u16, options: Option<BrokerOptions>) -> napi::Result<u32> {
+    pub fn listen(
+        &mut self,
+        host: String,
+        port: u16,
+        options: Option<BrokerOptions>,
+    ) -> napi::Result<u32> {
         if self.server.is_some() {
-            return Err(napi::Error::from_reason("WebSocket broker is already listening"));
+            return Err(napi::Error::from_reason(
+                "WebSocket broker is already listening",
+            ));
         }
         let config = options.unwrap_or_default().into_config()?;
         let addr = if host.contains(':') && !host.starts_with('[') {
@@ -318,8 +330,18 @@ impl LiveTSWebSocketBroker {
 
         let server = self
             .rt
-            .block_on(BrokerServer::bind(&addr, config, self.connections.clone(), sink))
-            .map_err(|e| napi::Error::from_reason(format!("Failed to bind WebSocket broker on {}: {}", addr, e)))?;
+            .block_on(BrokerServer::bind(
+                &addr,
+                config,
+                self.connections.clone(),
+                sink,
+            ))
+            .map_err(|e| {
+                napi::Error::from_reason(format!(
+                    "Failed to bind WebSocket broker on {}: {}",
+                    addr, e
+                ))
+            })?;
         let bound_port = server.local_addr().port();
         self.server = Some(Arc::new(server));
         Ok(bound_port.into())
@@ -355,7 +377,11 @@ impl LiveTSWebSocketBroker {
 
     /// Register a component to a connection (for targeted broadcasts)
     #[napi]
-    pub fn register_component(&self, component_id: String, connection_id: String) -> napi::Result<()> {
+    pub fn register_component(
+        &self,
+        component_id: String,
+        connection_id: String,
+    ) -> napi::Result<()> {
         self.connections
             .register_component(component_id, connection_id)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
@@ -363,7 +389,11 @@ impl LiveTSWebSocketBroker {
 
     /// Unregister a component from a connection
     #[napi]
-    pub fn unregister_component(&self, component_id: String, connection_id: String) -> napi::Result<()> {
+    pub fn unregister_component(
+        &self,
+        component_id: String,
+        connection_id: String,
+    ) -> napi::Result<()> {
         self.connections
             .unregister_component(&component_id, &connection_id)
             .map_err(|e| napi::Error::from_reason(e.to_string()))

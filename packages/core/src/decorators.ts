@@ -37,7 +37,9 @@ export function getDecoratedEventMethod(instance: object, eventName: string): st
 
 function assertValidEventName(name: string, what: string): void {
   if (typeof name !== 'string' || name.length === 0 || name.startsWith('_')) {
-    throw new Error(`@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_')`);
+    throw new Error(
+      `@Event: invalid ${what} '${String(name)}' (must be non-empty and not start with '_')`
+    );
   }
 }
 
@@ -92,7 +94,7 @@ export function Event(eventName?: string): any {
  * Decorator for marking methods as lifecycle hooks
  */
 export function Lifecycle(hook: 'mount' | 'updated' | 'unmount') {
-  return function(target: any, propertyKey: string, descriptor: PropertyDescriptor) {
+  return function (target: any, propertyKey: string, _descriptor: PropertyDescriptor) {
     // Validate that the method name matches the hook
     if (propertyKey !== hook) {
       throw new Error(`Lifecycle decorator '${hook}' can only be used on method '${hook}'`);
@@ -104,7 +106,7 @@ export function Lifecycle(hook: 'mount' | 'updated' | 'unmount') {
  * Decorator for component state properties
  */
 export function State() {
-  return function(target: any, propertyKey: string) {
+  return function (target: any, propertyKey: string) {
     // Store state property metadata
     if (!target._stateProperties) {
       target._stateProperties = new Set();
@@ -117,7 +119,7 @@ export function State() {
  * Decorator for computed properties
  */
 export function Computed() {
-  return function(target: any, propertyKey: string, descriptor: PropertyDescriptor) {
+  return function (target: any, propertyKey: string, _descriptor: PropertyDescriptor) {
     // Mark as computed property
     if (!target._computedProperties) {
       target._computedProperties = new Set();

@@ -79,7 +79,6 @@ export abstract class LiveView {
    * Updates the component state and triggers a re-render
    */
   protected setState(updates: Partial<LiveViewState>): void {
-    const previousState = { ...this.state };
     this.state = { ...this.state, ...updates };
 
     // Trigger re-render if mounted
@@ -220,12 +219,6 @@ export abstract class LiveView {
    * Broadcasts a message to a pub/sub channel
    */
   protected broadcast(channel: string, data: any): void {
-    const message: PubSubMessage = {
-      channel,
-      data,
-      timestamp: Date.now()
-    };
-
     // TODO: Send through the Rust core engine
     console.log(`Component ${this.componentId} broadcasting to channel ${channel}:`, data);
   }

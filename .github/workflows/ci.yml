@@ -1,11 +1,6 @@
 name: CI
 
 # Single CI workflow (the former test.yml is folded in as the `e2e` job).
-#
-# Steps marked `continue-on-error: true` + TODO are known to fail on main today
-# because of pre-existing issues in library source that parallel branches are
-# fixing. They still run and show as failed (orange) in the job log and in the
-# summary; they just don't block the merge. Remove the flag once they're green.
 
 on:
   push:
@@ -45,31 +40,19 @@ jobs:
 
       - name: ESLint (packages)
         id: eslint_packages
-        # TODO(lint): 15 pre-existing errors in packages/core/src (no-empty,
-        # no-unused-vars, prefer-const, no-var-requires, no-prototype-builtins).
-        # Those files are being rewritten on other branches; make blocking after merge.
-        continue-on-error: true
         run: npm run lint:ts:packages
 
       - name: Prettier
         id: prettier
-        # TODO(format): packages/core/src/decorators.ts is not prettier-formatted.
-        continue-on-error: true
         run: npm run format:check
 
       - name: cargo fmt --check
         id: rustfmt
-        # TODO(format): rust-core is not rustfmt-formatted (6 files). Run
-        # `cargo fmt` once the Rust branches have landed, then make blocking.
-        continue-on-error: true
         working-directory: packages/rust-core
         run: cargo fmt --check
 
       - name: cargo clippy -D warnings
         id: clippy
-        # TODO(lint): 13 clippy errors in rust-core today (regex in loop,
-        # or_insert_with default, needless borrow, derivable impl, ...).
-        continue-on-error: true
         working-directory: packages/rust-core
         run: cargo clippy --all-targets -- -D warnings
 
@@ -82,10 +65,10 @@ jobs:
             echo "| Check | Result | Blocking |"
             echo "|---|---|---|"
             echo "| ESLint (examples) | $(icon '${{ steps.eslint_examples.outcome }}') ${{ steps.eslint_examples.outcome }} | yes |"
-            echo "| ESLint (packages) | $(icon '${{ steps.eslint_packages.outcome }}') ${{ steps.eslint_packages.outcome }} | no (TODO) |"
-            echo "| Prettier | $(icon '${{ steps.prettier.outcome }}') ${{ steps.prettier.outcome }} | no (TODO) |"
-            echo "| cargo fmt | $(icon '${{ steps.rustfmt.outcome }}') ${{ steps.rustfmt.outcome }} | no (TODO) |"
-            echo "| cargo clippy | $(icon '${{ steps.clippy.outcome }}') ${{ steps.clippy.outcome }} | no (TODO) |"
+            echo "| ESLint (packages) | $(icon '${{ steps.eslint_packages.outcome }}') ${{ steps.eslint_packages.outcome }} | yes |"
+            echo "| Prettier | $(icon '${{ steps.prettier.outcome }}') ${{ steps.prettier.outcome }} | yes |"
+            echo "| cargo fmt | $(icon '${{ steps.rustfmt.outcome }}') ${{ steps.rustfmt.outcome }} | yes |"
+            echo "| cargo clippy | $(icon '${{ steps.clippy.outcome }}') ${{ steps.clippy.outcome }} | yes |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   test:

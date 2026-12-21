@@ -34,7 +34,9 @@ const str = (value: unknown): string => (value == null ? '' : String(value));
 
 export type PatchHandler = (root: Element, target: Element, args: any[]) => void;
 
-function isFormField(el: Element): el is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
+function isFormField(
+  el: Element
+): el is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
@@ -51,7 +53,12 @@ function syncValue(el: Element, next: string, previous: string): void {
   el.value = next;
 }
 
-function syncProperty(el: Element, attr: string, value: string | null, previous: string | null): void {
+function syncProperty(
+  el: Element,
+  attr: string,
+  value: string | null,
+  previous: string | null
+): void {
   if (attr === 'value') {
     syncValue(el, value ?? '', previous ?? '');
   } else if (attr === 'checked' && el.tagName === 'INPUT') {

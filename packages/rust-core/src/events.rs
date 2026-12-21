@@ -46,10 +46,10 @@ impl EventRouter {
                 component_id,
                 event.payload
             );
-            
+
             // TODO: Implement actual event handler invocation
             // This will require calling back into the Node.js/TypeScript layer
-            
+
             Ok(())
         } else {
             Err(LiveTSError::ComponentNotFound(component_id.clone()))
@@ -71,20 +71,24 @@ impl EventRouter {
         // Basic validation
         if event.component_id.is_empty() {
             return Err(LiveTSError::EventRoutingError(
-                "Component ID cannot be empty".to_string()
+                "Component ID cannot be empty".to_string(),
             ));
         }
 
         if event.event_name.is_empty() {
             return Err(LiveTSError::EventRoutingError(
-                "Event name cannot be empty".to_string()
+                "Event name cannot be empty".to_string(),
             ));
         }
 
         // Validate event name format (should not contain special characters)
-        if !event.event_name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+        if !event
+            .event_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
             return Err(LiveTSError::EventRoutingError(
-                "Event name contains invalid characters".to_string()
+                "Event name contains invalid characters".to_string(),
             ));
         }
 
@@ -94,13 +98,13 @@ impl EventRouter {
     /// Processes a batch of events
     pub async fn process_event_batch(&self, events: Vec<ClientEvent>) -> Result<Vec<Result<()>>> {
         let mut results = Vec::new();
-        
+
         for event in events {
             let component_id = event.component_id.clone();
             let result = self.route_event(&component_id, event).await;
             results.push(result);
         }
-        
+
         Ok(results)
     }
 
@@ -132,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn test_event_validation() {
         let router = EventRouter::new();
-        
+
         let valid_event = ClientEvent {
             event_type: "click".to_string(),
             event_name: "increment".to_string(),
@@ -140,9 +144,9 @@ mod tests {
             payload: json!({}),
             target: None,
         };
-        
+
         assert!(router.validate_event(&valid_event).is_ok());
-        
+
         let invalid_event = ClientEvent {
             event_type: "click".to_string(),
             event_name: "".to_string(),
@@ -150,14 +154,14 @@ mod tests {
             payload: json!({}),
             target: None,
         };
-        
+
         assert!(router.validate_event(&invalid_event).is_err());
     }
 
     #[tokio::test]
     async fn test_route_event_without_handler() {
         let router = EventRouter::new();
-        
+
         let event = ClientEvent {
             event_type: "click".to_string(),
             event_name: "increment".to_string(),
@@ -165,7 +169,7 @@ mod tests {
             payload: json!({}),
             target: None,
         };
-        
+
         let result = router.route_event(&"nonexistent".to_string(), event).await;
         assert!(result.is_err());
     }

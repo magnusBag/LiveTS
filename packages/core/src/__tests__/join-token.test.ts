@@ -13,7 +13,10 @@ test('verifyJoinToken rejects bad tokens', () => {
   const token = createJoinToken(secret, 'abc');
   assert.equal(verifyJoinToken(secret, 'abd', token), false, 'other component');
   assert.equal(verifyJoinToken(generateServerSecret(), 'abc', token), false, 'other secret');
-  assert.equal(verifyJoinToken(secret, 'abc', token.slice(0, -1) + (token.endsWith('A') ? 'B' : 'A')), false);
+  assert.equal(
+    verifyJoinToken(secret, 'abc', token.slice(0, -1) + (token.endsWith('A') ? 'B' : 'A')),
+    false
+  );
   assert.equal(verifyJoinToken(secret, 'abc', ''), false);
   assert.equal(verifyJoinToken(secret, 'abc', token + 'x'), false);
   assert.equal(verifyJoinToken(secret, 'abc', undefined), false);

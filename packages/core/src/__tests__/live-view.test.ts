@@ -105,6 +105,8 @@ test('static events list works but still refuses reserved names', async () => {
 test('@Event refuses underscore names and static methods', () => {
   assert.throws(() => Event()({}, '_secret', {} as PropertyDescriptor));
   assert.throws(() => Event('_x')({}, 'ok', {} as PropertyDescriptor));
+  // A plain function stands in for a class constructor (static method target)
+  // eslint-disable-next-line prefer-arrow-callback
   assert.throws(() => Event()(function () {}, 'staticMethod', {} as PropertyDescriptor));
 });
 

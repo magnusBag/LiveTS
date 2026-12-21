@@ -23,7 +23,11 @@ impl PubSubSystem {
     }
 
     /// Subscribes a component to a channel
-    pub async fn subscribe(&mut self, channel: &ChannelId, component_id: &ComponentId) -> Result<()> {
+    pub async fn subscribe(
+        &mut self,
+        channel: &ChannelId,
+        component_id: &ComponentId,
+    ) -> Result<()> {
         // Add component to channel subscribers
         self.subscribers
             .entry(channel.clone())
@@ -42,12 +46,20 @@ impl PubSubSystem {
             self.channels.insert(channel.clone(), tx);
         }
 
-        tracing::debug!("Component {} subscribed to channel {}", component_id, channel);
+        tracing::debug!(
+            "Component {} subscribed to channel {}",
+            component_id,
+            channel
+        );
         Ok(())
     }
 
     /// Unsubscribes a component from a channel
-    pub async fn unsubscribe(&mut self, channel: &ChannelId, component_id: &ComponentId) -> Result<()> {
+    pub async fn unsubscribe(
+        &mut self,
+        channel: &ChannelId,
+        component_id: &ComponentId,
+    ) -> Result<()> {
         // Remove component from channel subscribers
         if let Some(mut subscribers) = self.subscribers.get_mut(channel) {
             subscribers.remove(component_id);
@@ -71,7 +83,11 @@ impl PubSubSystem {
             }
         }
 
-        tracing::debug!("Component {} unsubscribed from channel {}", component_id, channel);
+        tracing::debug!(
+            "Component {} unsubscribed from channel {}",
+            component_id,
+            channel
+        );
         Ok(())
     }
 
@@ -113,7 +129,10 @@ impl PubSubSystem {
                 }
             }
         } else {
-            tracing::warn!("Attempted to broadcast to non-existent channel: {}", channel);
+            tracing::warn!(
+                "Attempted to broadcast to non-existent channel: {}",
+                channel
+            );
         }
 
         Ok(())
@@ -139,7 +158,11 @@ impl PubSubSystem {
     pub fn get_stats(&self) -> PubSubStats {
         PubSubStats {
             total_channels: self.channels.len(),
-            total_subscriptions: self.component_channels.iter().map(|entry| entry.value().len()).sum(),
+            total_subscriptions: self
+                .component_channels
+                .iter()
+                .map(|entry| entry.value().len())
+                .sum(),
             active_components: self.component_channels.len(),
         }
     }
@@ -192,7 +215,10 @@ mod tests {
         assert!(pubsub.is_subscribed(&channel, &component));
 
         // Broadcast
-        pubsub.broadcast(&channel, "test message".to_string()).await.unwrap();
+        pubsub
+            .broadcast(&channel, "test message".to_string())
+            .await
+            .unwrap();
 
         // Check stats
         let stats = pubsub.get_stats();
@@ -221,8 +247,14 @@ mod tests {
         let component = "test-component".to_string();
 
         // Subscribe to multiple channels
-        pubsub.subscribe(&"channel1".to_string(), &component).await.unwrap();
-        pubsub.subscribe(&"channel2".to_string(), &component).await.unwrap();
+        pubsub
+            .subscribe(&"channel1".to_string(), &component)
+            .await
+            .unwrap();
+        pubsub
+            .subscribe(&"channel2".to_string(), &component)
+            .await
+            .unwrap();
 
         // Unsubscribe from all
         pubsub.unsubscribe_all(&component).await.unwrap();

@@ -64,7 +64,9 @@ export class ComponentRenderer {
     const styles = options?.styles ?? [];
 
     const metaTags = Object.entries(meta)
-      .map(([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`)
+      .map(
+        ([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`
+      )
       .join('\n    ');
 
     const styleTags = styles

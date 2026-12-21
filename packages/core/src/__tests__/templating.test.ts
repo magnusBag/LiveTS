@@ -6,7 +6,10 @@ const s = (value: unknown): string => String(value);
 
 describe('escapeHtml', () => {
   test('escapes all five special characters', () => {
-    assert.equal(escapeHtml(`<a href="x" title='y'>&</a>`), '&lt;a href=&quot;x&quot; title=&#039;y&#039;&gt;&amp;&lt;/a&gt;');
+    assert.equal(
+      escapeHtml(`<a href="x" title='y'>&</a>`),
+      '&lt;a href=&quot;x&quot; title=&#039;y&#039;&gt;&amp;&lt;/a&gt;'
+    );
   });
 
   test('accepts non-strings safely', () => {
@@ -21,7 +24,10 @@ describe('escapeHtml', () => {
 
 describe('html', () => {
   test('escapes interpolated strings', () => {
-    assert.equal(s(html`<p>${'<script>alert(1)</script>'}</p>`), '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>');
+    assert.equal(
+      s(html`<p>${'<script>alert(1)</script>'}</p>`),
+      '<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>'
+    );
   });
 
   test('escapes quotes in attribute context', () => {
@@ -61,7 +67,10 @@ describe('html', () => {
   });
 
   test('arrays are flattened recursively and items follow the same rules', () => {
-    assert.equal(s(html`${['<', [html`<i></i>`, [0, null, false, raw('<br>')]]]}`), '&lt;<i></i>0<br>');
+    assert.equal(
+      s(html`${['<', [html`<i></i>`, [0, null, false, raw('<br>')]]]}`),
+      '&lt;<i></i>0<br>'
+    );
     assert.equal(s(html`${[]}`), '');
   });
 
@@ -97,7 +106,10 @@ describe('string compatibility (how LiveView/_render and server.ts consume rende
     assert.equal(typeof replaced, 'string');
     assert.equal(replaced, '<div data-livets-id="c1" class="a">x</div>');
     // replace with a function callback
-    const withSel = out.replace(/<([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)>/g, (_m, tag, attrs) => `<${tag} data-ts-sel="h.0"${attrs}>`);
+    const withSel = out.replace(
+      /<([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)>/g,
+      (_m, tag, attrs) => `<${tag} data-ts-sel="h.0"${attrs}>`
+    );
     assert.equal(withSel, '<div data-ts-sel="h.0" class="a">x</div>');
   });
 
@@ -123,6 +135,16 @@ describe('classNames', () => {
   });
 
   test('strings, arrays and falsy values', () => {
-    assert.equal(classNames('btn', { active: true, off: false }, [false && 'x', 'lg', ['nested']], null, undefined, ''), 'btn active lg nested');
+    assert.equal(
+      classNames(
+        'btn',
+        { active: true, off: false },
+        [false && 'x', 'lg', ['nested']],
+        null,
+        undefined,
+        ''
+      ),
+      'btn active lg nested'
+    );
   });
 });

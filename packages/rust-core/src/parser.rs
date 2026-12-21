@@ -170,7 +170,11 @@ mod tests {
             r#"["j","",""]"#,
         ];
         for frame in invalid {
-            assert!(parser.parse_frame(frame).is_err(), "should reject {}", frame);
+            assert!(
+                parser.parse_frame(frame).is_err(),
+                "should reject {}",
+                frame
+            );
         }
     }
 
