@@ -6,7 +6,7 @@
  */
 
 export { LiveView } from './live-view';
-export type { TimerHandle, LiveViewHost, LiveViewClock } from './live-view';
+export type { TimerHandle, LiveViewMember, LiveViewHost, LiveViewClock } from './live-view';
 export * from './pubsub';
 export { LiveTSServer } from './server';
 export { ComponentRenderer } from './renderer';

@@ -8,6 +8,9 @@ import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { LiveView, type LiveViewHost } from './live-view';
+
+// Any component, whatever its State/Props type parameters
+type AnyLiveView = LiveView<any, any>;
 import { InMemoryPubSub, type PubSubAdapter, type PubSubHandler, type Unsubscribe } from './pubsub';
 import { renderLayout } from './renderer';
 import {
@@ -71,14 +74,14 @@ const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
 
-type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
+type ComponentClass = (new (props?: ComponentProps) => AnyLiveView) & { persist?: boolean };
 
 type RustEngineInstance = NonNullable<ReturnType<typeof createRustEngine>>;
 type RustBrokerInstance = InstanceType<NonNullable<typeof RustBroker>>;
 
 export class LiveTSServer {
   private components: Map<string, ComponentClass> = new Map();
-  private activeComponents: Map<string, LiveView> = new Map();
+  private activeComponents: Map<string, AnyLiveView> = new Map();
   // HTML snapshots for diffing; only used when the Rust engine (and its cache) is absent
   private componentHtmlCache: Map<string, string> = new Map();
   private rustEngine?: RustEngineInstance;
@@ -254,15 +257,16 @@ export class LiveTSServer {
   /**
    * Registers a LiveView component with a simple path-based route
    */
-  registerComponent<T extends LiveView>(
+  registerComponent<T extends AnyLiveView>(
     path: string,
-    ComponentClass: new (props?: ComponentProps) => T,
+    // Props are built from the query string, so the constructor's props type is not checked here
+    ComponentClass: new (props: never) => T,
     options?: RenderOptions
   ): void {
-    this.registerSimpleComponent(path, ComponentClass, options);
+    this.registerSimpleComponent(path, ComponentClass as unknown as ComponentClass, options);
   }
 
-  private registerSimpleComponent<T extends LiveView>(
+  private registerSimpleComponent<T extends AnyLiveView>(
     path: string,
     ComponentClass: new (props?: ComponentProps) => T,
     options?: RenderOptions
@@ -559,7 +563,7 @@ export class LiveTSServer {
   }
 
   /** Wires `LiveView.pushEvent()` of a component to this server. */
-  private attachHookPushSink(component: LiveView): void {
+  private attachHookPushSink(component: AnyLiveView): void {
     const componentId = component.getComponentId();
     component._setHookPushSink((name, payload) => this.pushHookEvent(componentId, name, payload));
   }
@@ -954,7 +958,10 @@ export class LiveTSServer {
     return true;
   }
 
-  private async restoreState(component: LiveView, ComponentClass: ComponentClass): Promise<void> {
+  private async restoreState(
+    component: AnyLiveView,
+    ComponentClass: ComponentClass
+  ): Promise<void> {
     if (!this.stateStore || ComponentClass.persist !== true) return;
     const key = STATE_KEY_PREFIX + component.getComponentId();
     let saved: string | undefined;
@@ -982,7 +989,7 @@ export class LiveTSServer {
   }
 
   /** Saves an opt-in component's state; writes per component stay in order. */
-  private persistState(component: LiveView): Promise<void> {
+  private persistState(component: AnyLiveView): Promise<void> {
     const store = this.stateStore;
     const ComponentClass = component.constructor as ComponentClass;
     if (!store || ComponentClass.persist !== true) return Promise.resolve();
@@ -1428,7 +1435,7 @@ export class LiveTSServer {
   }
 
   /** Sends a navigation the component requested (navigate/redirect), after its patches. */
-  private flushNavigation(connectionId: string, component: LiveView): void {
+  private flushNavigation(connectionId: string, component: AnyLiveView): void {
     const nav = component._takeNavigation();
     if (nav) this.send(connectionId, encodeNavigateFrame(nav));
   }
@@ -1592,7 +1599,7 @@ export class LiveTSServer {
     }
   }
 
-  private renderAndPush(connectionId: string, componentId: string, component: LiveView): void {
+  private renderAndPush(connectionId: string, componentId: string, component: AnyLiveView): void {
     const oldHtml = this.getCachedHtml(componentId) ?? component._render();
     const newHtml = component._render();
     this.setCachedHtml(componentId, newHtml);

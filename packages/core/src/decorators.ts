@@ -38,6 +38,36 @@ export function getDecoratedEventMethod(instance: object, eventName: string): st
 }
 
 /**
+ * The client-facing event name `@Event` registered for `methodName` (the
+ * method name itself, or the `@Event('alias')` alias), walking the prototype
+ * chain. Returns undefined if the method is not decorated.
+ */
+export function getDecoratedEventName(instance: object, methodName: string): string | undefined {
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    const map = EVENT_REGISTRY.get(proto);
+    if (map) {
+      for (const [eventName, method] of map) {
+        if (method === methodName) return eventName;
+      }
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return undefined;
+}
+
+/** Method names decorated with `@Event` on `instance`'s class chain (for error messages). */
+export function getDecoratedEventMethods(instance: object): string[] {
+  const methods = new Set<string>();
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    for (const method of EVENT_REGISTRY.get(proto)?.values() ?? []) methods.add(method);
+    proto = Object.getPrototypeOf(proto);
+  }
+  return [...methods];
+}
+
+/**
  * Every event name declared with `@Event` on `instance`'s class and its
  * superclasses (for error messages that list the valid handlers).
  */
@@ -61,11 +91,18 @@ function assertValidEventName(name: string, what: string): void {
 }
 
 /**
- * Marks a method as callable from the client.
+ * Marks a method as callable from the client. This is the one way to declare
+ * an event handler; bind it in a template with `this.handler`:
  *
- * Only methods decorated with `@Event`, listed in a static `events` array, or
- * registered with `this.on()` can be invoked by `ts-on:*` attributes. Any other
- * method (including lifecycle and LiveView base-class methods) is rejected.
+ * ```ts
+ * @Event() increment() { ... }
+ * render() { return html`<button ts-on:click=${this.handler('increment')}>+</button>`; }
+ * ```
+ *
+ * Only decorated methods can be invoked by `ts-on:*` attributes or client
+ * hooks' `pushEvent`. Any other method (including lifecycle and LiveView
+ * base-class methods) is rejected. (The older static `events` array and
+ * `this.on()` still work but are deprecated.)
  *
  * @param eventName client-facing event name; defaults to the method name.
  *

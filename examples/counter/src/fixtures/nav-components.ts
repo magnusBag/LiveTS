@@ -16,7 +16,7 @@ interface NavState {
   count: number;
 }
 
-abstract class NavFixture extends LiveView {
+abstract class NavFixture extends LiveView<NavState> {
   protected state: NavState = { count: 0 };
 
   mount(): void {
@@ -39,11 +39,11 @@ export class NavAFixture extends NavFixture {
     return html`<div id="nav-a">
       <h1>Nav A</h1>
       <p>Count: <span id="nav-count">${this.state.count}</span></p>
-      <button id="nav-increment" ts-on:click="increment">+1</button>
+      <button id="nav-increment" ts-on:click=${this.handler('increment')}>+1</button>
       <a id="to-b" href="/fixtures/nav-b" ts-nav>Go to B</a>
       <a id="to-b-plain" href="/fixtures/nav-b">Go to B (plain link)</a>
-      <button id="navigate-b" ts-on:click="goToB">Navigate to B</button>
-      <button id="redirect-b" ts-on:click="redirectToB">Redirect to B</button>
+      <button id="navigate-b" ts-on:click=${this.handler('goToB')}>Navigate to B</button>
+      <button id="redirect-b" ts-on:click=${this.handler('redirectToB')}>Redirect to B</button>
     </div>`;
   }
 
@@ -64,7 +64,7 @@ export class NavBFixture extends NavFixture {
     return html`<div id="nav-b">
       <h1>Nav B</h1>
       <p>Count: <span id="nav-count">${this.state.count}</span></p>
-      <button id="nav-increment" ts-on:click="increment">+1</button>
+      <button id="nav-increment" ts-on:click=${this.handler('increment')}>+1</button>
       <a id="to-a" href="/fixtures/nav-a" ts-nav>Back to A</a>
     </div>`;
   }
