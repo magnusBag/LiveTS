@@ -321,6 +321,43 @@ export class MyComponent extends LiveView<MyState> {
 }
 ```
 
+### Templates
+
+`render()` returns HTML built with the `html` tagged template. Interpolated values are escaped by default:
+
+```typescript
+import { html, raw, classNames } from '@magnusbag/livets-core';
+
+render(): string {
+  const { todos, isAdmin, title } = this.state;
+  return html`
+    <section class="${classNames('todos', { empty: todos.length === 0 })}">
+      <h2 title="${title}">${title}</h2>
+      <ul>
+        ${todos.map(t => html`<li>${t.text}</li>`)}
+      </ul>
+      ${isAdmin && html`<button ts-on:click="clear">Clear</button>`}
+      ${raw(trustedMarkup)}
+    </section>
+  `;
+}
+```
+
+Interpolation rules:
+
+| Value | Renders as |
+| --- | --- |
+| string, number (incl. `0`), other objects | stringified and HTML-escaped (`& < > " '`) |
+| nested `html` template result or `raw(...)` | inserted as-is |
+| array | each item rendered by these rules, joined with `''` |
+| `null`, `undefined`, `false`, `true` | `''` (so ``${cond && html`...`}`` works) |
+
+Escaping makes values safe in text and quoted attributes. It does not make them safe inside `<script>`/`<style>`, unquoted attributes or URL attributes such as `href` (`javascript:` URLs are not filtered). Only pass HTML you control to `raw()`.
+
+`html` returns an `Html` value: typed as a branded `string`, but at runtime a `String` object (`SafeHtml`) so nested templates can be recognised. It works with string methods, template literals and concatenation; use `String(value)` if you need a primitive (for `typeof` or `===` checks). `isSafeHtml(value)` tells you whether a value is trusted HTML. `escapeHtml(value)` is exported for manual use.
+
+`classNames` accepts strings, `{ className: condition }` objects and nested arrays, and skips falsy values.
+
 ### State Management
 
 - Components manage their own state with `setState()`
@@ -391,7 +428,8 @@ npm run build
 ### Running tests
 
 ```bash
-npm test
+npm test                          # Rust tests
+cd packages/core && npm test      # TypeScript tests (node:test via tsx)
 ```
 
 ### Running examples
