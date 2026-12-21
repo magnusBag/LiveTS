@@ -2,7 +2,8 @@
  * Development error overlay (`dev` defaults to NODE_ENV !== 'production', and
  * the example runs without NODE_ENV). A handler that throws, or a `ts-on:`
  * name with no allowlisted handler, shows a dismissible overlay with the
- * component, event and message, and the event's loading state still clears.
+ * error code, component, event, message, fix and valid options, and the
+ * event's loading state still clears.
  */
 
 import { test, expect } from '@playwright/test';
@@ -22,7 +23,7 @@ test.describe('dev error overlay (/fixtures/faulty)', () => {
 
     const box = page.locator(overlay);
     await expect(box).toBeVisible();
-    await expect(box).toContainText('Error in event handler');
+    await expect(box).toContainText('LTS0002 Error in event handler');
     await expect(box).toContainText("FaultyFixture · event 'boom'");
     await expect(box).toContainText('Faulty fixture handler failed on purpose');
     await expect(box.locator('pre')).toContainText('faulty-component');
@@ -46,6 +47,12 @@ test.describe('dev error overlay (/fixtures/faulty)', () => {
     await expect(box).toContainText('Event has no handler');
     await expect(box).toContainText("FaultyFixture has no event handler 'notDeclared'");
     await expect(box).toContainText('@Event()');
+    await expect(box).toContainText('LTS0001 Event has no handler');
+    await expect(box).toContainText('Valid handlers on FaultyFixture: boom, increment.');
+    await expect(box.locator('a', { hasText: 'Docs' })).toHaveAttribute(
+      'href',
+      /errors\.md#lts0001$/
+    );
     await expect(page.locator('#faulty-count')).toHaveText('0');
   });
 });

@@ -92,6 +92,14 @@ export interface ServerOptions {
    * Default: `process.env.NODE_ENV !== 'production'`.
    */
   dev?: boolean;
+  /**
+   * Development only: also append every coded error and warning as one JSON
+   * object per line to this file, so tools and coding agents can read them
+   * without a browser. Relative paths resolve against the working directory.
+   * `false` turns it off. Ignored when `dev` is false.
+   * Default: `.livets/errors.jsonl`.
+   */
+  errorLog?: string | false;
 }
 
 export interface DrainOptions {

@@ -4,7 +4,14 @@
 
 import { randomUUID } from 'crypto';
 import { escapeHtml } from './utils';
-import { getDecoratedEventMethod } from './decorators';
+import { getDecoratedEventMethod, getDecoratedEventNames } from './decorators';
+import {
+  defaultErrorReporter,
+  didYouMean,
+  LiveTSError,
+  type ErrorReport,
+  type ErrorReporter
+} from './errors';
 import { singleRootTagEnd } from './root-shape';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import {
@@ -54,6 +61,10 @@ export interface LiveViewHost {
   /** Schedules a re-render + patch push for a component (batched, queued). */
   requestRender(componentId: string): void;
   readonly pubsub: PubSubAdapter;
+  /** Where the component reports coded errors (server log, JSONL log in dev). */
+  readonly reporter?: ErrorReporter;
+  /** Dev-only: inspects each render (look-alike attribute warnings). */
+  inspectRender?(component: LiveView, html: string): void;
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
@@ -131,7 +142,11 @@ export abstract class LiveView {
     // Call updated lifecycle hook if it exists (only once mounted)
     if (this.metadata.mounted && this.updated) {
       Promise.resolve(this.updated()).catch(error => {
-        console.error(`Error in updated lifecycle for component ${this.componentId}:`, error);
+        this._report({
+          code: 'LTS0008',
+          message: `${this._className()}.updated() threw: ${errorMessage(error)}`,
+          error
+        });
       });
     }
   }
@@ -162,10 +177,7 @@ export abstract class LiveView {
   handleEvent(event: string, payload: EventPayload): void | Promise<void> {
     const invoke = this.resolveEventHandler(event);
     if (!invoke) {
-      console.warn(
-        `Rejected event '${String(event).slice(0, MAX_EVENT_NAME_LENGTH)}' on ${this.constructor.name} (${this.componentId}): not a declared event handler. ` +
-          'Declare it with @Event(), static events, or this.on().'
-      );
+      this._report(this._unknownEventReport(event));
       return;
     }
     return invoke(payload);
@@ -176,6 +188,53 @@ export abstract class LiveView {
    */
   canHandleEvent(event: string): boolean {
     return this.resolveEventHandler(event) !== undefined;
+  }
+
+  /**
+   * Every event name this component would accept: `this.on()` handlers,
+   * `@Event()` methods and `static events` (internal; for error messages).
+   */
+  _allowedEventNames(): string[] {
+    const names = new Set<string>(this.eventHandlers.keys());
+    for (const name of getDecoratedEventNames(this)) names.add(name);
+    const staticEvents = (this.constructor as { events?: unknown }).events;
+    if (Array.isArray(staticEvents)) {
+      for (const name of staticEvents) if (typeof name === 'string') names.add(name);
+    }
+    return [...names].filter(name => this.canHandleEvent(name));
+  }
+
+  /** LTS0001 report for an event with no allowlisted handler (internal). */
+  _unknownEventReport(event: string): ErrorReport {
+    const name = this._className();
+    const shown = String(event).slice(0, MAX_EVENT_NAME_LENGTH);
+    const handlers = this._allowedEventNames();
+    return {
+      code: 'LTS0001',
+      message: `${name} has no event handler '${shown}'; the event was ignored.`,
+      event: shown,
+      fix:
+        `Declare it on ${name}: decorate the method with @Event(), add '${shown}' to ` +
+        `static events, or register it with this.on('${shown}', handler) in mount(). ` +
+        'If it is a typo, fix the ts-on: attribute in render().',
+      options: handlers,
+      optionsLabel: `Valid handlers on ${name}`,
+      didYouMean: didYouMean(shown, handlers)
+    };
+  }
+
+  /** Reports a coded error with this component's class and id (internal). */
+  _report(report: ErrorReport): void {
+    (this._host?.reporter ?? defaultErrorReporter).report({
+      component: this._className(),
+      componentId: this.componentId,
+      ...report
+    });
+  }
+
+  /** The component's class name, for messages (internal). */
+  _className(): string {
+    return this.constructor?.name || 'LiveView';
   }
 
   private resolveEventHandler(
@@ -285,9 +344,12 @@ export abstract class LiveView {
 
   private queueNavigation(to: string, kind: NavigateFrame['kind'], replace?: boolean): void {
     if (!isNavigationTarget(to, kind === 'full')) {
-      throw new Error(
-        `Invalid ${kind === 'live' ? 'navigate' : 'redirect'} target ${JSON.stringify(String(to).slice(0, 200))}`
-      );
+      throw new LiveTSError({
+        code: 'LTS0016',
+        message: `${this._className()}.${kind === 'live' ? 'navigate' : 'redirect'}() got an invalid target ${JSON.stringify(String(to).slice(0, 200))}.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
     this.pendingNavigation = replace ? { to, kind, replace: true } : { to, kind };
     // Outside an event handler (timer, pub/sub) nothing else would send it:
@@ -308,7 +370,7 @@ export abstract class LiveView {
     if (!this.canAcquireResource('setTimeout')) return undefined;
     const handle: TimerHandle = setTimeout(() => {
       this._timers.delete(handle);
-      this.runGuarded('setTimeout callback', fn);
+      this.runGuarded('LTS0009', 'setTimeout callback', fn);
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -323,7 +385,7 @@ export abstract class LiveView {
   protected setInterval(fn: () => void | Promise<void>, ms: number): TimerHandle | undefined {
     if (!this.canAcquireResource('setInterval')) return undefined;
     const handle: TimerHandle = setInterval(() => {
-      this.runGuarded('setInterval callback', fn);
+      this.runGuarded('LTS0009', 'setInterval callback', fn);
     }, ms);
     handle.unref?.();
     this._timers.add(handle);
@@ -349,7 +411,7 @@ export abstract class LiveView {
     const pubsub = this.requireHost('subscribe').pubsub;
     const guarded: PubSubHandler = (payload, t) => {
       if (this._disposed) return;
-      this.runGuarded(`pub/sub handler for '${t}'`, () => handler(payload, t));
+      this.runGuarded('LTS0010', `pub/sub handler for '${t}'`, () => handler(payload, t));
     };
 
     const subscription: Promise<Unsubscribe | undefined> = Promise.resolve()
@@ -366,7 +428,11 @@ export abstract class LiveView {
           return unsubscribe;
         },
         error => {
-          console.error(`Error subscribing component ${this.componentId} to '${topic}':`, error);
+          this._report({
+            code: 'LTS0011',
+            message: `${this._className()} could not subscribe to '${topic}': ${errorMessage(error)}`,
+            error
+          });
           this._subscriptions.delete(subscription);
           return undefined;
         }
@@ -374,7 +440,7 @@ export abstract class LiveView {
     this._subscriptions.add(subscription);
     return () => {
       if (this._subscriptions.delete(subscription)) {
-        void LiveView.releaseSubscription(subscription);
+        void this.releaseSubscription(subscription);
       }
     };
   }
@@ -389,7 +455,11 @@ export abstract class LiveView {
     return Promise.resolve()
       .then(() => pubsub.publish(topic, payload))
       .catch(error => {
-        console.error(`Error broadcasting to '${topic}' from ${this.componentId}:`, error);
+        this._report({
+          code: 'LTS0012',
+          message: `${this._className()} could not broadcast to '${topic}': ${errorMessage(error)}`,
+          error
+        });
       });
   }
 
@@ -414,24 +484,29 @@ export abstract class LiveView {
     const subscriptions = [...this._subscriptions];
     this._subscriptions.clear();
     for (const subscription of subscriptions) {
-      void LiveView.releaseSubscription(subscription);
+      void this.releaseSubscription(subscription);
     }
   }
 
-  private static async releaseSubscription(
-    subscription: Promise<Unsubscribe | undefined>
-  ): Promise<void> {
+  private async releaseSubscription(subscription: Promise<Unsubscribe | undefined>): Promise<void> {
     try {
       const unsubscribe = await subscription;
       await unsubscribe?.();
     } catch (error) {
-      console.error('Error unsubscribing:', error);
+      this._report({
+        code: 'LTS0013',
+        message: `Unsubscribing ${this._className()} from a topic failed: ${errorMessage(error)}`,
+        error
+      });
     }
   }
 
   private canAcquireResource(what: string): boolean {
     if (this._disposed) {
-      console.warn(`Ignoring ${what} on unmounted component ${this.componentId}`);
+      this._report({
+        code: 'LTS0014',
+        message: `${this._className()} called ${what}() after it was unmounted; the call was ignored.`
+      });
       return false;
     }
     return true;
@@ -439,24 +514,35 @@ export abstract class LiveView {
 
   private requireHost(what: string): LiveViewHost {
     if (!this._host) {
-      throw new Error(
-        `${what}() needs a component rendered by a LiveTSServer (component ${this.componentId})`
-      );
+      throw new LiveTSError({
+        code: 'LTS0015',
+        message: `${this._className()} called ${what}() before it was attached to a LiveTSServer; ${what}() needs a component rendered by a LiveTSServer.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
     return this._host;
   }
 
-  private runGuarded(what: string, fn: () => void | Promise<void>): void {
+  private runGuarded(
+    code: 'LTS0009' | 'LTS0010',
+    what: string,
+    fn: () => void | Promise<void>
+  ): void {
     if (this._disposed) return;
+    const fail = (error: unknown) =>
+      this._report({
+        code,
+        message: `Error in ${what} of ${this._className()}: ${errorMessage(error)}`,
+        error
+      });
     try {
       const result = fn();
       if (result && typeof (result as Promise<void>).catch === 'function') {
-        (result as Promise<void>).catch(error => {
-          console.error(`Error in ${what} of component ${this.componentId}:`, error);
-        });
+        (result as Promise<void>).catch(fail);
       }
     } catch (error) {
-      console.error(`Error in ${what} of component ${this.componentId}:`, error);
+      fail(error);
     }
   }
 
@@ -506,7 +592,11 @@ export abstract class LiveView {
     } catch (error) {
       // Timers/subscriptions started before the failure must not outlive it
       this._disposeResources();
-      console.error(`Error mounting component ${this.componentId}:`, error);
+      this._report({
+        code: 'LTS0005',
+        message: `${this._className()}.mount() threw: ${errorMessage(error)}`,
+        error
+      });
       throw error;
     }
   }
@@ -528,7 +618,11 @@ export abstract class LiveView {
 
       this.metadata.mounted = false;
     } catch (error) {
-      console.error(`Error unmounting component ${this.componentId}:`, error);
+      this._report({
+        code: 'LTS0007',
+        message: `${this._className()}.unmount() threw: ${errorMessage(error)}`,
+        error
+      });
       throw error;
     } finally {
       // Managed timers and subscriptions never outlive the component
@@ -541,13 +635,20 @@ export abstract class LiveView {
    */
   _render(): string {
     if (!this.metadata.mounted) {
-      throw new Error(`Cannot render unmounted component ${this.componentId}`);
+      throw new LiveTSError({
+        code: 'LTS0020',
+        message: `${this._className()} was rendered while not mounted.`,
+        component: this._className(),
+        componentId: this.componentId
+      });
     }
 
     // Patches address elements by child-index path from the root, so no
     // per-element selector attributes are injected. Errors propagate: the
     // server logs them with the component class (and shows them in dev).
-    return this.wrapWithComponentId(String(this.render()));
+    const html = String(this.render());
+    this._host?.inspectRender?.(this, html);
+    return this.wrapWithComponentId(html);
   }
 
   // ===== Utility Methods =====
@@ -665,4 +766,8 @@ function isNavigationTarget(to: unknown, allowAbsolute: boolean): to is string {
   if (/[\u0000-\u001f\u007f]/.test(to)) return false;
   if (/^\/(?![/\\])/.test(to)) return true;
   return allowAbsolute && /^https?:\/\/[^/\\]/i.test(to);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

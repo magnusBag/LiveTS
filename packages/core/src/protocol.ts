@@ -241,6 +241,7 @@ export type DevErrorKind = 'handler' | 'render' | 'event-not-allowed' | 'upload'
 /**
  * Body of a server→client development error frame. Only ever sent when the
  * server runs with `dev: true`; production servers never send message or stack.
+ * The coded fields match a line of the JSONL error log (see errors.ts).
  */
 export interface DevError {
   kind: DevErrorKind;
@@ -249,23 +250,47 @@ export interface DevError {
   component: string;
   /** Event (or upload) name, when the error happened while handling one. */
   event?: string;
+  /** What happened, naming the component and event. */
   message: string;
   /** Server-side stack trace. */
   stack?: string;
-  /** How to fix it, for common mistakes. */
-  hint?: string;
+  /** Error code, e.g. `LTS0001`; its section in the docs is `docs`. */
+  code?: string;
+  title?: string;
+  /** How to fix it. */
+  fix?: string;
+  docs?: string;
+  /** Where it happened in user code (`path:line:column`), when known. */
+  file?: string;
+  /** The valid choices (e.g. allowlisted handlers) and what they are. */
+  options?: string[];
+  optionsLabel?: string;
+  didYouMean?: string;
 }
+
+const DEV_ERROR_OPTIONAL = [
+  'event',
+  'stack',
+  'code',
+  'title',
+  'fix',
+  'docs',
+  'file',
+  'options',
+  'optionsLabel',
+  'didYouMean'
+] as const;
 
 /** Encodes a server→client development error frame: `["x", DevError]`. */
 export function encodeDevErrorFrame(error: DevError): string {
-  const body: DevError = {
+  const body: Record<string, unknown> = {
     kind: error.kind,
     componentId: error.componentId,
     component: error.component,
     message: error.message
   };
-  if (error.event !== undefined) body.event = error.event;
-  if (error.stack !== undefined) body.stack = error.stack;
-  if (error.hint !== undefined) body.hint = error.hint;
+  for (const key of DEV_ERROR_OPTIONAL) {
+    if (error[key] !== undefined) body[key] = error[key];
+  }
   return JSON.stringify(['x', body]);
 }
