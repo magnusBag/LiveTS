@@ -15,11 +15,11 @@
     "clean": "rm -rf dist test-results playwright-report"
   },
   "dependencies": {
-    "@magnusbag/livets-core": "*",
-    "@magnusbag/livets-client": "*"
+    "@magnusbag/livets-client": "*",
+    "@magnusbag/livets-core": "*"
   },
   "devDependencies": {
-    "@playwright/test": "^1.40.0",
+    "@playwright/test": "^1.66.1",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
   }
