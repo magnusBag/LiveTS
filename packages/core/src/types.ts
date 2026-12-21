@@ -80,6 +80,15 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+  /**
+   * Dev-server lock: write `.livets/dev.json` (pid, port, URL, log file) in the
+   * project root (nearest package.json from the working directory), and refuse
+   * to start a second server on the same port in the same project, printing
+   * where the first one runs. Default: on, except with NODE_ENV=production or
+   * test, under `node --test`, or with LIVETS_DEV_LOCK=0. Pass `{ root }` to
+   * pick the directory.
+   */
+  devLock?: boolean | { root?: string };
 }
 
 export interface DrainOptions {
