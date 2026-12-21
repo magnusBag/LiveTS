@@ -3,6 +3,7 @@ import { LiveTSServer, MemoryDb } from '@magnusbag/livets-core';
 import { CounterComponent } from './counter-component';
 import { TodoComponent, todoApi } from './todo-component';
 import { UndeclaredEffectFixture } from './fixtures/effects-component';
+import { TodoMachineComponent } from './todo-machine-component';
 import { ListFixture } from './fixtures/list-component';
 import { EchoFixture } from './fixtures/echo-component';
 import { HooksFixture, HOOKS_FIXTURE_SCRIPT } from './fixtures/hooks-component';
@@ -12,6 +13,9 @@ import { ChatFixture } from './fixtures/chat-component';
 import { RestartFixture } from './fixtures/restart-component';
 import { SlowFixture } from './fixtures/slow-component';
 import { UploadFixture, getPreview } from './fixtures/upload-component';
+import { FaultyFixture } from './fixtures/faulty-component';
+import { KeysFixture } from './fixtures/keys-component';
+import { MultiRootFixture } from './fixtures/multi-root-component';
 import { serve } from '@hono/node-server';
 
 // Create your own Hono app
@@ -63,9 +67,13 @@ server.registerComponent('/fixtures/effects', UndeclaredEffectFixture, {
   title: 'Effects fixture'
 });
 
+// A todo list written as a checkable state machine (schemas + invariants)
+server.registerComponent('/todo-machine', TodoMachineComponent, { title: 'Todos (state machine)' });
+
 // Fixture routes used by the Playwright e2e suite (src/__tests__/e2e)
 server.registerComponent('/fixtures/list', ListFixture, { title: 'List fixture' });
 server.registerComponent('/fixtures/echo', EchoFixture, { title: 'Echo fixture' });
+server.registerComponent('/fixtures/multi-root', MultiRootFixture, { title: 'Multi-root fixture' });
 server.registerComponent('/fixtures/hooks', HooksFixture, {
   title: 'Hooks fixture',
   scripts: ['/fixtures/hooks.js']
@@ -106,6 +114,11 @@ server.registerComponent('/fixtures/restart', RestartFixture, { title: 'Restart 
 // Loading states and uploads (see e2e/loading-uploads.spec.ts)
 server.registerComponent('/fixtures/slow', SlowFixture, { title: 'Slow fixture' });
 server.registerComponent('/fixtures/upload', UploadFixture, { title: 'Upload fixture' });
+server.registerComponent('/fixtures/keys', KeysFixture, { title: 'Keys fixture' });
+
+// Development error overlay (see e2e/dev-errors.spec.ts). `dev` defaults to
+// NODE_ENV !== 'production', so the overlay is on when running the example.
+server.registerComponent('/fixtures/faulty', FaultyFixture, { title: 'Faulty fixture' });
 app.get('/fixtures/upload/preview/:key', c => {
   const preview = getPreview(c.req.param('key'));
   if (!preview) return c.notFound();

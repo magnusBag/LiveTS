@@ -61,6 +61,13 @@ export interface LiveEvent {
   /** The event (handler) name the client sent, e.g. `'increment'`. */
   type: string;
   target: LiveEventTarget;
+  /** `keydown` / `keyup` only: `KeyboardEvent.key`, e.g. `'a'`, `'Enter'`. */
+  key?: string;
+  /** `keydown` / `keyup` only: modifier state when the key was pressed. */
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
 }
 
 export type ComponentId = string;
@@ -132,6 +139,35 @@ export interface ServerOptions {
    * `{"status":"draining"}` once `drain()` has started, for load-balancer checks.
    */
   healthPath?: string;
+  /**
+   * Dev-server lock: write `.livets/dev.json` (pid, port, URL, log file) in the
+   * project root (nearest package.json from the working directory), and refuse
+   * to start a second server on the same port in the same project, printing
+   * where the first one runs. Default: on, except with NODE_ENV=production or
+   * test, under `node --test`, or with LIVETS_DEV_LOCK=0. Pass `{ root }` to
+   * pick the directory.
+   */
+  devLock?: boolean | { root?: string };
+
+  // ----- Development -----
+
+  /**
+   * Development mode. When true, handler and render errors are also sent to
+   * the browser (component, event, message and server stack) and shown in a
+   * dismissible overlay, and a failed initial page render answers with the
+   * error instead of a bare 500. Never enable it in production: it exposes
+   * error messages and stack traces to every client.
+   * Default: `process.env.NODE_ENV !== 'production'`.
+   */
+  dev?: boolean;
+  /**
+   * Development only: also append every coded error and warning as one JSON
+   * object per line to this file, so tools and coding agents can read them
+   * without a browser. Relative paths resolve against the working directory.
+   * `false` turns it off. Ignored when `dev` is false.
+   * Default: `.livets/errors.jsonl`.
+   */
+  errorLog?: string | false;
 }
 
 export interface DrainOptions {

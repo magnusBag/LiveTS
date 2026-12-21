@@ -12,6 +12,10 @@
  * unmount. Patches come from the same differ the server uses (the Rust core
  * when it is installed). It is test-runner agnostic: failures are thrown as
  * ordinary errors.
+ *
+ * Development checks are always on in tests: payload and state schemas,
+ * invariants and the pure-render check throw a LiveTSCheckError. explore()
+ * runs random event sequences against them (see ./explore.ts).
  */
 
 import {
@@ -36,6 +40,21 @@ import {
 import { FakeClock } from './fake-clock';
 
 export { FakeClock } from './fake-clock';
+export {
+  explore,
+  assertExplore,
+  TIME_STEP,
+  type ExploreOptions,
+  type ExploreResult,
+  type ExploreFailure,
+  type ExploreFailureKind,
+  type ExploreStep
+} from './explore';
+export {
+  arbitraryFromJsonSchema,
+  standardJsonSchema,
+  UnsupportedSchemaError
+} from './json-schema-arbitrary';
 
 /** A `this.pushEvent(name, payload)` that reached the client. */
 export interface HookPush {
@@ -119,6 +138,8 @@ export class TestView<T extends LiveView = LiveView> {
   constructor(component: T, options: MountOptions = {}) {
     this.component = component;
     this.componentId = component.getComponentId();
+    // Schemas, invariants and the pure-render check always run in tests
+    component._setChecks(true);
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
     if ((options.timers ?? 'fake') === 'fake') this.clock = new FakeClock();
     const effects = options.effects ?? {};
