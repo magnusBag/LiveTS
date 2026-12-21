@@ -21,6 +21,7 @@ import type {
   ComponentId
 } from './types';
 import type { NavigateFrame } from './protocol';
+import type { StoreDefinition, StoreHandle, StoreHub, StoreLease, StoreScopeKeys } from './store';
 
 /**
  * Names that can never be invoked as client events, regardless of how they are
@@ -47,6 +48,7 @@ export interface LiveViewHost {
   /** Schedules a re-render + patch push for a component (batched, queued). */
   requestRender(componentId: string): void;
   readonly pubsub: PubSubAdapter;
+  readonly stores: StoreHub;
 }
 
 /** Opaque handle returned by LiveView#setTimeout / LiveView#setInterval. */
@@ -67,6 +69,10 @@ export abstract class LiveView {
   private _subscriptions: Set<Promise<Unsubscribe | undefined>> = new Set();
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
+  // ----- Shared stores -----
+  private _storeScope: StoreScopeKeys = {};
+  private _stores: Map<StoreDefinition<any, any>, StoreLease> = new Map();
+  private _usedSessionStore = false;
 
   constructor(props: ComponentProps = {}) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -408,6 +414,9 @@ export abstract class LiveView {
     for (const subscription of subscriptions) {
       void LiveView.releaseSubscription(subscription);
     }
+    const leases = [...this._stores.values()];
+    this._stores.clear();
+    for (const lease of leases) lease.release();
   }
 
   private static async releaseSubscription(
@@ -452,6 +461,44 @@ export abstract class LiveView {
     }
   }
 
+  // ===== Shared stores =====
+
+  /**
+   * Uses a shared store (see `defineStore`) for the lifetime of the
+   * component: returns `{ state, actions }`, and re-renders this component
+   * whenever the value changes, wherever the action ran. Call it in
+   * `mount()`; the first render waits until the value is loaded. Calling it
+   * again with the same definition returns the same handle. Session stores
+   * are per browser session, user stores per `resolveUser` id.
+   */
+  protected use<D extends StoreDefinition<any, any>>(store: D): StoreHandle<D> {
+    const existing = this._stores.get(store);
+    if (existing) return existing.handle as StoreHandle<D>;
+    if (this._disposed) {
+      throw new Error(`use() on unmounted component ${this.componentId}`);
+    }
+    const lease = this.requireHost('use').stores.acquire(store, this._storeScope, {
+      onStoreChange: () => {
+        if (this.metadata.mounted && !this._disposed) {
+          this._host?.requestRender(this.componentId);
+        }
+      }
+    });
+    this._stores.set(store, lease);
+    if (store.scope === 'session') this._usedSessionStore = true;
+    return lease.handle;
+  }
+
+  /** Sets the session/user scope keys stores are looked up by (internal use). */
+  _setStoreScope(keys: StoreScopeKeys): void {
+    this._storeScope = { ...keys };
+  }
+
+  /** True if the component used a session store (internal: sets the cookie). */
+  _usesSessionStore(): boolean {
+    return this._usedSessionStore;
+  }
+
   // ===== File uploads =====
 
   /**
@@ -494,6 +541,8 @@ export abstract class LiveView {
 
     try {
       await Promise.resolve(this.mount());
+      // The first render shows loaded store values, never placeholders
+      await Promise.all([...this._stores.values()].map(lease => lease.ready));
       this.metadata.mounted = true;
     } catch (error) {
       // Timers/subscriptions started before the failure must not outlive it

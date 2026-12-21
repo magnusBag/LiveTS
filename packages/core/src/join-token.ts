@@ -8,7 +8,12 @@
  *
  *   base64url(JSON payload) "." base64url(HMAC-SHA256(secret, "livets-join-v2:" + payloadB64))
  *
- * payload = { v: 2, i: componentId, t: issuedAtSeconds, r?: routeKey, p?: props }
+ * payload = { v: 2, i: componentId, t: issuedAtSeconds, r?: routeKey, p?: props,
+ *             s?: sessionStoreKey, u?: userStoreKey }
+ *
+ * `s` and `u` are the component's store scope keys (HMACs of the session id
+ * and user id, never the ids themselves; see store.ts), so a recovered
+ * component finds the same session and user stores.
  *
  * The descriptor is signed, not encrypted: the browser can read the props
  * (they came from the page's query string). Tokens without `r` only allow
@@ -35,6 +40,18 @@ export interface MountDescriptor {
   props?: ComponentProps;
   /** Issue time, ms since epoch (second precision). */
   issuedAt: number;
+  /** Session store scope key (derived, see store.ts). */
+  session?: string;
+  /** User store scope key (derived, see store.ts). */
+  user?: string;
+}
+
+/** Route, props and store scope keys a token needs to re-mount its component. */
+export interface MountInfo {
+  route: string;
+  props?: ComponentProps;
+  session?: string;
+  user?: string;
 }
 
 export function generateServerSecret(): Buffer {
@@ -55,7 +72,7 @@ function mac(secret: string | Buffer, payloadB64: string): string {
 export function createJoinToken(
   secret: string | Buffer,
   componentId: string,
-  mount?: { route: string; props?: ComponentProps },
+  mount?: MountInfo,
   now: number = Date.now()
 ): string {
   const base = { v: TOKEN_VERSION, i: componentId, t: Math.floor(now / 1000) };
@@ -63,7 +80,13 @@ export function createJoinToken(
   if (mount) {
     let withMount: string | undefined;
     try {
-      withMount = JSON.stringify({ ...base, r: mount.route, p: mount.props ?? {} });
+      withMount = JSON.stringify({
+        ...base,
+        r: mount.route,
+        p: mount.props ?? {},
+        ...(mount.session !== undefined ? { s: mount.session } : {}),
+        ...(mount.user !== undefined ? { u: mount.user } : {})
+      });
     } catch {
       withMount = undefined; // props not JSON-serializable
     }
@@ -122,6 +145,14 @@ export function decodeJoinToken(secret: string | Buffer, token: unknown): MountD
     if (typeof payload.r !== 'string' || !isPlainObject(payload.p)) return null;
     descriptor.route = payload.r;
     descriptor.props = payload.p as ComponentProps;
+    if (payload.s !== undefined) {
+      if (typeof payload.s !== 'string') return null;
+      descriptor.session = payload.s;
+    }
+    if (payload.u !== undefined) {
+      if (typeof payload.u !== 'string') return null;
+      descriptor.user = payload.u;
+    }
   }
   return descriptor;
 }

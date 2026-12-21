@@ -38,6 +38,17 @@ import {
   RELOAD_FRAME,
   type ClientFrame
 } from './protocol';
+import { getCookie, setCookie } from 'hono/cookie';
+import {
+  StoreHub,
+  DEFAULT_STORE_IDLE_MS,
+  deriveScopeKey,
+  isSessionId,
+  newSessionId,
+  type StoreDefinition,
+  type StoreHandle,
+  type StoreScopeKeys
+} from './store';
 import { receiveUpload, isValidUploadName, UploadError, type UploadedFile } from './uploads';
 
 const DEFAULT_JOIN_TIMEOUT_MS = 30_000;
@@ -47,6 +58,7 @@ const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
+const SESSION_COOKIE = 'livets_sid';
 
 type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
 
@@ -98,6 +110,8 @@ export class LiveTSServer {
   private allowedOrigins?: string[];
   // ----- Server-initiated updates -----
   private readonly pubsub: PubSubAdapter;
+  private readonly stores: StoreHub;
+  private readonly resolveUser?: ServerOptions['resolveUser'];
   // componentIds whose server-initiated render is scheduled but not started yet
   private pendingRenders: Set<string> = new Set();
   // componentIds currently running a client event (its own render covers setState)
@@ -131,9 +145,17 @@ export class LiveTSServer {
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
     this.pubsub = options.pubsub ?? new InMemoryPubSub();
+    this.resolveUser = options.resolveUser;
+    this.stores = new StoreHub({
+      pubsub: this.pubsub,
+      stateStore: this.stateStore,
+      stateTtlMs: this.stateTtlMs,
+      idleMs: options.storeIdleMs ?? DEFAULT_STORE_IDLE_MS
+    });
     this.liveViewHost = {
       requestRender: componentId => this.requestRender(componentId),
-      pubsub: this.pubsub
+      pubsub: this.pubsub,
+      stores: this.stores
     };
 
     // Initialize Rust engine/broker if available
@@ -188,15 +210,22 @@ export class LiveTSServer {
     this.app.get(path, async c => {
       try {
         const props = this.extractPropsFromContext(c);
+        const { keys, newSessionId } = await this.resolveStoreScope(c);
         const component = new ComponentClass(props);
         const componentId = component.getComponentId();
         // The token carries a signed mount descriptor so any node can recover it
-        component._setJoinToken(createJoinToken(this.secret, componentId, { route: path, props }));
+        component._setJoinToken(
+          createJoinToken(this.secret, componentId, { route: path, props, ...keys })
+        );
+        component._setStoreScope(keys);
         this.attachHookPushSink(component);
         component._attachHost(this.liveViewHost);
 
         // Mount the component
         await component._mount();
+        if (newSessionId && component._usesSessionStore()) {
+          this.setSessionCookie(c, newSessionId);
+        }
 
         // Render the component
         let html: string;
@@ -257,6 +286,7 @@ export class LiveTSServer {
     for (const componentId of [...this.activeComponents.keys()]) {
       await this.destroyComponent(componentId);
     }
+    await this.stores.close();
     this.activeComponents.clear();
     this.componentHtmlCache.clear();
     this.componentConnection.clear();
@@ -522,6 +552,15 @@ export class LiveTSServer {
   }
 
   /** The PubSubAdapter this server uses (the in-memory default unless `pubsub` was given). */
+  /**
+   * A global store's handle for code outside components, e.g. an HTTP route
+   * that flips a feature flag: `(await server.store(flags)).actions.enable('beta')`.
+   * Session and user stores are only reachable from their components.
+   */
+  store<D extends StoreDefinition<any, any>>(store: D): Promise<StoreHandle<D>> {
+    return this.stores.global(store);
+  }
+
   getPubSub(): PubSubAdapter {
     return this.pubsub;
   }
@@ -563,6 +602,7 @@ export class LiveTSServer {
       registeredRoutes: this.components.size,
       wsConnections: this.rustBroker?.connectionCount ?? 0,
       draining: this.draining,
+      stores: this.stores.size,
       ...this.getResourceStats()
     };
   }
@@ -723,10 +763,15 @@ export class LiveTSServer {
     const componentId = descriptor.componentId;
     const props = { ...(descriptor.props ?? {}) };
 
+    const keys: StoreScopeKeys = {};
+    if (descriptor.session !== undefined) keys.session = descriptor.session;
+    if (descriptor.user !== undefined) keys.user = descriptor.user;
+
     const component = new ComponentClass(props);
     component._adoptComponentId(componentId);
     // Fresh issue time, so a long-lived tab keeps a recoverable token
-    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props }));
+    component._setJoinToken(createJoinToken(this.secret, componentId, { route, props, ...keys }));
+    component._setStoreScope(keys);
     this.attachHookPushSink(component);
     component._attachHost(this.liveViewHost);
     await component._mount();
@@ -1168,6 +1213,41 @@ export class LiveTSServer {
     for (const dir of dirs) {
       void rm(dir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  // ----- Store scopes -----
+
+  /**
+   * Session and user scope keys for a page request. The session id comes
+   * from the `livets_sid` cookie, or is minted (and set as a cookie only if
+   * the component uses a session store). Keys are HMACs of the ids.
+   */
+  private async resolveStoreScope(
+    c: Context
+  ): Promise<{ keys: StoreScopeKeys; newSessionId?: string }> {
+    const cookie = getCookie(c, SESSION_COOKIE);
+    const sessionId = isSessionId(cookie) ? cookie : newSessionId();
+    const keys: StoreScopeKeys = { session: deriveScopeKey(this.secret, 'session', sessionId) };
+    if (this.resolveUser) {
+      const user = await this.resolveUser(c);
+      if (user !== undefined && user !== null && String(user) !== '') {
+        keys.user = deriveScopeKey(this.secret, 'user', String(user));
+      }
+    }
+    return { keys, newSessionId: sessionId === cookie ? undefined : sessionId };
+  }
+
+  private setSessionCookie(c: Context, sessionId: string): void {
+    const forwarded = c.req.header('x-forwarded-proto');
+    const https =
+      (forwarded ?? '').split(',')[0]!.trim() === 'https' ||
+      new URL(c.req.url).protocol === 'https:';
+    setCookie(c, SESSION_COOKIE, sessionId, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: https
+    });
   }
 
   // ----- Navigation -----
