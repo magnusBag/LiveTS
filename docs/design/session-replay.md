@@ -49,8 +49,7 @@ Record types:
 | `t`         | Meaning                                                                                                                                                                                                                                                                                  |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `header`    | First line. `v` is the trace format version (this note describes 1). `livets` is the core package version, `component` the class name, `route` the registered path, `componentId` the id the replay adopts so HTML that contains it matches. `snapshots` says what `check` records hold. |
-| `mount`     | Construct with `props`, run `mount()`, render.                                                                                                                                                                                                                                           |
-| `restore`   | Persisted state applied after `mount()` when the component was recovered after a restart (`state` is the JSON the StateStore returned).                                                                                                                                                  |
+| `mount`     | Construct with `props`, run `mount()`, render. A component recovered after a restart also has `restore`: the persisted state JSON applied after `mount()` and before the first render.                                                                                                   |
 | `event`     | A client event or hook event: `name` and `payload` as the handler received them.                                                                                                                                                                                                         |
 | `timer`     | A managed timer fired. `timer` is its creation index on this component: the first `this.setTimeout`/`this.setInterval` call is 1. An interval fires many times under the same index.                                                                                                     |
 | `message`   | A pub/sub message delivered to a `this.subscribe` handler: `topic` and `payload`.                                                                                                                                                                                                        |
@@ -188,9 +187,8 @@ if (!result.ok) console.log(result.divergence!.message);
 `replay()` builds the component the way `mount()` does, adopts the recorded id,
 and gives the view a replay clock and a replay pub/sub. Then for each input:
 
-- `mount`: `mount()` and the first render (the real `mount()` path of the
+- `mount`: `mount()` and the first render (the real `mount()` path of the testing package), applying `restore` in between when present.
   testing package).
-- `restore`: `_restoreState(state)` before the first render.
 - `event`: `view.event(name, payload)`.
 - `timer`: fires timer number `timer` on the replay clock. The replay clock
   numbers timers by creation order like the recorder does, and only moves when
@@ -275,7 +273,11 @@ A trace can hold whatever users typed. The rules:
 
 ## Cost
 
-Recording adds, per input: one `JSON.stringify` of the payload, one of the
-state (sorted keys) and a SHA-256 over state and HTML, plus a buffered
-asynchronous file append. The bench suite runs with `BENCH_RECORD=1` to measure
-it; the numbers are in the pull request and `bench/RESULTS.md`.
+Recording adds, per input: one `JSON.stringify` of the record, a sorted-key
+`JSON.stringify` of the state, two SHA-256 hashes (state and HTML) and a
+buffered file append (at most one per trace every 100 ms). Measured on the
+counter: about 10 µs of server CPU per event (14 µs → 24 µs for handler,
+render, diff and recording, in process), about 8% of the server's main-thread
+CPU in a profile with 100 clients. `BENCH_RECORD=<dir>` runs the bench suite
+with recording on (see `bench/README.md`). In production recording is off
+unless enabled, and the dev guard is not installed.
