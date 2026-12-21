@@ -12,8 +12,9 @@
  *   ["p", componentId, [patch, ...]]   patches; patch = [op, target, ...args]
  *   ["r"]                              reload the page (unknown component)
  *
- * Patch target is the element's data-ts-sel value; "" targets the component
- * root element [data-livets-id=componentId].
+ * Patch target is a path of element-child indices from the component root
+ * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
+ * Ops and their argument shapes are documented in rust-core/src/differ.rs.
  *
  * The Rust engine (parser.rs / types.rs) implements the same contract; the
  * decoded shape below matches what `LiveTsEngine.parseClientFrame` returns.

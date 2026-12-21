@@ -1,334 +1,128 @@
-//! HTML diffing algorithm for efficient DOM updates
+//! HTML tree differ: turns two renders of a component into DOM patches.
+//!
+//! # How it works
+//!
+//! Both renders are parsed with html5ever (through `scraper`) as a fragment
+//! in `<body>` context, the same way the browser parsed the page, so implied
+//! elements such as `<tbody>` exist on both sides. The first element of the
+//! fragment is the component root (the element carrying `data-livets-id`).
+//! The two trees are then compared recursively.
+//!
+//! # Addressing
+//!
+//! A target is the path of element-child indices from the component root,
+//! joined by `.`: `""` is the root, `"2.0"` is `root.children[2].children[0]`.
+//! Only element children count (`Element.children` on the client); text,
+//! whitespace and comment nodes are never part of a path. No attributes are
+//! injected into the HTML for addressing.
+//!
+//! # Wire format (protocol v2, see [`DomPatch::to_wire`])
+//!
+//! | op  | shape                          | meaning                                        |
+//! |-----|--------------------------------|------------------------------------------------|
+//! | `t` | `["t", target, text]`          | set `textContent` (text is entity-decoded)     |
+//! | `a` | `["a", target, attr, value]`   | set attribute (value is entity-decoded)        |
+//! | `r` | `["r", target, attr]`          | remove attribute                               |
+//! | `h` | `["h", target, html]`          | set `innerHTML`                                |
+//! | `e` | `["e", target, html]`          | replace element (`outerHTML`)                  |
+//! | `i` | `["i", parent, index, html]`   | insert element so it becomes child `index`    |
+//! | `x` | `["x", target]`                | remove element                                 |
+//! | `m` | `["m", parent, from, to]`      | move child `from` so it ends up at index `to` |
+//!
+//! The client keeps live form state in sync: `a`/`r` of `value`, `checked`
+//! and `selected` also set the matching DOM property, and `t` on a
+//! `<textarea>` sets its value, except on the focused element when the user
+//! has edited it since the last render.
+//!
+//! # Ordering rule
+//!
+//! Patches are applied in the order emitted, and every path is resolved
+//! against the DOM as it is at that moment. The differ walks the tree
+//! top-down (pre-order). For each element it emits, in this order:
+//!
+//! 1. its own attribute patches (or one `t`/`h`/`e` that covers it),
+//! 2. the structural patches for its element children: first every removal
+//!    (`x`) in *descending* old index, then inserts (`i`) and moves (`m`) in
+//!    *ascending* new index; after these the child list has the new shape,
+//! 3. the patches for each kept child, recursively, in new-index order.
+//!
+//! Since a parent's child list is final before anything inside a child is
+//! touched, and a patch never changes anything outside its own subtree,
+//! every descendant is addressed by its path in the *new* tree.
+//!
+//! # Matching children
+//!
+//! Children are matched by key: the `ts-key` attribute, else `id`, else an
+//! implicit key of (tag, n-th unkeyed child with that tag). The implicit key
+//! makes a conditional `<p>` before a `<ul>` an insert rather than a cascade
+//! of changes. Leftover unkeyed children at the same index are paired up and
+//! diffed (a tag change there becomes `e`). If nothing matches at all, the
+//! parent gets one `h`. Elements that mix non-whitespace text with element
+//! children are diffed child by child when their text and shape are
+//! unchanged, otherwise they get one `h`.
 
 use crate::types::*;
+use scraper::{ElementRef, Html, Node};
+use std::collections::HashMap;
 
-/// High-performance HTML diffing engine
+/// Attribute that gives a list item a stable identity across renders.
+pub const KEY_ATTR: &str = "ts-key";
+
+/// HTML differ that produces path-addressed [`DomPatch`]es.
 pub struct HtmlDiffer;
+
+/// A child node that matters for diffing.
+#[derive(Clone, Copy)]
+enum Child<'a> {
+    El(ElementRef<'a>),
+    Text(&'a str),
+}
 
 impl HtmlDiffer {
     pub fn new() -> Self {
         Self
     }
 
-    /// Compares two HTML strings and generates minimal patch operations
+    /// Compares two renders of a component and returns the patches that turn
+    /// the old DOM into the new one. See the module docs for the semantics.
     pub fn diff(&self, old_html: &str, new_html: &str) -> Result<Vec<DomPatch>> {
-        let mut patches = Vec::new();
-
-        // Strategy 1: Intelligent element-by-element comparison
-        if let Some(smart_patches) = self.smart_element_diff(old_html, new_html) {
-            patches.extend(smart_patches);
-            return Ok(patches);
+        let mut out = Vec::new();
+        if old_html == new_html {
+            return Ok(out);
         }
 
-        // Strategy 2: Fallback to full replacement if no intelligent diff found.
-        // An empty selector targets the component root ([data-livets-id=componentId]);
-        // the rendered HTML includes that root element, so replace it (outerHTML).
-        if old_html.trim() != new_html.trim() {
-            patches.push(DomPatch::ReplaceElement {
-                selector: String::new(),
-                html: new_html.to_string(),
-            });
-        }
+        let old_doc = Html::parse_fragment(old_html);
+        let new_doc = Html::parse_fragment(new_html);
+        let old_top = significant_children(old_doc.root_element());
+        let new_top = significant_children(new_doc.root_element());
 
-        Ok(patches)
-    }
+        let old_root = first_element(&old_top);
+        let new_root = first_element(&new_top);
 
-    /// Smart diffing that handles any HTML elements and CSS classes generically
-    fn smart_element_diff(&self, old_html: &str, new_html: &str) -> Option<Vec<DomPatch>> {
-        let mut patches = Vec::new();
-
-        // Parse both HTML strings to extract elements
-        let old_elements = self.parse_elements(old_html)?;
-        let new_elements = self.parse_elements(new_html)?;
-        
-
-
-        // Find the component ID for targeted selectors
-        let component_id = self.extract_component_id(new_html);
-        let base_selector = if let Some(id) = component_id {
-            format!("[data-livets-id=\"{}\"]", id)
-        } else {
-            "[data-livets-root]".to_string()
-        };
-
-        // Process all elements generically
-        for old_elem in &old_elements {
-            // Find the best matching element in new_elements
-            if let Some(new_elem) = self.find_matching_element(old_elem, &new_elements) {
-                let text_changed = old_elem.text_content != new_elem.text_content;
-                let classes_changed = old_elem.classes != new_elem.classes;
-                
-                if text_changed && classes_changed {
-                    // Both changed: generate both patches
-                    let selector = self.build_element_selector(&base_selector, &old_elem);
-                    
-                    // Update classes first
-                    patches.push(DomPatch::SetAttribute {
-                        selector: selector.clone(),
-                        attr: "class".to_string(),
-                        value: new_elem.classes.clone(),
-                    });
-                    
-                    // Then update text
-                    patches.push(DomPatch::UpdateText {
-                        selector,
-                        text: new_elem.text_content.clone(),
-                    });
-                }
-                else if classes_changed {
-                    // Only class changed
-                    let selector = self.build_element_selector(&base_selector, &old_elem);
-                    patches.push(DomPatch::SetAttribute {
-                        selector,
-                        attr: "class".to_string(),
-                        value: new_elem.classes.clone(),
-                    });
-                }
-                else if text_changed {
-                    // Only text changed
-                    let selector = self.build_element_selector(&base_selector, &old_elem);
-                    patches.push(DomPatch::UpdateText {
-                        selector,
-                        text: new_elem.text_content.clone(),
-                    });
-                }
+        match (old_root, new_root) {
+            (Some(o), Some(n)) => diff_element(o, n, String::new(), &mut out),
+            (None, Some(n)) => out.push(DomPatch::ReplaceElement {
+                target: String::new(),
+                html: n.html(),
+            }),
+            (Some(_), None) => {
+                return Err(LiveTSError::HtmlParsingError(
+                    "new render has no root element".to_string(),
+                ))
             }
+            (None, None) => {}
         }
 
-        if patches.is_empty() { None } else { 
-            // Convert to compact format
-            let compact_patches: Vec<DomPatch> = patches.into_iter().map(|patch| {
-                self.optimize_patch(patch)
-            }).collect();
-            Some(compact_patches) 
-        }
-    }
-
-    /// Find the best matching element based on tag name and context
-    fn find_matching_element<'a>(&self, target: &HtmlElement, candidates: &'a [HtmlElement]) -> Option<&'a HtmlElement> {
-        // Priority 1: Exact ts_selector match (most reliable)
-        if !target.ts_selector.is_empty() {
-            for candidate in candidates {
-                if candidate.ts_selector == target.ts_selector {
-                    return Some(candidate);
-                }
-            }
-        }
-        
-        // Priority 2: Exact ID match (very reliable)
-        if !target.id.is_empty() {
-            for candidate in candidates {
-                if candidate.id == target.id {
-                    return Some(candidate);
-                }
-            }
-        }
-        
-        // Priority 3: Score-based matching for elements without unique identifiers
-        let mut best_match = None;
-        let mut best_score = 0;
-        
-        for candidate in candidates {
-            if candidate.tag_name == target.tag_name {
-                let mut score = 1; // Base score for same tag
-                
-                // Boost score for similar class patterns (e.g., both have "text-4xl")
-                let target_classes: Vec<&str> = target.classes.split_whitespace().collect();
-                let candidate_classes: Vec<&str> = candidate.classes.split_whitespace().collect();
-                
-                for target_class in &target_classes {
-                    if candidate_classes.contains(target_class) {
-                        score += 1;
-                    }
-                }
-                
-                // Boost for common class patterns (any shared significant class)
-                for target_class in &target_classes {
-                    if target_class.len() > 3 && candidate_classes.contains(target_class) {
-                        score += 2;
-                    }
-                }
-                
-                // Boost for similar text content patterns
-                if !target.text_content.is_empty() && !candidate.text_content.is_empty() {
-                    // Both have numeric content
-                    if target.text_content.parse::<i32>().is_ok() && candidate.text_content.parse::<i32>().is_ok() {
-                        score += 3;
-                    }
-                    // Both have similar length text
-                    else if target.text_content.len() == candidate.text_content.len() {
-                        score += 1;
-                    }
-                }
-                
-                if score > best_score {
-                    best_score = score;
-                    best_match = Some(candidate);
-                }
-            }
-        }
-        
-        best_match
-    }
-
-        /// Parse HTML to extract all meaningful elements
-    fn parse_elements(&self, html: &str) -> Option<Vec<HtmlElement>> {
-        let mut elements = Vec::new();
-        
-        // Regex to match any element with content: <tag attributes>content</tag>
-        let element_regex = regex::Regex::new(r#"<(\w+)([^>]*)>([^<]*)</(\w+)>"#).unwrap();
-        
-        for capture in element_regex.captures_iter(html) {
-            let open_tag = capture.get(1)?.as_str().to_string();
-            let attributes = capture.get(2)?.as_str();
-            let text_content = capture.get(3)?.as_str().trim().to_string();
-            let close_tag = capture.get(4)?.as_str();
-            
-            // Only process if opening and closing tags match
-            if open_tag == close_tag {
-                // Extract class attribute
-                let class_regex = regex::Regex::new(r#"class="([^"]*)""#).unwrap();
-                let classes = class_regex.captures(attributes)
-                    .map(|m| m.get(1).unwrap().as_str().to_string())
-                    .unwrap_or_default();
-                
-                // Extract id attribute
-                let id_regex = regex::Regex::new(r#"id="([^"]*)""#).unwrap();
-                let id = id_regex.captures(attributes)
-                    .map(|m| m.get(1).unwrap().as_str().to_string())
-                    .unwrap_or_default();
-                
-                // Extract data-ts-selector attribute
-                let ts_selector_regex = regex::Regex::new(r#"data-ts-sel="([^"]*)""#).unwrap();
-                let ts_selector = ts_selector_regex.captures(attributes)
-                    .map(|m| m.get(1).unwrap().as_str().to_string())
-                    .unwrap_or_default();
-                
-                elements.push(HtmlElement {
-                    tag_name: open_tag,
-                    classes,
-                    text_content,
-                    id,
-                    ts_selector,
-                });
-            }
-        }
-        
-        if elements.is_empty() { None } else { Some(elements) }
-    }
-
-    /// Extract component ID from HTML
-    fn extract_component_id(&self, html: &str) -> Option<String> {
-        let id_regex = regex::Regex::new(r#"data-livets-id="([^"]+)""#).ok()?;
-        let capture = id_regex.captures(html)?;
-        Some(capture.get(1)?.as_str().to_string())
-    }
-
-    /// Build a specific CSS selector for an element
-    fn build_element_selector(&self, _base_selector: &str, element: &HtmlElement) -> String {
-        // Strategy 1: Use data-ts-selector if available (most precise and framework-native)
-        if !element.ts_selector.is_empty() {
-            // Return compact selector format for WebSocket transmission
-            return element.ts_selector.clone();
-        }
-        
-        // Strategy 2: Use ID if available (most stable and specific)
-        if !element.id.is_empty() {
-            return format!("#{}", element.id);
-        }
-        
-        // Strategy 3: Use distinguishing classes for elements without framework selectors
-        if !element.classes.is_empty() {
-            let classes: Vec<&str> = element.classes.split_whitespace().collect();
-            
-            // Look for a unique distinguishing class (like bg-red-500, bg-blue-500)
-            for class in &classes {
-                if class.starts_with("bg-") || class.starts_with("text-") || class.contains("primary") || class.contains("secondary") {
-                    return format!(".{}", class);
-                }
-            }
-            
-            // Use multiple classes to create a more specific selector
-            if classes.len() >= 2 {
-                return format!(".{}.{}", classes[0], classes[1]);
-            }
-            
-            // Single class fallback
-            if let Some(first_class) = classes.first() {
-                return format!(".{}", first_class);
-            }
-        }
-        
-        // Strategy 4: Use text content as additional specificity for short text
-        if !element.text_content.is_empty() && element.text_content.len() <= 10 {
-            return format!("{}:contains('{}')", 
-                element.tag_name,
-                element.text_content.replace("'", "\\'")
+        // Anything outside the root element cannot be addressed from the root.
+        if !same_nodes_outside_root(&old_top, &new_top) {
+            tracing::warn!(
+                "component render has top-level content outside its root element; \
+                 changes there are not patched"
             );
         }
-        
-        // Fallback to tag name (least specific)
-        element.tag_name.clone()
-    }
 
-    /// Optimize patch by using compact selector format
-    fn optimize_patch(&self, patch: DomPatch) -> DomPatch {
-        match patch {
-            DomPatch::UpdateText { selector, text } => {
-                DomPatch::UpdateText {
-                    selector: self.optimize_selector(selector),
-                    text,
-                }
-            }
-            DomPatch::SetAttribute { selector, attr, value } => {
-                DomPatch::SetAttribute {
-                    selector: self.optimize_selector(selector),
-                    attr,
-                    value,
-                }
-            }
-            DomPatch::RemoveAttribute { selector, attr } => {
-                DomPatch::RemoveAttribute {
-                    selector: self.optimize_selector(selector),
-                    attr,
-                }
-            }
-            DomPatch::ReplaceInnerHtml { selector, html } => {
-                DomPatch::ReplaceInnerHtml {
-                    selector: self.optimize_selector(selector),
-                    html,
-                }
-            }
-            DomPatch::ReplaceElement { selector, html } => {
-                DomPatch::ReplaceElement {
-                    selector: self.optimize_selector(selector),
-                    html,
-                }
-            }
-            _ => patch, // Keep other patches as-is
-        }
+        Ok(out)
     }
-
-    /// Convert full CSS selector to compact format for WebSocket transmission
-    fn optimize_selector(&self, selector: String) -> String {
-        // If it's already a data-ts-selector, extract just the value
-        if selector.starts_with("[data-ts-sel=\"") && selector.ends_with("\"]") {
-            // Extract: [data-ts-sel="abc123.0"] -> abc123.0
-            return selector[19..selector.len()-2].to_string();
-        }
-        // Return as-is for other selectors
-        selector
-    }
-}
-
-/// Represents a parsed HTML element
-#[derive(Debug, Clone)]
-struct HtmlElement {
-    tag_name: String,
-    classes: String,
-    text_content: String,
-    id: String,
-    ts_selector: String,
 }
 
 impl Default for HtmlDiffer {
@@ -337,272 +131,981 @@ impl Default for HtmlDiffer {
     }
 }
 
+fn first_element<'a>(nodes: &[Child<'a>]) -> Option<ElementRef<'a>> {
+    nodes.iter().find_map(|c| match c {
+        Child::El(e) => Some(*e),
+        Child::Text(_) => None,
+    })
+}
+
+/// Compares the top-level nodes that are not the root element.
+fn same_nodes_outside_root(old: &[Child], new: &[Child]) -> bool {
+    fn rest(nodes: &[Child]) -> Vec<String> {
+        let mut seen_root = false;
+        nodes
+            .iter()
+            .filter_map(|c| match c {
+                Child::El(_) if !seen_root => {
+                    seen_root = true;
+                    None
+                }
+                Child::El(e) => Some(e.html()),
+                Child::Text(t) => Some(t.to_string()),
+            })
+            .collect()
+    }
+    rest(old) == rest(new)
+}
+
+/// Element children and non-whitespace text children; comments, whitespace
+/// and other node types are skipped.
+fn significant_children(el: ElementRef) -> Vec<Child> {
+    el.children()
+        .filter_map(|n| match n.value() {
+            Node::Element(_) => ElementRef::wrap(n).map(Child::El),
+            Node::Text(t) => {
+                let s: &str = t;
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(Child::Text(s))
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn child_path(parent: &str, index: usize) -> String {
+    if parent.is_empty() {
+        index.to_string()
+    } else {
+        format!("{}.{}", parent, index)
+    }
+}
+
+fn diff_element(old: ElementRef, new: ElementRef, path: String, out: &mut Vec<DomPatch>) {
+    if old.value().name() != new.value().name() {
+        out.push(DomPatch::ReplaceElement {
+            target: path,
+            html: new.html(),
+        });
+        return;
+    }
+    diff_attributes(old, new, &path, out);
+    diff_children(old, new, path, out);
+}
+
+fn diff_attributes(old: ElementRef, new: ElementRef, path: &str, out: &mut Vec<DomPatch>) {
+    let old_el = old.value();
+    let new_el = new.value();
+    for (name, value) in new_el.attrs() {
+        if old_el.attr(name) != Some(value) {
+            out.push(DomPatch::SetAttribute {
+                target: path.to_string(),
+                attr: name.to_string(),
+                value: value.to_string(),
+            });
+        }
+    }
+    for (name, _) in old_el.attrs() {
+        if new_el.attr(name).is_none() {
+            out.push(DomPatch::RemoveAttribute {
+                target: path.to_string(),
+                attr: name.to_string(),
+            });
+        }
+    }
+}
+
+fn diff_children(old: ElementRef, new: ElementRef, path: String, out: &mut Vec<DomPatch>) {
+    let old_kids = significant_children(old);
+    let new_kids = significant_children(new);
+    let has_el = |k: &[Child]| k.iter().any(|c| matches!(c, Child::El(_)));
+    let has_text = |k: &[Child]| k.iter().any(|c| matches!(c, Child::Text(_)));
+
+    if !has_el(&old_kids) && !has_el(&new_kids) {
+        // Text-only (or empty) on both sides.
+        let old_text = concat_text(&old_kids);
+        let new_text = concat_text(&new_kids);
+        if old_text != new_text {
+            out.push(DomPatch::SetText {
+                target: path,
+                text: new_text,
+            });
+        }
+    } else if !has_text(&old_kids) && !has_text(&new_kids) {
+        let old_els = elements(&old_kids);
+        let new_els = elements(&new_kids);
+        diff_child_list(&old_els, &new_els, new, path, out);
+    } else if same_mixed_shape(&old_kids, &new_kids) {
+        // Text is unchanged and in the same places: recurse into elements.
+        let pairs = old_kids.iter().zip(new_kids.iter());
+        let mut index = 0;
+        for (o, n) in pairs {
+            if let (Child::El(o), Child::El(n)) = (o, n) {
+                diff_element(*o, *n, child_path(&path, index), out);
+                index += 1;
+            }
+        }
+    } else {
+        out.push(DomPatch::SetInnerHtml {
+            target: path,
+            html: new.inner_html(),
+        });
+    }
+}
+
+fn concat_text(kids: &[Child]) -> String {
+    kids.iter()
+        .filter_map(|c| match c {
+            Child::Text(t) => Some(*t),
+            Child::El(_) => None,
+        })
+        .collect()
+}
+
+fn elements<'a>(kids: &[Child<'a>]) -> Vec<ElementRef<'a>> {
+    kids.iter()
+        .filter_map(|c| match c {
+            Child::El(e) => Some(*e),
+            Child::Text(_) => None,
+        })
+        .collect()
+}
+
+fn same_mixed_shape(old: &[Child], new: &[Child]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new.iter()).all(|pair| match pair {
+            (Child::Text(a), Child::Text(b)) => a == b,
+            (Child::El(_), Child::El(_)) => true,
+            _ => false,
+        })
+}
+
+/// Key used to match a child across renders, and whether it is explicit.
+fn child_keys(els: &[ElementRef]) -> Vec<(String, bool)> {
+    let mut counters: HashMap<&str, usize> = HashMap::new();
+    els.iter()
+        .map(|e| {
+            let el = e.value();
+            let tag = el.name();
+            match el.attr(KEY_ATTR).or_else(|| el.attr("id")) {
+                Some(k) => (format!("k\u{0}{}\u{0}{}", tag, k), true),
+                None => {
+                    let n = counters.entry(tag).or_insert(0);
+                    let key = format!("u\u{0}{}\u{0}{}", tag, n);
+                    *n += 1;
+                    (key, false)
+                }
+            }
+        })
+        .collect()
+}
+
+fn diff_child_list(
+    old: &[ElementRef],
+    new: &[ElementRef],
+    new_parent: ElementRef,
+    path: String,
+    out: &mut Vec<DomPatch>,
+) {
+    let old_keys = child_keys(old);
+    let new_keys = child_keys(new);
+
+    // First occurrence wins on duplicate keys; later duplicates stay unmatched.
+    let mut old_by_key: HashMap<&str, usize> = HashMap::with_capacity(old.len());
+    for (i, (k, _)) in old_keys.iter().enumerate() {
+        old_by_key.entry(k.as_str()).or_insert(i);
+    }
+
+    let mut old_taken = vec![false; old.len()];
+    let mut new_match: Vec<Option<usize>> = vec![None; new.len()];
+    for (j, (k, _)) in new_keys.iter().enumerate() {
+        if let Some(&i) = old_by_key.get(k.as_str()) {
+            if !old_taken[i] {
+                old_taken[i] = true;
+                new_match[j] = Some(i);
+            }
+        }
+    }
+    // Pair leftover unkeyed children that sit at the same index.
+    for j in 0..new.len().min(old.len()) {
+        if new_match[j].is_none() && !old_taken[j] && !old_keys[j].1 && !new_keys[j].1 {
+            old_taken[j] = true;
+            new_match[j] = Some(j);
+        }
+    }
+
+    if new_match.iter().all(Option::is_none) {
+        if !old.is_empty() || !new.is_empty() {
+            out.push(DomPatch::SetInnerHtml {
+                target: path,
+                html: new_parent.inner_html(),
+            });
+        }
+        return;
+    }
+
+    // 1. Removals, highest index first so lower indices stay valid.
+    for i in (0..old.len()).rev() {
+        if !old_taken[i] {
+            out.push(DomPatch::RemoveElement {
+                target: child_path(&path, i),
+            });
+        }
+    }
+
+    // 2. Inserts and moves in ascending new index. `current` mirrors the
+    //    client's child list: Some(old index) or None for inserted nodes.
+    let mut current: Vec<Option<usize>> =
+        (0..old.len()).filter(|&i| old_taken[i]).map(Some).collect();
+    for (j, m) in new_match.iter().enumerate() {
+        match m {
+            Some(i) => {
+                let from = j + current[j..]
+                    .iter()
+                    .position(|c| *c == Some(*i))
+                    .expect("matched child is present");
+                if from != j {
+                    out.push(DomPatch::MoveChild {
+                        parent: path.clone(),
+                        from,
+                        to: j,
+                    });
+                    let moved = current.remove(from);
+                    current.insert(j, moved);
+                }
+            }
+            None => {
+                out.push(DomPatch::InsertChild {
+                    parent: path.clone(),
+                    index: j,
+                    html: new[j].html(),
+                });
+                current.insert(j, None);
+            }
+        }
+    }
+
+    // 3. Recurse into kept children, addressed by their new index.
+    for (j, m) in new_match.iter().enumerate() {
+        if let Some(i) = m {
+            diff_element(old[*i], new[j], child_path(&path, j), out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn test_text_content_change() {
-        let differ = HtmlDiffer::new();
-        let old_html = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html = r#"<div class="text-green-600 font-bold text-4xl">6</div>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        assert_eq!(patches.len(), 1);
-        
-        if let DomPatch::UpdateText { selector: _, text } = &patches[0] {
-            assert_eq!(text, "6");
-        } else {
-            panic!("Expected UpdateText patch");
+    fn diff(old: &str, new: &str) -> Vec<DomPatch> {
+        HtmlDiffer::new().diff(old, new).unwrap()
+    }
+
+    // ----- A tiny in-memory DOM to apply patches to -------------------------
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum VNode {
+        El {
+            tag: String,
+            attrs: BTreeMap<String, String>,
+            kids: Vec<VNode>,
+        },
+        Text(String),
+    }
+
+    fn to_vnode(el: ElementRef) -> VNode {
+        let attrs = el
+            .value()
+            .attrs()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        VNode::El {
+            tag: el.value().name().to_string(),
+            attrs,
+            kids: normalize_kids(el),
         }
     }
 
-    #[test]
-    fn test_class_change() {
-        let differ = HtmlDiffer::new();
-        let old_html = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html = r#"<div class="text-red-600 font-bold text-4xl">5</div>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-
-        
-        assert_eq!(patches.len(), 1);
-        
-        if let DomPatch::SetAttribute { attr, value, .. } = &patches[0] {
-            assert_eq!(attr, "class");
-            assert_eq!(value, "text-red-600 font-bold text-4xl");
-        } else {
-            panic!("Expected SetAttribute patch, got {:?}", patches[0]);
-        }
-    }
-
-    #[test]
-    fn test_both_text_and_class_change() {
-        let differ = HtmlDiffer::new();
-        let old_html = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html = r#"<div class="text-red-600 font-bold text-4xl">-3</div>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate 2 patches: one for class change, one for text change
-        assert_eq!(patches.len(), 2);
-        
-        // First patch should be class change
-        if let DomPatch::SetAttribute { attr, value, .. } = &patches[0] {
-            assert_eq!(attr, "class");
-            assert_eq!(value, "text-red-600 font-bold text-4xl");
-        } else {
-            panic!("Expected SetAttribute patch for classes, got {:?}", patches[0]);
-        }
-        
-        // Second patch should be text change
-        if let DomPatch::UpdateText { text, .. } = &patches[1] {
-            assert_eq!(text, "-3");
-        } else {
-            panic!("Expected UpdateText patch for text, got {:?}", patches[1]);
-        }
-    }
-
-    #[test]
-    fn test_generic_elements_without_text_4xl() {
-        let differ = HtmlDiffer::new();
-        
-        // Test with completely different classes (no text-4xl)
-        let old_html = r#"<span class="status error-state">Failed</span>"#;
-        let new_html = r#"<span class="status success-state">Success</span>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate 2 patches for both text and class changes
-        assert_eq!(patches.len(), 2);
-        
-        // First should be class change
-        if let DomPatch::SetAttribute { attr, value, .. } = &patches[0] {
-            assert_eq!(attr, "class");
-            assert_eq!(value, "status success-state");
-        } else {
-            panic!("Expected SetAttribute patch, got {:?}", patches[0]);
-        }
-        
-        // Second should be text change
-        if let DomPatch::UpdateText { text, .. } = &patches[1] {
-            assert_eq!(text, "Success");
-        } else {
-            panic!("Expected UpdateText patch, got {:?}", patches[1]);
-        }
-    }
-
-    #[test]
-    fn test_button_class_change() {
-        let differ = HtmlDiffer::new();
-        
-        // Test with button elements
-        let old_html = r#"<button class="btn btn-primary disabled">Submit</button>"#;
-        let new_html = r#"<button class="btn btn-primary enabled">Submit</button>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate 1 patch for class change only (text unchanged)
-        assert_eq!(patches.len(), 1);
-        
-        if let DomPatch::SetAttribute { attr, value, .. } = &patches[0] {
-            assert_eq!(attr, "class");
-            assert_eq!(value, "btn btn-primary enabled");
-        } else {
-            panic!("Expected SetAttribute patch, got {:?}", patches[0]);
-        }
-    }
-
-    #[test]
-    fn test_multiple_buttons_with_similar_classes() {
-        let differ = HtmlDiffer::new();
-        
-        // Test with multiple buttons that share CSS classes (like counter buttons)
-        let old_html = r#"
-            <button class="px-4 py-2 bg-red-500 text-white">-1</button>
-            <button class="px-4 py-2 bg-blue-500 text-white">+1</button>
-        "#;
-        let new_html = r#"
-            <button class="px-4 py-2 bg-red-500 text-white">-4</button>
-            <button class="px-4 py-2 bg-blue-500 text-white">+4</button>
-        "#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate 2 patches: one for each button's text change
-        assert_eq!(patches.len(), 2);
-        
-        // Find the patches for each button
-        let mut decrement_patch = None;
-        let mut increment_patch = None;
-        
-        for patch in &patches {
-            if let DomPatch::UpdateText { text, selector } = patch {
-                if text == "-4" {
-                    decrement_patch = Some((selector, text));
-                } else if text == "+4" {
-                    increment_patch = Some((selector, text));
-                }
-            }
-        }
-        
-        assert!(decrement_patch.is_some(), "Should find decrement button patch");
-        assert!(increment_patch.is_some(), "Should find increment button patch");
-        
-        // Selectors should be different to target different buttons
-        let (dec_selector, _) = decrement_patch.unwrap();
-        let (inc_selector, _) = increment_patch.unwrap();
-        assert_ne!(dec_selector, inc_selector, "Selectors should be different for different buttons");
-    }
-
-    #[test]
-    fn test_counter_with_number_change_and_class_change() {
-        let differ = HtmlDiffer::new();
-        
-        // Test simulating the counter scenario: number changes, class changes, buttons change
-        let old_html = r#"
-            <div class="text-center mb-6">
-                <div class="text-green-600 font-bold text-4xl">5</div>
-                <p class="text-gray-600 mt-2">Current count</p>
-            </div>
-            <div class="flex gap-3 justify-center mb-6">
-                <button class="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600 transition-colors">-1</button>
-                <button class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">+1</button>
-            </div>
-        "#;
-        
-        let new_html = r#"
-            <div class="text-center mb-6">
-                <div class="text-red-600 font-bold text-4xl">-42</div>
-                <p class="text-gray-600 mt-2">Current count</p>
-            </div>
-            <div class="flex gap-3 justify-center mb-6">
-                <button class="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600 transition-colors">-1</button>
-                <button class="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600 transition-colors">+1</button>
-            </div>
-        "#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate patches for both the counter display (class + text) changes
-        // Buttons should remain unchanged in this scenario
-        assert!(patches.len() >= 2, "Should generate at least 2 patches for counter display changes");
-        
-        // Check that we have class and text patches for the counter display
-        let mut has_class_patch = false;
-        let mut has_text_patch = false;
-        
-        for patch in &patches {
-            match patch {
-                DomPatch::SetAttribute { attr, value, .. } if attr == "class" => {
-                    if value.contains("text-red-600") {
-                        has_class_patch = true;
+    /// Children without whitespace-only text or comments, with adjacent text
+    /// merged; mirrors what the differ considers significant.
+    fn normalize_kids(el: ElementRef) -> Vec<VNode> {
+        let mut kids: Vec<VNode> = Vec::new();
+        for c in significant_children(el) {
+            match c {
+                Child::El(e) => kids.push(to_vnode(e)),
+                Child::Text(t) => {
+                    if let Some(VNode::Text(prev)) = kids.last_mut() {
+                        prev.push_str(t);
+                    } else {
+                        kids.push(VNode::Text(t.to_string()));
                     }
                 }
-                DomPatch::UpdateText { text, .. } => {
-                    if text == "-42" {
-                        has_text_patch = true;
-                    }
-                }
-                _ => {}
             }
         }
-        
-        assert!(has_class_patch, "Should have class change patch for color change");
-        assert!(has_text_patch, "Should have text change patch for number change");
+        kids
     }
 
-    #[test]
-    fn test_random_button_edge_cases() {
-        let differ = HtmlDiffer::new();
-        
-        // Case 1: Same count, different sign (should generate class change only)
-        let old_html = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html = r#"<div class="text-red-600 font-bold text-4xl">-5</div>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        assert_eq!(patches.len(), 2, "Should generate both class and text patches for 5 -> -5");
-        
-        // Case 2: Same absolute value, no sign change (should generate text change only)
-        let old_html2 = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html2 = r#"<div class="text-green-600 font-bold text-4xl">7</div>"#;
-        
-        let patches2 = differ.diff(old_html2, new_html2).unwrap();
-        assert_eq!(patches2.len(), 1, "Should generate only text patch for 5 -> 7 (same sign)");
-        
-        // Case 3: Exact same value (should generate no patches)
-        let old_html3 = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html3 = r#"<div class="text-green-600 font-bold text-4xl">5</div>"#;
-        
-        let patches3 = differ.diff(old_html3, new_html3).unwrap();
-        assert_eq!(patches3.len(), 0, "Should generate no patches for identical content");
+    /// Parses `html` the way `innerHTML`/`insertAdjacentHTML` do: as a
+    /// fragment in the context of the element it is inserted into.
+    fn parse_nodes(html: &str, context: &str) -> Vec<VNode> {
+        use html5ever::tendril::TendrilSink;
+        use html5ever::{LocalName, Namespace, QualName};
+        let doc = html5ever::driver::parse_fragment(
+            Html::new_fragment(),
+            Default::default(),
+            QualName::new(
+                None,
+                Namespace::from("http://www.w3.org/1999/xhtml"),
+                LocalName::from(context),
+            ),
+            Vec::new(),
+        )
+        .one(html);
+        normalize_kids(doc.root_element())
     }
 
-    #[test]
-    fn test_id_based_selectors() {
-        let differ = HtmlDiffer::new();
-        
-        // Test with elements that have IDs - should use stable ID selectors
-        let old_html = r#"<div id="counter-display" class="text-green-600 font-bold text-4xl">5</div>"#;
-        let new_html = r#"<div id="counter-display" class="text-red-600 font-bold text-4xl">-42</div>"#;
-        
-        let patches = differ.diff(old_html, new_html).unwrap();
-        
-        // Should generate 2 patches: class change and text change
-        assert_eq!(patches.len(), 2);
-        
-        // Both patches should use the stable ID selector
-        for patch in &patches {
-            match patch {
-                DomPatch::SetAttribute { selector, .. } => {
-                    assert_eq!(selector, "#counter-display", "Should use ID selector for class change");
+    fn parse_root(html: &str, context: &str) -> VNode {
+        parse_nodes(html, context)
+            .into_iter()
+            .find(|n| matches!(n, VNode::El { .. }))
+            .expect("root element")
+    }
+
+    fn tag_of(n: &VNode) -> String {
+        match n {
+            VNode::El { tag, .. } => tag.clone(),
+            VNode::Text(_) => panic!("text node has no tag"),
+        }
+    }
+
+    fn kids_mut(n: &mut VNode) -> &mut Vec<VNode> {
+        match n {
+            VNode::El { kids, .. } => kids,
+            VNode::Text(_) => panic!("text node has no children"),
+        }
+    }
+
+    /// Position in `kids` of the `index`-th element child.
+    fn element_pos(kids: &[VNode], index: usize) -> Option<usize> {
+        kids.iter()
+            .enumerate()
+            .filter(|(_, k)| matches!(k, VNode::El { .. }))
+            .nth(index)
+            .map(|(p, _)| p)
+    }
+
+    fn resolve<'a>(root: &'a mut VNode, target: &str) -> &'a mut VNode {
+        let mut node = root;
+        if target.is_empty() {
+            return node;
+        }
+        for part in target.split('.') {
+            let idx: usize = part.parse().unwrap();
+            let kids = kids_mut(node);
+            let pos = element_pos(kids, idx)
+                .unwrap_or_else(|| panic!("path {} does not resolve", target));
+            node = &mut kids[pos];
+        }
+        node
+    }
+
+    fn split_parent(target: &str) -> (&str, usize) {
+        match target.rfind('.') {
+            Some(p) => (&target[..p], target[p + 1..].parse().unwrap()),
+            None => ("", target.parse().unwrap()),
+        }
+    }
+
+    fn apply(root: &mut VNode, patch: &DomPatch) {
+        match patch {
+            DomPatch::SetText { target, text } => {
+                let kids = kids_mut(resolve(root, target));
+                kids.clear();
+                if !text.trim().is_empty() {
+                    kids.push(VNode::Text(text.clone()));
                 }
-                DomPatch::UpdateText { selector, .. } => {
-                    assert_eq!(selector, "#counter-display", "Should use ID selector for text change");
-                }
-                _ => panic!("Unexpected patch type"),
             }
+            DomPatch::SetAttribute {
+                target,
+                attr,
+                value,
+            } => match resolve(root, target) {
+                VNode::El { attrs, .. } => {
+                    attrs.insert(attr.clone(), value.clone());
+                }
+                VNode::Text(_) => panic!("attr on text"),
+            },
+            DomPatch::RemoveAttribute { target, attr } => match resolve(root, target) {
+                VNode::El { attrs, .. } => {
+                    assert!(attrs.remove(attr).is_some(), "removed missing attr");
+                }
+                VNode::Text(_) => panic!("attr on text"),
+            },
+            DomPatch::SetInnerHtml { target, html } => {
+                let node = resolve(root, target);
+                let ctx = tag_of(node);
+                *kids_mut(node) = parse_nodes(html, &ctx);
+            }
+            DomPatch::ReplaceElement { target, html } => {
+                let ctx = if target.is_empty() {
+                    "body".to_string()
+                } else {
+                    tag_of(resolve(root, split_parent(target).0))
+                };
+                *resolve(root, target) = parse_root(html, &ctx);
+            }
+            DomPatch::InsertChild {
+                parent,
+                index,
+                html,
+            } => {
+                let node = resolve(root, parent);
+                let ctx = tag_of(node);
+                let kids = kids_mut(node);
+                let pos = element_pos(kids, *index).unwrap_or(kids.len());
+                let count = kids
+                    .iter()
+                    .filter(|k| matches!(k, VNode::El { .. }))
+                    .count();
+                assert!(*index <= count, "insert index out of range");
+                kids.insert(pos, parse_root(html, &ctx));
+            }
+            DomPatch::RemoveElement { target } => {
+                let (parent, idx) = split_parent(target);
+                let kids = kids_mut(resolve(root, parent));
+                let pos = element_pos(kids, idx).expect("remove target exists");
+                kids.remove(pos);
+            }
+            DomPatch::MoveChild { parent, from, to } => {
+                let kids = kids_mut(resolve(root, parent));
+                let pos = element_pos(kids, *from).expect("move source exists");
+                let node = kids.remove(pos);
+                let dest = element_pos(kids, *to).unwrap_or(kids.len());
+                kids.insert(dest, node);
+            }
+        }
+    }
+
+    /// Diffs, applies the patches to the old tree and checks it equals new.
+    fn check_roundtrip(old: &str, new: &str) -> Vec<DomPatch> {
+        let patches = diff(old, new);
+        let mut tree = parse_root(old, "body");
+        for p in &patches {
+            apply(&mut tree, p);
+        }
+        assert_eq!(
+            tree,
+            parse_root(new, "body"),
+            "patches {:#?} did not turn\n{}\ninto\n{}",
+            patches,
+            old,
+            new
+        );
+        patches
+    }
+
+    fn wrap(inner: &str) -> String {
+        format!(r#"<div data-livets-id="c1">{}</div>"#, inner)
+    }
+
+    // ----- Counter scenarios (kept from the previous differ) ----------------
+
+    #[test]
+    fn counter_text_change() {
+        let p = check_roundtrip(
+            &wrap(r#"<div class="text-green-600 font-bold text-4xl">5</div>"#),
+            &wrap(r#"<div class="text-green-600 font-bold text-4xl">6</div>"#),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "0".into(),
+                text: "6".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn counter_class_change() {
+        let p = check_roundtrip(
+            &wrap(r#"<div class="text-green-600 text-4xl">5</div>"#),
+            &wrap(r#"<div class="text-red-600 text-4xl">5</div>"#),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetAttribute {
+                target: "0".into(),
+                attr: "class".into(),
+                value: "text-red-600 text-4xl".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn counter_full_scenario() {
+        let old = r#"
+            <div data-livets-id="c1" class="p-4">
+                <div class="text-center mb-6">
+                    <div class="text-green-600 font-bold text-4xl">5</div>
+                    <p class="text-gray-600 mt-2">Current count</p>
+                </div>
+                <div class="flex gap-3">
+                    <button ts-on:click="decrement" class="bg-red-500">-1</button>
+                    <button ts-on:click="increment" class="bg-blue-500">+1</button>
+                </div>
+            </div>"#;
+        let new = r#"
+            <div data-livets-id="c1" class="p-4">
+                <div class="text-center mb-6">
+                    <div class="text-red-600 font-bold text-4xl">-42</div>
+                    <p class="text-gray-600 mt-2">Current count</p>
+                </div>
+                <div class="flex gap-3">
+                    <button ts-on:click="decrement" class="bg-red-500">-1</button>
+                    <button ts-on:click="increment" class="bg-blue-500">+1</button>
+                </div>
+            </div>"#;
+        let p = check_roundtrip(old, new);
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::SetAttribute {
+                    target: "0.0".into(),
+                    attr: "class".into(),
+                    value: "text-red-600 font-bold text-4xl".into()
+                },
+                DomPatch::SetText {
+                    target: "0.0".into(),
+                    text: "-42".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_span_without_class_updates() {
+        let p = check_roundtrip(
+            &wrap("<p>Count: <span>1</span></p>"),
+            &wrap("<p>Count: <span>2</span></p>"),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "0.0".into(),
+                text: "2".into()
+            }]
+        );
+    }
+
+    // ----- No-op cases --------------------------------------------------------
+
+    #[test]
+    fn identical_gives_no_patches() {
+        let html = wrap("<ul><li>a</li><li>b</li></ul>");
+        assert!(diff(&html, &html).is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_differences_give_no_patches() {
+        let old = "<div data-livets-id=\"c1\"><ul><li>a</li><li>b</li></ul><!-- x --></div>";
+        let new = "<div data-livets-id=\"c1\">\n  <ul>\n    <li>a</li>\n    <li>b</li>\n  </ul>\n</div>\n";
+        assert!(diff(old, new).is_empty());
+    }
+
+    #[test]
+    fn equivalent_entity_spellings_give_no_patches() {
+        assert!(diff(&wrap("<p>a &amp; b</p>"), &wrap("<p>a &#38; b</p>")).is_empty());
+    }
+
+    // ----- Entity decoding ------------------------------------------------------
+
+    #[test]
+    fn text_is_entity_decoded() {
+        let p = check_roundtrip(
+            &wrap("<p>x</p>"),
+            &wrap("<p>a &amp; b &lt;c&gt; &quot;d&quot; | e</p>"),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "0".into(),
+                text: "a & b <c> \"d\" | e".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn attribute_value_is_entity_decoded() {
+        let p = check_roundtrip(
+            &wrap(r#"<a href="/a">x</a>"#),
+            &wrap(r#"<a href="/a?x=1&amp;y=&quot;2&quot;">x</a>"#),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetAttribute {
+                target: "0".into(),
+                attr: "href".into(),
+                value: "/a?x=1&y=\"2\"".into()
+            }]
+        );
+    }
+
+    // ----- Attributes -------------------------------------------------------
+
+    #[test]
+    fn attribute_add_change_remove() {
+        let p = check_roundtrip(
+            &wrap(r#"<button>go</button><a href="/old">link</a><input disabled>"#),
+            &wrap(r#"<button disabled>go</button><a href="/new">link</a><input>"#),
+        );
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::SetAttribute {
+                    target: "0".into(),
+                    attr: "disabled".into(),
+                    value: "".into()
+                },
+                DomPatch::SetAttribute {
+                    target: "1".into(),
+                    attr: "href".into(),
+                    value: "/new".into()
+                },
+                DomPatch::RemoveAttribute {
+                    target: "2".into(),
+                    attr: "disabled".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn root_attribute_change_targets_root() {
+        let p = check_roundtrip(
+            r#"<div data-livets-id="c1" class="a">x</div>"#,
+            r#"<div data-livets-id="c1" class="b">x</div>"#,
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetAttribute {
+                target: "".into(),
+                attr: "class".into(),
+                value: "b".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn form_value_and_checked() {
+        let p = check_roundtrip(
+            &wrap(r#"<input value="a"><input type="checkbox" checked>"#),
+            &wrap(r#"<input value="ab"><input type="checkbox">"#),
+        );
+        assert_eq!(p.len(), 2);
+    }
+
+    // ----- Structure ----------------------------------------------------------
+
+    #[test]
+    fn nested_text_change() {
+        let p = check_roundtrip(
+            &wrap("<section><div><ul><li><b>a</b></li></ul></div></section>"),
+            &wrap("<section><div><ul><li><b>b</b></li></ul></div></section>"),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "0.0.0.0.0".into(),
+                text: "b".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn tag_change_replaces_element() {
+        let p = check_roundtrip(&wrap("<span>a</span><i>z</i>"), &wrap("<p>a</p><i>z</i>"));
+        assert_eq!(
+            p,
+            vec![DomPatch::ReplaceElement {
+                target: "0".into(),
+                html: "<p>a</p>".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn root_tag_change_replaces_root() {
+        let p = check_roundtrip(
+            r#"<div data-livets-id="c1">x</div>"#,
+            r#"<section data-livets-id="c1">x</section>"#,
+        );
+        assert!(matches!(&p[..], [DomPatch::ReplaceElement { target, .. }] if target.is_empty()));
+    }
+
+    #[test]
+    fn conditional_block_appears_and_disappears() {
+        let without = wrap("<h1>T</h1><ul><li>a</li></ul><footer>f</footer>");
+        let with = wrap("<h1>T</h1><p class=\"err\">Oops</p><ul><li>a</li></ul><footer>f</footer>");
+        let p = check_roundtrip(&without, &with);
+        assert_eq!(
+            p,
+            vec![DomPatch::InsertChild {
+                parent: "".into(),
+                index: 1,
+                html: "<p class=\"err\">Oops</p>".into()
+            }]
+        );
+        let p = check_roundtrip(&with, &without);
+        assert_eq!(p, vec![DomPatch::RemoveElement { target: "1".into() }]);
+    }
+
+    #[test]
+    fn conditional_swap_same_position_replaces() {
+        let p = check_roundtrip(
+            &wrap("<h1>T</h1><p>on</p><footer>f</footer>"),
+            &wrap("<h1>T</h1><span>off</span><footer>f</footer>"),
+        );
+        // Unkeyed leftovers at the same index are paired and replaced.
+        assert_eq!(
+            p,
+            vec![DomPatch::ReplaceElement {
+                target: "1".into(),
+                html: "<span>off</span>".into()
+            }]
+        );
+    }
+
+    fn list(items: &[&str], keyed: bool) -> String {
+        let lis: String = items
+            .iter()
+            .map(|i| {
+                if keyed {
+                    format!(r#"<li ts-key="{0}">{0}</li>"#, i)
+                } else {
+                    format!("<li>{}</li>", i)
+                }
+            })
+            .collect();
+        wrap(&format!("<ul>{}</ul>", lis))
+    }
+
+    #[test]
+    fn unkeyed_list_append() {
+        let p = check_roundtrip(&list(&["a", "b"], false), &list(&["a", "b", "c"], false));
+        assert_eq!(
+            p,
+            vec![DomPatch::InsertChild {
+                parent: "0".into(),
+                index: 2,
+                html: "<li>c</li>".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn unkeyed_list_prepend_and_remove_middle() {
+        check_roundtrip(&list(&["a", "b"], false), &list(&["z", "a", "b"], false));
+        let p = check_roundtrip(&list(&["a", "b", "c"], false), &list(&["a", "c"], false));
+        // Positional: b's text becomes c, last item removed.
+        assert_eq!(
+            p,
+            vec![
+                DomPatch::RemoveElement {
+                    target: "0.2".into()
+                },
+                DomPatch::SetText {
+                    target: "0.1".into(),
+                    text: "c".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn keyed_list_append_prepend_remove_middle() {
+        let p = check_roundtrip(&list(&["a", "b"], true), &list(&["a", "b", "c"], true));
+        assert!(matches!(&p[..], [DomPatch::InsertChild { index: 2, .. }]));
+
+        let p = check_roundtrip(&list(&["a", "b"], true), &list(&["z", "a", "b"], true));
+        assert_eq!(
+            p,
+            vec![DomPatch::InsertChild {
+                parent: "0".into(),
+                index: 0,
+                html: r#"<li ts-key="z">z</li>"#.into()
+            }]
+        );
+
+        let p = check_roundtrip(&list(&["a", "b", "c"], true), &list(&["a", "c"], true));
+        assert_eq!(
+            p,
+            vec![DomPatch::RemoveElement {
+                target: "0.1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn keyed_list_reorder_moves() {
+        let p = check_roundtrip(&list(&["a", "b", "c"], true), &list(&["c", "a", "b"], true));
+        assert_eq!(
+            p,
+            vec![DomPatch::MoveChild {
+                parent: "0".into(),
+                from: 2,
+                to: 0
+            }]
+        );
+        check_roundtrip(
+            &list(&["a", "b", "c", "d"], true),
+            &list(&["d", "c", "b", "a"], true),
+        );
+    }
+
+    #[test]
+    fn id_is_used_as_key() {
+        let p = check_roundtrip(
+            &wrap(r#"<div id="x">1</div><div id="y">2</div>"#),
+            &wrap(r#"<div id="y">2</div>"#),
+        );
+        assert_eq!(p, vec![DomPatch::RemoveElement { target: "0".into() }]);
+    }
+
+    #[test]
+    fn complete_replacement_uses_inner_html() {
+        let p = check_roundtrip(
+            &wrap(r#"<ul><li ts-key="1">a</li><li ts-key="2">b</li></ul>"#),
+            &wrap(r#"<ul><li ts-key="3">c</li></ul>"#),
+        );
+        assert!(matches!(&p[..], [DomPatch::SetInnerHtml { target, .. }] if target == "0"));
+    }
+
+    #[test]
+    fn mixed_content_changes() {
+        // Same text, element changed: recurse.
+        let p = check_roundtrip(
+            &wrap("<p>Hi <b>Ann</b>!</p>"),
+            &wrap("<p>Hi <b>Bob</b>!</p>"),
+        );
+        assert_eq!(
+            p,
+            vec![DomPatch::SetText {
+                target: "0.0".into(),
+                text: "Bob".into()
+            }]
+        );
+        // Text changed in mixed content: innerHTML of the parent.
+        let p = check_roundtrip(
+            &wrap("<p>Count 1 <button>+</button></p>"),
+            &wrap("<p>Count 2 <button>+</button></p>"),
+        );
+        assert!(matches!(&p[..], [DomPatch::SetInnerHtml { target, .. }] if target == "0"));
+        // Text-only becomes element content.
+        check_roundtrip(
+            &wrap("<div>empty</div>"),
+            &wrap("<div><ul><li>x</li></ul></div>"),
+        );
+        check_roundtrip(
+            &wrap("<div><ul><li>x</li></ul></div>"),
+            &wrap("<div></div>"),
+        );
+    }
+
+    #[test]
+    fn tables_keep_implied_tbody_paths() {
+        check_roundtrip(
+            &wrap("<table><tr><td>1</td></tr></table>"),
+            &wrap("<table><tr><td>1</td></tr><tr><td>2</td></tr></table>"),
+        );
+    }
+
+    #[test]
+    fn wire_format() {
+        let patches = vec![
+            DomPatch::SetText {
+                target: "0".into(),
+                text: "a\"b".into(),
+            },
+            DomPatch::InsertChild {
+                parent: "".into(),
+                index: 3,
+                html: "<li>x</li>".into(),
+            },
+            DomPatch::MoveChild {
+                parent: "1".into(),
+                from: 4,
+                to: 0,
+            },
+            DomPatch::RemoveElement {
+                target: "0.1".into(),
+            },
+        ];
+        assert_eq!(
+            DomPatch::list_to_wire(&patches).to_string(),
+            r#"[["t","0","a\"b"],["i","",3,"<li>x</li>"],["m","1",4,0],["x","0.1"]]"#
+        );
+    }
+
+    // ----- Randomized round trips ----------------------------------------------
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_tree(rng: &mut Rng, depth: usize, keyed: bool) -> String {
+        const TAGS: [&str; 4] = ["div", "span", "p", "li"];
+        const TEXTS: [&str; 5] = ["a", "b & c", "<x>", "1", ""];
+        let n = rng.below(5);
+        let mut s = String::new();
+        for _ in 0..n {
+            let tag = TAGS[rng.below(TAGS.len())];
+            let mut attrs = String::new();
+            if keyed && rng.below(2) == 0 {
+                attrs.push_str(&format!(r#" ts-key="k{}""#, rng.below(6)));
+            }
+            if rng.below(3) == 0 {
+                attrs.push_str(&format!(r#" class="c{}""#, rng.below(3)));
+            }
+            if rng.below(4) == 0 {
+                attrs.push_str(" disabled");
+            }
+            let body = if depth > 0 && rng.below(2) == 0 {
+                random_tree(rng, depth - 1, keyed)
+            } else {
+                TEXTS[rng.below(TEXTS.len())]
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
+            s.push_str(&format!("<{0}{1}>{2}</{0}>", tag, attrs, body));
+            if rng.below(3) == 0 {
+                s.push_str("\n  ");
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn randomized_roundtrips() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..3000 {
+            let keyed = rng.below(2) == 0;
+            let old = wrap(&random_tree(&mut rng, 3, keyed));
+            let new = wrap(&random_tree(&mut rng, 3, keyed));
+            check_roundtrip(&old, &new);
         }
     }
 }

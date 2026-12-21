@@ -31,14 +31,12 @@ serde_json = "1.0"
 # HTML parsing and manipulation
 scraper = "0.18"
 html5ever = "0.26"
-regex = "1.10"
 
 # Data structures
 dashmap = "5.5"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 
 # Error handling
-anyhow = "1.0"
 thiserror = "1.0"
 
 # Logging

@@ -65,107 +65,77 @@ pub struct EventTarget {
     pub checked: Option<bool>,
 }
 
-/// DOM patch operation for updating the client-side DOM
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// DOM patch operation for updating the client-side DOM.
+///
+/// Targets are element paths relative to the component root (the element
+/// carrying `data-livets-id`): `""` is the root itself, `"0.3.1"` means
+/// `root.children[0].children[3].children[1]`. Only element children count,
+/// so text, whitespace and comment nodes never shift a path. Patches must be
+/// applied in the order they are emitted; see `differ.rs` for the ordering
+/// rule and the wire format produced by [`DomPatch::to_wire`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DomPatch {
-    ReplaceText {
-        selector: String,
-        content: String,
-    },
-    UpdateText {
-        selector: String,
-        text: String,
-    },
+    /// `["t", target, text]`: set `textContent` (text is already entity-decoded).
+    SetText { target: String, text: String },
+    /// `["a", target, attr, value]`: set an attribute (value is entity-decoded).
     SetAttribute {
-        selector: String,
+        target: String,
         attr: String,
         value: String,
     },
-    RemoveAttribute {
-        selector: String,
-        attr: String,
-    },
-    ReplaceElement {
-        selector: String,
-        html: String,
-    },
-    InsertElement {
+    /// `["r", target, attr]`: remove an attribute.
+    RemoveAttribute { target: String, attr: String },
+    /// `["h", target, html]`: replace the element's children with `html`.
+    SetInnerHtml { target: String, html: String },
+    /// `["e", target, html]`: replace the element itself (`outerHTML`).
+    ReplaceElement { target: String, html: String },
+    /// `["i", parent, index, html]`: insert `html` (one element) so that it
+    /// becomes element child number `index` of `parent` (append when
+    /// `index == parent.children.length`).
+    InsertChild {
         parent: String,
-        position: InsertPosition,
+        index: usize,
         html: String,
     },
-    RemoveElement {
-        selector: String,
+    /// `["x", target]`: remove the element.
+    RemoveElement { target: String },
+    /// `["m", parent, from, to]`: move element child `from` of `parent` so
+    /// that it ends up at element index `to`.
+    MoveChild {
+        parent: String,
+        from: usize,
+        to: usize,
     },
-    ReplaceInnerHtml {
-        selector: String,
-        html: String,
-    },
-}
-
-/// Position for inserting new elements
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum InsertPosition {
-    BeforeBegin,
-    AfterBegin,
-    BeforeEnd,
-    AfterEnd,
-}
-
-impl InsertPosition {
-    /// The `insertAdjacentHTML` position name used on the wire.
-    pub fn as_wire(&self) -> &'static str {
-        match self {
-            InsertPosition::BeforeBegin => "beforebegin",
-            InsertPosition::AfterBegin => "afterbegin",
-            InsertPosition::BeforeEnd => "beforeend",
-            InsertPosition::AfterEnd => "afterend",
-        }
-    }
-}
-
-/// Converts a selector produced by the differ to a wire-protocol target.
-///
-/// `[data-ts-sel="x"]` becomes `x`; anything else is passed through as-is.
-/// The empty string targets the component root (`[data-livets-id=componentId]`).
-pub fn selector_to_target(selector: &str) -> &str {
-    selector
-        .strip_prefix("[data-ts-sel=\"")
-        .and_then(|s| s.strip_suffix("\"]"))
-        .unwrap_or(selector)
 }
 
 impl DomPatch {
-    /// Encodes the patch as a wire-protocol v2 array: `[op, target, ...args]`.
-    ///
-    /// Ops: `t` text, `a` set attribute, `r` remove attribute, `h` innerHTML,
-    /// `e` replace element, `i` insertAdjacentHTML (args: position, html),
-    /// `d` remove element.
+    /// Encodes the patch as a protocol v2 JSON array `[op, target, ...args]`.
     pub fn to_wire(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
-            DomPatch::ReplaceText { selector, content: text }
-            | DomPatch::UpdateText { selector, text } => {
-                json!(["t", selector_to_target(selector), text])
-            }
-            DomPatch::SetAttribute { selector, attr, value } => {
-                json!(["a", selector_to_target(selector), attr, value])
-            }
-            DomPatch::RemoveAttribute { selector, attr } => {
-                json!(["r", selector_to_target(selector), attr])
-            }
-            DomPatch::ReplaceInnerHtml { selector, html } => {
-                json!(["h", selector_to_target(selector), html])
-            }
-            DomPatch::ReplaceElement { selector, html } => {
-                json!(["e", selector_to_target(selector), html])
-            }
-            DomPatch::InsertElement { parent, position, html } => {
-                json!(["i", selector_to_target(parent), position.as_wire(), html])
-            }
-            DomPatch::RemoveElement { selector } => json!(["d", selector_to_target(selector)]),
+            DomPatch::SetText { target, text } => json!(["t", target, text]),
+            DomPatch::SetAttribute {
+                target,
+                attr,
+                value,
+            } => json!(["a", target, attr, value]),
+            DomPatch::RemoveAttribute { target, attr } => json!(["r", target, attr]),
+            DomPatch::SetInnerHtml { target, html } => json!(["h", target, html]),
+            DomPatch::ReplaceElement { target, html } => json!(["e", target, html]),
+            DomPatch::InsertChild {
+                parent,
+                index,
+                html,
+            } => json!(["i", parent, index, html]),
+            DomPatch::RemoveElement { target } => json!(["x", target]),
+            DomPatch::MoveChild { parent, from, to } => json!(["m", parent, from, to]),
         }
+    }
+
+    /// Encodes a list of patches as a protocol v2 JSON array of patch arrays.
+    pub fn list_to_wire(patches: &[DomPatch]) -> serde_json::Value {
+        serde_json::Value::Array(patches.iter().map(DomPatch::to_wire).collect())
     }
 }
 

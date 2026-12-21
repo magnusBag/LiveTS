@@ -19,5 +19,5 @@ test('LiveView._render() consumes html`` output unchanged', async () => {
   await view._mount();
   const out = view._render();
   assert.equal(typeof out, 'string');
-  assert.match(out, /^<ul data-ts-sel="[^"]+" class="list" data-livets-id="[^"]+"><li>one<\/li><li>&lt;two&gt;<\/li><\/ul>$/);
+  assert.match(out, /^<ul class="list" data-livets-id="[^"]+"><li>one<\/li><li>&lt;two&gt;<\/li><\/ul>$/);
 });

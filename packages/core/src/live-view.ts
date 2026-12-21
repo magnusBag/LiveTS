@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from 'crypto';
-import { injectReactiveSelectorsSmart, escapeHtml } from './utils';
+import { escapeHtml } from './utils';
 import { getDecoratedEventMethod } from './decorators';
 import type {
   LiveViewState,
@@ -299,12 +299,9 @@ export abstract class LiveView {
     }
 
     try {
-      const html = this.render();
-      // Inject reactive selectors before wrapping with component ID
-      // Pass state keys to help identify reactive elements
-      const stateKeys = Object.keys(this.state);
-      const htmlWithSelectors = injectReactiveSelectorsSmart(html, this.componentId, stateKeys);
-      return this.wrapWithComponentId(htmlWithSelectors);
+      // Patches address elements by child-index path from the root, so no
+      // per-element selector attributes are injected.
+      return this.wrapWithComponentId(String(this.render()));
     } catch (error) {
       console.error(`Error rendering component ${this.componentId}:`, error);
       throw error;

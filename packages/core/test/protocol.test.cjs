@@ -46,21 +46,20 @@ test('Rust and TS parsers agree', { skip: !engine }, () => {
 });
 
 test('engine messages are valid JSON with content intact', { skip: !engine }, () => {
-  const html = text => `<div data-livets-id="${ID}"><span data-ts-sel="s1">${text}</span></div>`;
+  const html = text => `<div data-livets-id="${ID}"><span>${text}</span></div>`;
   const TEXT = 'a|b "q" back\\slash\nline \u2028 æøå 🦀';
 
   // Targeted text patch
   assert.deepEqual(JSON.parse(engine.renderComponentMessage(ID, html('0'), html(TEXT))), [
     'p',
     ID,
-    [['t', 's1', TEXT]]
+    [['t', '0', TEXT]]
   ]);
 
-  // Whatever the differ does with markup-like content, the frame must be valid JSON
-  const msg = JSON.parse(engine.renderComponentMessage(ID, html('0'), html(NASTY)));
-  assert.equal(msg[0], 'p');
-  assert.equal(msg[1], ID);
-  assert.ok(JSON.stringify(msg[2]).includes(JSON.stringify(NASTY).slice(1, -1)));
+  // Markup-like content (escaped as html`` would) must round-trip as decoded text
+  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const msg = JSON.parse(engine.renderComponentMessage(ID, html('0'), html(esc(NASTY))));
+  assert.deepEqual(msg, ['p', ID, [['t', '0', NASTY]]]);
 
   assert.equal(engine.renderComponentMessage(ID, html('0'), html('0')), null);
 });

@@ -222,23 +222,17 @@ let message = self.build_compact_message(component_id, patches);
 #### 6. **Client-Side DOM Patching**
 
 ```javascript
-// Apply minimal DOM updates
-compactPatches.forEach(patch => {
-  const [op, selector, data] = patch.split('|');
-  const element = document.querySelector(`[data-ts-sel="${selector}"]`);
-
-  switch (op) {
-    case 't':
-      element.textContent = data;
-      break; // Text update
-    case 'a':
-      element.setAttribute(data, value);
-      break; // Attribute update
-    case 'h':
-      element.innerHTML = data;
-      break; // HTML update
-  }
-});
+// Server sends ["p", componentId, [[op, target, ...args], ...]].
+// target is an element-child index path from the component root ("" = root, "0.3.1").
+applyPatches(componentId, patches);
+//   ["t", target, text]          set textContent
+//   ["a", target, attr, value]   set attribute (also syncs .value / .checked)
+//   ["r", target, attr]          remove attribute
+//   ["h", target, html]          set innerHTML
+//   ["e", target, html]          replace element
+//   ["i", parent, index, html]   insert child at index
+//   ["x", target]                remove element
+//   ["m", parent, from, to]      move child
 ```
 
 ### Performance Optimizations

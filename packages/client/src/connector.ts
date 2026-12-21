@@ -8,45 +8,141 @@
  *   server → client: ["p", componentId, [[op, target, ...args], ...]]
  *                    ["r"]  (reload the page)
  *
- * Patch targets are data-ts-sel values; "" targets the component root
- * [data-livets-id=componentId].
+ * Patch targets are element-child index paths from the component root
+ * ([data-livets-id=componentId]); "" is the root itself. See below.
  */
-
-type PatchHandler = (element: Element, args: unknown[]) => void;
 
 const str = (value: unknown): string => (value == null ? '' : String(value));
 
-/** Patch op → handler. Add new ops here. */
-const PATCH_OPS: Record<string, PatchHandler> = {
-  // set text
-  t: (el, [text]) => {
-    el.textContent = str(text);
+// ===== DOM patching (protocol v2) =====
+//
+// A patch is `[op, target, ...args]`. `target` is a path of element-child
+// indices from the component root (the `[data-livets-id]` element): "" is the
+// root, "2.0" is root.children[2].children[0]. Only element children count,
+// so text and comment nodes never shift a path. Patches must be applied in
+// the order received; the server emits them so every path is valid at the
+// moment it is applied (see packages/rust-core/src/differ.rs).
+//
+//   ["t", target, text]          set textContent
+//   ["a", target, attr, value]   set attribute
+//   ["r", target, attr]          remove attribute
+//   ["h", target, html]          set innerHTML
+//   ["e", target, html]          replace element (outerHTML)
+//   ["i", parent, index, html]   insert html so it becomes child `index`
+//   ["x", target]                remove element
+//   ["m", parent, from, to]      move child `from` so it ends up at index `to`
+
+export type PatchHandler = (root: Element, target: Element, args: any[]) => void;
+
+function isFormField(el: Element): el is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+/**
+ * Keeps a form field's live `.value` in step with a server-side change.
+ * `previous` is what the server rendered last time. A focused field whose
+ * value differs from that has been edited by the user since, so the user's
+ * text is newer than the server's and is left alone.
+ */
+function syncValue(el: Element, next: string, previous: string): void {
+  if (!isFormField(el) || el.value === next) return;
+  if (el.ownerDocument.activeElement === el && el.value !== previous) return;
+  el.value = next;
+}
+
+function syncProperty(el: Element, attr: string, value: string | null, previous: string | null): void {
+  if (attr === 'value') {
+    syncValue(el, value ?? '', previous ?? '');
+  } else if (attr === 'checked' && el.tagName === 'INPUT') {
+    (el as HTMLInputElement).checked = value !== null;
+  } else if (attr === 'selected' && el.tagName === 'OPTION') {
+    (el as HTMLOptionElement).selected = value !== null;
+  }
+}
+
+export const PATCH_OPS: Record<string, PatchHandler> = {
+  t: (_root, el, [text]) => {
+    const previous = el.textContent ?? '';
+    el.textContent = text ?? '';
+    if (el.tagName === 'TEXTAREA') syncValue(el, text ?? '', previous);
   },
-  // set attribute
-  a: (el, [attr, value]) => {
-    el.setAttribute(str(attr), str(value));
+  a: (_root, el, [attr, value]) => {
+    const previous = el.getAttribute(attr);
+    el.setAttribute(attr, value ?? '');
+    syncProperty(el, attr, value ?? '', previous);
   },
-  // remove attribute
-  r: (el, [attr]) => {
-    el.removeAttribute(str(attr));
+  r: (_root, el, [attr]) => {
+    const previous = el.getAttribute(attr);
+    el.removeAttribute(attr);
+    syncProperty(el, attr, null, previous);
   },
-  // set innerHTML
-  h: (el, [html]) => {
-    el.innerHTML = str(html);
+  h: (_root, el, [html]) => {
+    el.innerHTML = html ?? '';
   },
-  // replace element
-  e: (el, [html]) => {
-    el.outerHTML = str(html);
+  e: (_root, el, [html]) => {
+    el.outerHTML = html ?? '';
   },
-  // insert adjacent HTML (position: beforebegin | afterbegin | beforeend | afterend)
-  i: (el, [position, html]) => {
-    el.insertAdjacentHTML(str(position) as InsertPosition, str(html));
+  i: (_root, parent, [index, html]) => {
+    const ref = parent.children[index];
+    if (ref) ref.insertAdjacentHTML('beforebegin', html);
+    else parent.insertAdjacentHTML('beforeend', html);
   },
-  // remove element
-  d: el => {
+  x: (_root, el) => {
     el.remove();
+  },
+  m: (_root, parent, [from, to]) => {
+    const child = parent.children[from];
+    if (!child) throw new Error(`no child at index ${from}`);
+    child.remove();
+    parent.insertBefore(child, parent.children[to] ?? null);
   }
 };
+
+/** Resolves a patch target path ("" or "0.3.1") against the component root. */
+export function resolveTarget(root: Element, target: string): Element | null {
+  if (!target) return root;
+  let el: Element | undefined = root;
+  for (const part of target.split('.')) {
+    el = el.children[Number(part)];
+    if (!el) return null;
+  }
+  return el;
+}
+
+/** Finds a component root by full id, or by the short id prefix the server may send. */
+function findComponentRoot(componentId: string): Element | null {
+  const id = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(componentId) : componentId;
+  return (
+    document.querySelector(`[data-livets-id="${id}"]`) ??
+    document.querySelector(`[data-livets-id^="${id}"]`)
+  );
+}
+
+/** Applies protocol v2 patches, in order, to one component. */
+export function applyPatches(componentId: string, patches: any[][]): void {
+  let root = findComponentRoot(componentId);
+  for (const patch of patches) {
+    // A root-level "e" swaps the root element out; find the new one.
+    if (!root || !root.isConnected) root = findComponentRoot(componentId);
+    if (!root) {
+      console.warn(`LiveTS: component ${componentId} not found, dropping patches`);
+      return;
+    }
+    const [op, target, ...args] = patch;
+    const handler = PATCH_OPS[op];
+    const el = resolveTarget(root, target ?? '');
+    if (!handler || !el) {
+      console.warn('LiveTS: cannot apply patch', patch);
+      continue;
+    }
+    try {
+      handler(root, el, args);
+    } catch (error) {
+      console.error('LiveTS: failed to apply patch', patch, error);
+    }
+  }
+}
 
 /** Events handled via event delegation. */
 const DELEGATED_EVENTS = ['click', 'input', 'change', 'submit'];
@@ -149,7 +245,7 @@ class LiveTSConnector {
 
     switch (frame[0]) {
       case 'p':
-        this.applyPatches(str(frame[1]), Array.isArray(frame[2]) ? frame[2] : []);
+        applyPatches(str(frame[1]), Array.isArray(frame[2]) ? frame[2] : []);
         break;
       case 'r':
         window.location.reload();
@@ -157,36 +253,6 @@ class LiveTSConnector {
       default:
         console.warn('LiveTS: unknown server frame', frame[0]);
     }
-  }
-
-  private applyPatches(componentId: string, patches: unknown[]): void {
-    for (const patch of patches) {
-      if (!Array.isArray(patch)) continue;
-      const [op, target, ...args] = patch;
-      const handler = PATCH_OPS[str(op)];
-      if (!handler) {
-        console.warn('LiveTS: unknown patch op', op);
-        continue;
-      }
-      const element = this.findTarget(componentId, str(target));
-      if (!element) {
-        console.warn('LiveTS: patch target not found', target);
-        continue;
-      }
-      try {
-        handler(element, args);
-      } catch (error) {
-        console.error('Failed to apply patch:', patch, error);
-      }
-    }
-  }
-
-  private findTarget(componentId: string, target: string): Element | null {
-    const selector =
-      target === ''
-        ? `[data-livets-id="${CSS.escape(componentId)}"]`
-        : `[data-ts-sel="${CSS.escape(target)}"]`;
-    return document.querySelector(selector);
   }
 
   // ----- Outgoing events -----

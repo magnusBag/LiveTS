@@ -27,13 +27,13 @@ impl PubSubSystem {
         // Add component to channel subscribers
         self.subscribers
             .entry(channel.clone())
-            .or_insert_with(HashSet::new)
+            .or_default()
             .insert(component_id.clone());
 
         // Add channel to component's subscriptions
         self.component_channels
             .entry(component_id.clone())
-            .or_insert_with(HashSet::new)
+            .or_default()
             .insert(channel.clone());
 
         // Create broadcast channel if it doesn't exist

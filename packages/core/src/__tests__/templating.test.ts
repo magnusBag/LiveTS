@@ -96,7 +96,7 @@ describe('string compatibility (how LiveView/_render and server.ts consume rende
     const replaced = out.replace(/^<div/, '<div data-livets-id="c1"');
     assert.equal(typeof replaced, 'string');
     assert.equal(replaced, '<div data-livets-id="c1" class="a">x</div>');
-    // replace with a function callback, as in injectReactiveSelectorsSmart
+    // replace with a function callback
     const withSel = out.replace(/<([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)>/g, (_m, tag, attrs) => `<${tag} data-ts-sel="h.0"${attrs}>`);
     assert.equal(withSel, '<div data-ts-sel="h.0" class="a">x</div>');
   });
