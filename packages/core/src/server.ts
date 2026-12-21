@@ -52,7 +52,7 @@ const STATE_KEY_PREFIX = 'livets:state:';
  * many characters are diffed on a libuv worker thread instead of the JS
  * thread. Chosen from bench/async-diff.mjs (see bench/RESULTS.md).
  */
-export const DEFAULT_ASYNC_DIFF_THRESHOLD = 16_384;
+export const DEFAULT_ASYNC_DIFF_THRESHOLD = 4096;
 
 type ComponentClass = (new (props?: ComponentProps) => LiveView) & { persist?: boolean };
 
