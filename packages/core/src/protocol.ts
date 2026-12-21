@@ -4,7 +4,7 @@
  * Every frame is a JSON array, always encoded/decoded with real JSON.
  *
  * Client → server:
- *   ["e", componentId, eventName, value, checked, tagName, ref?]   event
+ *   ["e", componentId, eventName, value, checked, tagName, ref?, meta?]   event
  *   ["j", componentId, joinToken]                                  join
  *   ["h", componentId, eventName, payload]                         hook event (payload: any JSON)
  *   ["p"]                                                          ping
@@ -28,6 +28,12 @@
  * as the 4th element of the patch frame it caused, or with an "a" frame.
  * Patch frames the server pushes on its own carry no ref.
  *
+ * Event meta: an event frame may carry an 8th element (only after a ref)
+ * with event details, an object `{key, ctrlKey?, shiftKey?, altKey?,
+ * metaKey?}`. Clients send it for keyboard events only, so frames for other
+ * events stay readable by older servers. Missing modifiers decode as false,
+ * unknown fields are ignored (room for more details later).
+ *
  * Patch target is a path of element-child indices from the component root
  * element [data-livets-id=componentId], e.g. "0.3.1"; "" is the root itself.
  * Ops and their argument shapes are documented in rust-core/src/differ.rs.
@@ -35,6 +41,15 @@
  * The Rust engine (parser.rs / types.rs) implements the same contract; the
  * decoded shape below matches what `LiveTsEngine.parseClientFrame` returns.
  */
+
+/** Details of a keyboard event, the optional 8th element of an event frame. */
+export interface EventMeta {
+  key: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
 
 export type ClientFrame =
   | {
@@ -46,6 +61,8 @@ export type ClientFrame =
       tagName: string;
       /** Optional client event ref, acknowledged after processing. */
       ref?: number;
+      /** Optional event details (keyboard events). */
+      meta?: EventMeta;
     }
   | { kind: 'j'; componentId: string; token: string }
   | { kind: 'h'; componentId: string; eventName: string; payload: unknown }
@@ -75,6 +92,27 @@ function refField(value: unknown): number {
   return value;
 }
 
+function metaField(value: unknown): EventMeta {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error("Field 'meta' must be an object");
+  }
+  const obj = value as Record<string, unknown>;
+  const flag = (name: string): boolean => {
+    const v = obj[name];
+    if (v === undefined) return false;
+    if (typeof v !== 'boolean') throw new Error(`Field 'meta.${name}' must be a boolean`);
+    return v;
+  };
+  if (typeof obj.key !== 'string') throw new Error("Field 'meta.key' must be a string");
+  return {
+    key: obj.key,
+    ctrlKey: flag('ctrlKey'),
+    shiftKey: flag('shiftKey'),
+    altKey: flag('altKey'),
+    metaKey: flag('metaKey')
+  };
+}
+
 /** True if `value` is a valid event ref (non-negative safe integer). */
 export function isEventRef(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -91,7 +129,7 @@ export function parseClientFrame(raw: string): ClientFrame {
   if (kind === 'p' && parts.length === 1) {
     return { kind: 'p' };
   }
-  if (kind === 'e' && (parts.length === 6 || parts.length === 7)) {
+  if (kind === 'e' && parts.length >= 6 && parts.length <= 8) {
     if (typeof parts[4] !== 'boolean') {
       throw new Error("Field 'checked' must be a boolean");
     }
@@ -103,8 +141,11 @@ export function parseClientFrame(raw: string): ClientFrame {
       checked: parts[4],
       tagName: stringField(parts[5], 'tagName')
     };
-    if (parts.length === 7) {
+    if (parts.length >= 7) {
       frame.ref = refField(parts[6]);
+    }
+    if (parts.length === 8) {
+      frame.meta = metaField(parts[7]);
     }
     return frame;
   }
