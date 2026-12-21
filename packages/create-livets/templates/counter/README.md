@@ -19,6 +19,8 @@ npm run dev     # http://localhost:3000, restarts on change
   `@Event()` run when the browser sends that event (`ts-on:click="increment"`).
 - `src/server.ts`: a Hono app with the component mounted at `/`.
 - `public/styles.css`: plain CSS, served at `/styles.css`.
+- `AGENTS.md` (and `CLAUDE.md`, which imports it): LiveTS rules for coding
+  agents. After upgrading LiveTS, run `npx livets agents-md` to refresh them.
 
 The app listens on `PORT` (default 3000) and the WebSocket broker on `PORT + 1`.
 In production, set `LIVETS_SECRET` to a long random value, the same on every

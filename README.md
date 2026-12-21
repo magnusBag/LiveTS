@@ -39,6 +39,24 @@ It asks for a template, or pass one: `npm create livets my-app -- --template app
 Each comes with a `tsconfig.json`, `dev`, `build` and `start` scripts and a
 short README.
 
+### Building with an AI coding agent
+
+`@magnusbag/livets-core` ships its docs for coding agents in
+`node_modules/@magnusbag/livets-core/docs/`, matched to the installed
+version. `npm create livets` writes an `AGENTS.md` (and a `CLAUDE.md` that
+imports it) with a compact index of the rules, the wrong guesses to avoid
+(`phx-click`, `@click`, `hx-post`, …) and links to those docs. In an existing
+project, or after upgrading LiveTS, run:
+
+```bash
+npx livets agents-md          # create or refresh the block in AGENTS.md
+npx livets agents-md --check  # exit 1 if it is out of date (CI)
+```
+
+Only the text between `<!-- BEGIN:livets-agent-rules -->` and
+`<!-- END:livets-agent-rules -->` is rewritten; the rest of AGENTS.md is yours.
+`--json` prints the result as JSON. [`llms.txt`](llms.txt) links the same docs.
+
 ### Add to an existing project
 
 ```bash

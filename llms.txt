@@ -1,0 +1,25 @@
+# LiveTS
+
+> Real-time server-rendered web apps in TypeScript, with a Rust diff engine and WebSocket broker. Components are classes extending `LiveView`; `render()` returns HTML from the `html` tagged template; browser events bind with `ts-on:click="method"` to methods marked `@Event()`. It is not Phoenix LiveView, htmx or Svelte: `phx-click`, `hx-post` and `on:click` do not work.
+
+The docs below ship inside `@magnusbag/livets-core` (`node_modules/@magnusbag/livets-core/docs/`) and match the installed version; prefer those over these links when working in a project. `npx livets agents-md` writes the compact rules index into a project's AGENTS.md.
+
+## Docs
+
+- [Rules for coding agents](https://github.com/magnusbag/livets/blob/main/packages/core/docs/agents-block.md): the AGENTS.md index: core rules, wrong guesses, attribute vocabulary
+- [Components and templates](https://github.com/magnusbag/livets/blob/main/packages/core/docs/components.md): `LiveView`, lifecycle, `html`, `raw`, `classNames`, one root element
+- [Events and modifiers](https://github.com/magnusbag/livets/blob/main/packages/core/docs/events.md): `ts-on:<event>`, payloads, forms, handler allowlist
+- [State and server push](https://github.com/magnusbag/livets/blob/main/packages/core/docs/state.md): `setState`, timers, pushes from outside events
+- [Pub/sub](https://github.com/magnusbag/livets/blob/main/packages/core/docs/pubsub.md): `subscribe`, `broadcast`, adapters for several nodes
+- [Client hooks](https://github.com/magnusbag/livets/blob/main/packages/core/docs/hooks.md): `ts-hook`, `ts-update="ignore"`, `pushEvent`
+- [Navigation](https://github.com/magnusbag/livets/blob/main/packages/core/docs/navigation.md): `ts-nav`, `navigate`, `redirect`, layouts
+- [Loading states](https://github.com/magnusbag/livets/blob/main/packages/core/docs/loading-states.md): `ts-loading`, `ts-disable-with`, `ts-debounce`
+- [File uploads](https://github.com/magnusbag/livets/blob/main/packages/core/docs/uploads.md): `allowUpload`, `ts-upload`, `handleUpload`
+- [Testing](https://github.com/magnusbag/livets/blob/main/packages/core/docs/testing.md): rendering, `app.request`, Playwright
+- [Deploying](https://github.com/magnusbag/livets/blob/main/packages/core/docs/deploy.md): server options, proxy, `secret`, drain, persistence
+- [Errors](https://github.com/magnusbag/livets/blob/main/packages/core/docs/errors.md): log messages and their fixes
+
+## Optional
+
+- [README](https://github.com/magnusbag/livets/blob/main/README.md): full overview, wire protocol, benchmarks
+- [Example app and e2e tests](https://github.com/magnusbag/livets/tree/main/examples/counter)
