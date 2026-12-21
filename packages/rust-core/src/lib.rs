@@ -10,6 +10,7 @@
 
 use napi_derive::napi;
 
+mod broker;
 mod cache;
 mod connection;
 mod differ;
@@ -18,6 +19,7 @@ mod parser;
 mod pubsub;
 mod types;
 
+pub use broker::{BrokerConfig, BrokerEvent, BrokerServer};
 pub use cache::ComponentCache;
 pub use connection::ConnectionManager;
 pub use differ::HtmlDiffer;
@@ -28,15 +30,10 @@ pub use types::*;
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
-use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_async;
-use futures_util::{StreamExt, SinkExt};
-use uuid::Uuid;
+use napi::bindgen_prelude::AsyncTask;
 use napi::{Env, JsFunction, Result as NapiResult, threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode}};
-use serde::{Serialize, Deserialize};
 
 /// The main LiveTS engine that coordinates all core functionality
 #[napi]
@@ -250,43 +247,120 @@ impl Default for LiveTSEngine {
     }
 }
 
+/// Options for `LiveTSWebSocketBroker.listen`. All fields are optional.
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct BrokerOptions {
+    /// Upgrade request path (default "/livets-ws").
+    pub path: Option<String>,
+    /// Exact allowed Origin values (e.g. "https://example.com"; "*" allows any).
+    /// Empty or unset: allow only origins whose hostname equals the request's Host.
+    pub allowed_origins: Option<Vec<String>>,
+    /// Accept upgrades without an Origin header (non-browser clients). Default false.
+    pub allow_missing_origin: Option<bool>,
+    /// Max message/frame size in bytes (default 65536).
+    pub max_message_size: Option<u32>,
+    /// Server Ping interval in ms (default 25000).
+    pub ping_interval_ms: Option<u32>,
+    /// Close connections with no inbound traffic for this long, in ms (default 60000).
+    pub idle_timeout_ms: Option<u32>,
+    /// Max time for the HTTP upgrade handshake, in ms (default 10000).
+    pub handshake_timeout_ms: Option<u32>,
+    /// Per-connection outbound queue length; slow clients that fill it are closed (default 1024).
+    pub outbound_buffer: Option<u32>,
+}
+
+fn positive(name: &str, v: Option<u32>) -> napi::Result<Option<u32>> {
+    match v {
+        Some(0) => Err(napi::Error::from_reason(format!("{} must be > 0", name))),
+        other => Ok(other),
+    }
+}
+
+impl BrokerOptions {
+    fn into_config(self) -> napi::Result<BrokerConfig> {
+        let mut c = BrokerConfig::default();
+        if let Some(path) = self.path {
+            if !path.starts_with('/') {
+                return Err(napi::Error::from_reason("path must start with '/'"));
+            }
+            c.path = path;
+        }
+        if let Some(origins) = self.allowed_origins {
+            c.allowed_origins = origins;
+        }
+        if let Some(v) = self.allow_missing_origin {
+            c.allow_missing_origin = v;
+        }
+        if let Some(v) = positive("maxMessageSize", self.max_message_size)? {
+            c.max_message_size = v as usize;
+        }
+        if let Some(v) = positive("pingIntervalMs", self.ping_interval_ms)? {
+            c.ping_interval = Duration::from_millis(v.into());
+        }
+        if let Some(v) = positive("idleTimeoutMs", self.idle_timeout_ms)? {
+            c.idle_timeout = Duration::from_millis(v.into());
+        }
+        if let Some(v) = positive("handshakeTimeoutMs", self.handshake_timeout_ms)? {
+            c.handshake_timeout = Duration::from_millis(v.into());
+        }
+        if let Some(v) = positive("outboundBuffer", self.outbound_buffer)? {
+            c.outbound_buffer = v as usize;
+        }
+        Ok(c)
+    }
+}
+
+/// How long `stop()` waits for connections to finish their close handshake.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
 /// Tokio-based WebSocket broker running inside the Rust core
 #[napi]
 pub struct LiveTSWebSocketBroker {
     rt: Arc<Runtime>,
-    listener_task: Option<JoinHandle<()>>,
+    server: Option<Arc<BrokerServer>>,
     connections: Arc<connection::ConnectionManager>,
-    // channel for shutdown signal
-    shutdown: Arc<DashMap<&'static str, bool>>, // simple flag map
     // JS event handler
-    #[allow(dead_code)]
     event_handler: Arc<DashMap<&'static str, ThreadsafeFunction<String>>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum BrokerEvent {
-    Connected { connection_id: String },
-    Message { connection_id: String, data: String },
-    Closed { connection_id: String },
+/// Background job behind `stop()`: runs off the JS thread so Node never blocks.
+pub struct StopTask {
+    rt: Arc<Runtime>,
+    server: Option<Arc<BrokerServer>>,
+}
+
+impl napi::Task for StopTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> napi::Result<()> {
+        if let Some(server) = self.server.take() {
+            if !self.rt.block_on(server.shutdown(STOP_GRACE)) {
+                tracing::warn!("WebSocket broker connections did not close within grace period");
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, _env: Env, _output: ()) -> napi::Result<()> {
+        Ok(())
+    }
 }
 
 #[napi]
 impl LiveTSWebSocketBroker {
     #[napi(constructor)]
     pub fn new() -> napi::Result<Self> {
-        // Initialize tracing for debugging
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .try_init();
-
-        println!("🦀 Initializing LiveTS WebSocket Broker");
-        let rt = Runtime::new().map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("livets-ws")
+            .build()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
         Ok(Self {
             rt: Arc::new(rt),
-            listener_task: None,
+            server: None,
             connections: Arc::new(connection::ConnectionManager::new()),
-            shutdown: Arc::new(DashMap::new()),
             event_handler: Arc::new(DashMap::new()),
         })
     }
@@ -294,79 +368,80 @@ impl LiveTSWebSocketBroker {
     /// Register a JS callback that receives broker events as JSON strings
     #[napi]
     pub fn set_event_handler(&self, _env: Env, callback: JsFunction) -> NapiResult<()> {
-        let tsfn: ThreadsafeFunction<String> = callback.create_threadsafe_function(0, |ctx: napi::threadsafe_function::ThreadSafeCallContext<String>| {
-            // Create the JS string and return it as an argument to the callback
-            match ctx.env.create_string(&ctx.value) {
-                Ok(js_string) => {
-                    Ok(vec![js_string])
-                }
-                Err(e) => {
-                    println!("❌ Failed to create JS string: {:?}", e);
-                    Err(e)
-                }
-            }
-        })?;
-
+        let tsfn: ThreadsafeFunction<String> = callback.create_threadsafe_function(
+            0,
+            |ctx: napi::threadsafe_function::ThreadSafeCallContext<String>| {
+                ctx.env.create_string(&ctx.value).map(|s| vec![s])
+            },
+        )?;
         self.event_handler.insert("handler", tsfn);
-        println!("✅ Event handler registered successfully");
         Ok(())
     }
 
-    /// Start listening on a TCP port for WebSocket upgrades (ws://host:port/livets-ws)
+    /// Bind host:port and start accepting WebSocket upgrades on `options.path`
+    /// (default "/livets-ws"). Fails (instead of crashing) if the port is in use.
+    /// Returns the bound port (useful with port 0).
     #[napi]
-    pub fn listen(&mut self, host: String, port: u16) -> napi::Result<()> {
-        let addr = format!("{}:{}", host, port);
-        let rt = self.rt.clone();
-        let connections = self.connections.clone();
-        let shutdown = self.shutdown.clone();
-        let handler_map = self.event_handler.clone();
+    pub fn listen(&mut self, host: String, port: u16, options: Option<BrokerOptions>) -> napi::Result<u32> {
+        if self.server.is_some() {
+            return Err(napi::Error::from_reason("WebSocket broker is already listening"));
+        }
+        let config = options.unwrap_or_default().into_config()?;
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]:{}", host, port)
+        } else {
+            format!("{}:{}", host, port)
+        };
 
-        let handle = rt.spawn(async move {
-            let listener = TcpListener::bind(&addr).await.expect("bind tcp");
-            loop {
-                if shutdown.get("stop").map(|e| *e.value()).unwrap_or(false) {
-                    tracing::info!("Shutting down WS broker listener");
-                    break;
-                }
-
-                let (stream, _addr) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::error!("accept error: {}", e);
-                        continue;
+        let handlers = self.event_handler.clone();
+        let sink: broker::EventSink = Arc::new(move |evt: BrokerEvent| {
+            let Some(tsfn) = handlers.get("handler").map(|e| e.value().clone()) else {
+                return;
+            };
+            match serde_json::to_string(&evt) {
+                Ok(json) => {
+                    let status = tsfn.call(Ok(json), ThreadsafeFunctionCallMode::NonBlocking);
+                    if status != napi::Status::Ok {
+                        tracing::warn!("failed to deliver broker event to JS: {:?}", status);
                     }
-                };
-
-                let handler_clone = handler_map.get("handler").map(|e| e.value().clone());
-                tokio::spawn(handle_connection(stream, connections.clone(), handler_clone));
+                }
+                Err(e) => tracing::error!("failed to serialize broker event: {}", e),
             }
         });
 
-        self.listener_task = Some(handle);
-        Ok(())
+        let server = self
+            .rt
+            .block_on(BrokerServer::bind(&addr, config, self.connections.clone(), sink))
+            .map_err(|e| napi::Error::from_reason(format!("Failed to bind WebSocket broker on {}: {}", addr, e)))?;
+        let bound_port = server.local_addr().port();
+        self.server = Some(Arc::new(server));
+        Ok(bound_port.into())
     }
 
-    /// Stop the listener and close all connections
-    #[napi]
-    pub fn stop(&mut self) -> napi::Result<()> {
-        self.shutdown.insert("stop", true);
-        if let Some(handle) = self.listener_task.take() {
-            self.rt.block_on(async move {
-                let _ = handle.await;
-            });
-        }
-        Ok(())
+    /// Stop listening and close all connections (Close frame 1001). Resolves once
+    /// connections have closed or a short grace period elapsed. Idempotent.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn stop(&mut self) -> AsyncTask<StopTask> {
+        AsyncTask::new(StopTask {
+            rt: self.rt.clone(),
+            server: self.server.take(),
+        })
     }
 
-    /// Send a JSON-stringified message to a specific connection
+    /// Number of open WebSocket connections
+    #[napi(getter)]
+    pub fn connection_count(&self) -> u32 {
+        self.connections.connection_count() as u32
+    }
+
+    /// Send a JSON-stringified message to a specific connection (non-blocking).
+    /// Throws if the connection is unknown/closed or its outbound queue is full
+    /// (in which case the slow connection is closed).
     #[napi]
     pub fn send_to_connection(&self, connection_id: String, message: String) -> napi::Result<()> {
-        self.rt.block_on(async {
-            self.connections
-                .send_to_connection(&connection_id, &message)
-                .await
-                .map_err(|e| napi::Error::from_reason(e.to_string()))
-        })
+        self.connections
+            .send_to_connection(&connection_id, &message)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
     /// Register a component to a connection (for targeted broadcasts)
@@ -383,151 +458,5 @@ impl LiveTSWebSocketBroker {
         self.connections
             .unregister_component(&component_id, &connection_id)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
-    }
-}
-
-async fn handle_connection(
-    stream: tokio::net::TcpStream,
-    connections: Arc<connection::ConnectionManager>,
-    handler: Option<ThreadsafeFunction<String>>,
-) {
-    let ws_stream = match accept_async(stream).await {
-        Ok(ws) => ws,
-        Err(e) => {
-            tracing::error!("websocket accept error: {}", e);
-            return;
-        }
-    };
-
-    let (mut write, mut read) = ws_stream.split();
-
-    // channel to receive outbound messages destined for this client
-    let (tx, mut rx): (tokio::sync::mpsc::UnboundedSender<String>, UnboundedReceiver<String>) = unbounded_channel();
-
-    // assign a session id
-    let connection_id = Uuid::new_v4().to_string();
-    let should_remove;
-
-    // register in connection manager and attach sender
-    if let Err(e) = connections.add_connection(connection_id.clone()) {
-        tracing::error!("Failed to add connection: {}", e);
-        return;
-    }
-    let _ = connections.attach_sender(&connection_id, tx);
-
-    tracing::info!("WS connected: {}", connection_id);
-
-    if let Some(tsfn) = &handler {
-        let evt = BrokerEvent::Connected { connection_id: connection_id.clone() };
-        match serde_json::to_string(&evt) {
-            Ok(json) => {
-                let status = tsfn.call(Ok(json), ThreadsafeFunctionCallMode::NonBlocking);
-                if status != napi::Status::Ok {
-                    println!("❌ Failed to call JS handler for Connected: {:?}", status);
-                }
-            }
-            Err(e) => {
-                println!("❌ Failed to serialize Connected event: {:?}", e);
-            }
-        }
-    }
-
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(25));
-
-    loop {
-        tokio::select! {
-            // Outgoing from application to client
-            maybe_msg = rx.recv() => {
-                match maybe_msg {
-                    Some(msg) => {
-                        if let Err(e) = write.send(tokio_tungstenite::tungstenite::Message::Text(msg)).await {
-                            tracing::warn!("write error ({}): {}", connection_id, e);
-                            should_remove = true;
-                            break;
-                        }
-                    },
-                    None => {
-                        tracing::debug!("sender closed for {}", connection_id);
-                        should_remove = true;
-                        break;
-                    }
-                }
-            }
-            // Incoming from client
-            incoming = read.next() => {
-                match incoming {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        let _ = connections.update_ping(&connection_id);
-                        if let Some(tsfn) = &handler {
-                            let evt = BrokerEvent::Message { connection_id: connection_id.clone(), data: text };
-                            match serde_json::to_string(&evt) {
-                                Ok(json) => {
-                                    let status = tsfn.call(Ok(json), ThreadsafeFunctionCallMode::NonBlocking);
-                                    if status != napi::Status::Ok {
-                                        println!("❌ Failed to call JS handler for Message: {:?}", status);
-                                    }
-                                }
-                                Err(e) => {
-                                    println!("❌ Failed to serialize Message event: {:?}", e);
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_bin))) => {
-                        // ignore binary for now
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
-                        if let Err(e) = write.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await {
-                            tracing::warn!("pong send error: {}", e);
-                        }
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
-                        // no-op
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => {
-                        // no-op
-                    }
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
-                        tracing::info!("client requested close: {}", connection_id);
-                        should_remove = true;
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        tracing::warn!("read error ({}): {}", connection_id, e);
-                        should_remove = true;
-                        break;
-                    }
-                    None => {
-                        tracing::info!("client disconnected: {}", connection_id);
-                        should_remove = true;
-                        break;
-                    }
-                }
-            }
-            // Heartbeat
-            _ = interval.tick() => {
-                // reserved for heartbeat handling
-            }
-        }
-    }
-
-    if should_remove {
-        let _ = connections.remove_connection(&connection_id);
-        if let Some(tsfn) = &handler {
-            let evt = BrokerEvent::Closed { connection_id: connection_id.clone() };
-            match serde_json::to_string(&evt) {
-                Ok(json) => {
-                    tracing::info!("🔌 Sending Closed event: {}", json);
-                    let status = tsfn.call(Ok(json), ThreadsafeFunctionCallMode::NonBlocking);
-                    if status != napi::Status::Ok {
-                        tracing::error!("❌ Failed to call JS handler for Closed: {:?}", status);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("❌ Failed to serialize Closed event: {:?}", e);
-                }
-            }
-        }
-        tracing::info!("WS removed: {}", connection_id);
     }
 }

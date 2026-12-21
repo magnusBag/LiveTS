@@ -43,6 +43,21 @@ export interface ServerOptions {
   port?: number;
   host?: string;
   app: Hono;
+  /** Port for the Rust WebSocket broker (default: port + 1). */
+  wsPort?: number;
+  /**
+   * Public WebSocket URL clients should connect to, including the path
+   * (e.g. `wss://example.com/livets-ws` behind a TLS proxy). When unset the
+   * browser derives it from its own location and `wsPort`.
+   */
+  wsPublicUrl?: string;
+  /**
+   * Origins allowed to open WebSocket connections (e.g. `https://example.com`;
+   * `'*'` allows any). Default: the HTTP server's own origin(s); when `host` is
+   * a wildcard address or `wsPublicUrl` is set, any origin whose hostname
+   * matches the request's Host header.
+   */
+  allowedOrigins?: string[];
 }
 
 export interface RenderOptions {
