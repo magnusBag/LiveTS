@@ -87,6 +87,49 @@ export {
   DEFAULT_MAX_ENTRIES
 } from './uploads';
 export {
+  EventContext,
+  installNondeterminismGuard,
+  isNondeterminismGuardInstalled,
+  runInComponentScope,
+  realNow,
+  realRandom,
+  _setNondeterminismWarningSink
+} from './event-context';
+export type { InputTap, NondeterministicKind } from './event-context';
+export {
+  TRACE_VERSION,
+  LIVETS_VERSION,
+  DEFAULT_REDACT_KEYS,
+  REDACTED,
+  parseTrace,
+  stringifyTrace,
+  isTraceInput,
+  stableStringify,
+  checksumState,
+  checksumHtml,
+  normalizeHtml,
+  createRedactor
+} from './trace';
+export type {
+  TraceRecord,
+  TraceInput,
+  TraceHeader,
+  TraceSnapshots,
+  MountRecord,
+  EventRecord,
+  TimerRecord,
+  MessageRecord,
+  UploadRecord,
+  UnmountRecord,
+  NondeterministicRecord,
+  CheckRecord,
+  ErrorRecord as TraceErrorRecord,
+  MarkRecord,
+  TruncatedRecord,
+  TraceRedactor,
+  RecordOptions
+} from './trace';
+export {
   LiveTSCheckError,
   isLiveTSCheckError,
   isStandardSchema,

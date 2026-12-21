@@ -60,6 +60,18 @@ Profiling: set `BENCH_SERVER_NODE_ARGS="--cpu-prof --cpu-prof-dir=/tmp/prof"`
 to pass extra Node flags to the server process, e.g.
 `BENCH_SERVER_NODE_ARGS="--cpu-prof --cpu-prof-dir=/tmp/prof" node bench/throughput.mjs --clients 10 --duration 5`.
 
+## Session recording overhead
+
+Benchmarks run with session recording off (`record: false`), although it is on
+by default outside production. Set `BENCH_RECORD=<dir>` to record every
+component's trace to `<dir>` and compare:
+
+```bash
+node bench/run-all.mjs --only roundtrip,throughput --out-dir /tmp/rec-off
+BENCH_RECORD=/tmp/traces node bench/run-all.mjs --only roundtrip,throughput --out-dir /tmp/rec-on
+node bench/report.mjs /tmp/rec-on /tmp/rec-off
+```
+
 ## Components used
 
 `lib/components.mjs` defines them in plain JS, so they run on both the current
