@@ -1,0 +1,26 @@
+{
+  "name": "{{name}}",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "{{honoNodeServer}}",
+    "@magnusbag/livets-client": "^{{livetsClient}}",
+    "@magnusbag/livets-core": "^{{livetsCore}}",
+    "@magnusbag/livets-rust-core": "^{{livetsRustCore}}",
+    "hono": "{{hono}}"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
