@@ -11,6 +11,8 @@
  */
 
 /** Receives a published payload. Errors are caught and logged by the caller. */
+import { defaultErrorReporter } from './errors';
+
 export type PubSubHandler = (payload: unknown, topic: string) => void | Promise<void>;
 
 /** Stops a subscription. Calling it more than once is harmless. */
@@ -32,8 +34,18 @@ export interface PubSubAdapter {
  * `publish`), so a handler that publishes again never re-enters itself, and
  * a throwing handler never affects other subscribers or the publisher.
  */
+export interface InMemoryPubSubOptions {
+  /** Called when a handler throws or rejects. Default: a coded LTS0010 log line. */
+  onHandlerError?: (topic: string, error: unknown) => void;
+}
+
 export class InMemoryPubSub implements PubSubAdapter {
   private topics: Map<string, Set<PubSubHandler>> = new Map();
+  private readonly onHandlerError: (topic: string, error: unknown) => void;
+
+  constructor(options: InMemoryPubSubOptions = {}) {
+    this.onHandlerError = options.onHandlerError ?? logHandlerError;
+  }
 
   publish(topic: string, payload: unknown): void {
     const handlers = this.topics.get(topic);
@@ -46,10 +58,10 @@ export class InMemoryPubSub implements PubSubAdapter {
         try {
           const result = handler(payload, topic);
           if (result && typeof (result as Promise<void>).catch === 'function') {
-            (result as Promise<void>).catch(e => logHandlerError(topic, e));
+            (result as Promise<void>).catch(e => this.onHandlerError(topic, e));
           }
         } catch (e) {
-          logHandlerError(topic, e);
+          this.onHandlerError(topic, e);
         }
       }
     });
@@ -82,5 +94,9 @@ export class InMemoryPubSub implements PubSubAdapter {
 }
 
 function logHandlerError(topic: string, error: unknown): void {
-  console.error(`Error in pub/sub handler for topic '${topic}':`, error);
+  defaultErrorReporter.report({
+    code: 'LTS0010',
+    message: `Error in pub/sub handler for topic '${topic}': ${error instanceof Error ? error.message : String(error)}`,
+    error
+  });
 }
