@@ -8,10 +8,11 @@
     "examples/*"
   ],
   "scripts": {
-    "build": "npm run build:rust && npm run build:core && npm run build:client",
+    "build": "npm run build:rust && npm run build:core && npm run build:client && npm run build:testing",
     "build:rust": "cd packages/rust-core && npm run build",
     "build:core": "cd packages/core && npm run build",
     "build:client": "cd packages/client && npm run build",
+    "build:testing": "cd packages/testing && npm run build",
     "dev": "npm run build && npm run dev:example",
     "dev:example": "cd examples/counter && npm run dev",
     "lint": "npm run lint:rust && npm run lint:ts",
@@ -24,7 +25,7 @@
     "format:check": "prettier --check 'packages/*/src/**/*.ts' 'examples/*/src/**/*.ts' 'examples/*/e2e/**/*.ts' 'examples/*/*.ts'",
     "format:rust": "cd packages/rust-core && cargo fmt --check",
     "test": "npm run test:rust && npm run test:unit",
-    "test:unit": "npm run test --if-present --workspace=packages/core --workspace=packages/client",
+    "test:unit": "npm run test --if-present --workspace=packages/core --workspace=packages/client --workspace=packages/testing && npm run test:unit --workspace=examples/counter",
     "test:e2e": "npm run test --workspace=examples/counter",
     "test:rust": "cd packages/rust-core && cargo test",
     "bench": "node bench/run-all.mjs",
@@ -34,7 +35,7 @@
     "clean:ts": "rm -rf packages/*/dist packages/*/build",
     "setup": "npm install && npm run build",
     "publish:all": "npm run build && npm run publish:packages",
-    "publish:packages": "cd packages/rust-core && npm publish --access public && cd ../core && npm publish --access public && cd ../client && npm publish --access public"
+    "publish:packages": "cd packages/rust-core && npm publish --access public && cd ../core && npm publish --access public && cd ../client && npm publish --access public && cd ../testing && npm publish --access public"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
