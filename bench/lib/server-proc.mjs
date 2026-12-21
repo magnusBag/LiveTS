@@ -4,7 +4,7 @@
 //   parent → {cmd:'stats'}  child → {type:'stats', rss, heapUsed, activeComponents, wsConnections, cpu}
 //   parent → {cmd:'gc'}     child → {type:'gc'}            (needs --expose-gc)
 //   parent → {cmd:'stop'}   child exits
-// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?}.
+// Config comes from env BENCH_SERVER = JSON {root, port, joinTimeoutMs?, devtools?}.
 
 import { loadLiveTS } from './common.mjs';
 import { makeComponents } from './components.mjs';
@@ -22,6 +22,8 @@ const opts = { app, port: cfg.port, host: 'localhost' };
 if (L.version === 'v2') {
   opts.wsPort = cfg.port + 1;
   if (cfg.joinTimeoutMs) opts.joinTimeoutMs = cfg.joinTimeoutMs;
+  // Older checkouts ignore this option
+  opts.devtools = cfg.devtools ?? false;
 }
 const server = new L.core.LiveTSServer(opts);
 server.registerComponent('/', BenchCounter, { title: 'bench' });
@@ -41,6 +43,7 @@ process.on('message', async msg => {
       heapUsed: m.heapUsed,
       external: m.external,
       ...server.getStats(),
+      devtools: typeof server.getDevtools === 'function' && server.getDevtools() !== undefined,
       cpuUserMs: cpu.user / 1000,
       cpuSystemMs: cpu.system / 1000
     });

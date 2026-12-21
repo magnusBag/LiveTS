@@ -35,6 +35,17 @@ export function getDecoratedEventMethod(instance: object, eventName: string): st
   return undefined;
 }
 
+/** Every event name declared with `@Event` on `instance`'s class chain. */
+export function getDecoratedEventNames(instance: object): string[] {
+  const names = new Set<string>();
+  let proto: object | null = Object.getPrototypeOf(instance);
+  while (proto && proto !== Object.prototype) {
+    for (const name of EVENT_REGISTRY.get(proto)?.keys() ?? []) names.add(name);
+    proto = Object.getPrototypeOf(proto);
+  }
+  return [...names];
+}
+
 function assertValidEventName(name: string, what: string): void {
   if (typeof name !== 'string' || name.length === 0 || name.startsWith('_')) {
     throw new Error(
