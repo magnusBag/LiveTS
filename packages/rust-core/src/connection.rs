@@ -2,15 +2,18 @@
 
 use crate::types::*;
 use dashmap::DashMap;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{error::TrySendError, Sender};
+use tokio_util::sync::CancellationToken;
 
 /// Information about a WebSocket connection
 #[derive(Debug, Clone)]
 pub struct Connection {
     pub component_ids: Vec<ComponentId>,
     pub last_ping: std::time::Instant,
-    // Outbound sender to write messages to this connection's websocket task
-    pub sender: Option<UnboundedSender<String>>,
+    /// Outbound sender (bounded) to write messages to this connection's websocket task
+    pub sender: Option<Sender<String>>,
+    /// Cancelled to make the connection's websocket task close the socket
+    pub closer: Option<CancellationToken>,
 }
 
 impl Connection {
@@ -19,6 +22,7 @@ impl Connection {
             component_ids: Vec::new(),
             last_ping: std::time::Instant::now(),
             sender: None,
+            closer: None,
         }
     }
 
@@ -32,8 +36,9 @@ impl Connection {
         self.component_ids.retain(|id| id != component_id);
     }
 
-    pub fn attach_sender(&mut self, sender: UnboundedSender<String>) {
+    pub fn attach_sender(&mut self, sender: Sender<String>, closer: CancellationToken) {
         self.sender = Some(sender);
+        self.closer = Some(closer);
     }
 }
 
@@ -59,9 +64,14 @@ impl ConnectionManager {
     }
 
     /// Attaches an outbound sender to an existing connection
-    pub fn attach_sender(&self, conn_id: &ConnectionId, sender: UnboundedSender<String>) -> Result<()> {
+    pub fn attach_sender(
+        &self,
+        conn_id: &ConnectionId,
+        sender: Sender<String>,
+        closer: CancellationToken,
+    ) -> Result<()> {
         if let Some(mut conn) = self.connections.get_mut(conn_id) {
-            conn.attach_sender(sender);
+            conn.attach_sender(sender, closer);
             Ok(())
         } else {
             Err(LiveTSError::ConnectionNotFound(conn_id.clone()))
@@ -101,7 +111,7 @@ impl ConnectionManager {
         // Add connection to component mapping
         self.component_to_connections
             .entry(component_id)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(conn_id);
 
         Ok(())
@@ -131,14 +141,10 @@ impl ConnectionManager {
     }
 
     /// Broadcasts data to all connections associated with a component
-    pub async fn broadcast_to_component(
-        &self,
-        component_id: &ComponentId,
-        data: &str,
-    ) -> Result<()> {
+    pub fn broadcast_to_component(&self, component_id: &ComponentId, data: &str) -> Result<()> {
         if let Some(connections) = self.component_to_connections.get(component_id) {
             for conn_id in connections.iter() {
-                if let Err(e) = self.send_to_connection(conn_id, data).await {
+                if let Err(e) = self.send_to_connection(conn_id, data) {
                     tracing::warn!("Failed to send to connection {}: {}", conn_id, e);
                 }
             }
@@ -146,23 +152,33 @@ impl ConnectionManager {
         Ok(())
     }
 
-    /// Sends data to a specific connection
-    pub async fn send_to_connection(
-        &self,
-        conn_id: &ConnectionId,
-        data: &str,
-    ) -> Result<()> {
-        if let Some(conn) = self.connections.get(conn_id) {
-            if let Some(sender) = &conn.sender {
-                sender
-                    .send(data.to_string())
-                    .map_err(|e| LiveTSError::WebSocketError(format!("Send failed: {}", e)))?;
-                Ok(())
-            } else {
-                Err(LiveTSError::WebSocketError("No sender attached to connection".into()))
+    /// Sends data to a specific connection without blocking.
+    ///
+    /// The per-connection outbound queue is bounded. If it is full the client is
+    /// not keeping up: the connection is closed instead of buffering without limit
+    /// or blocking the caller.
+    pub fn send_to_connection(&self, conn_id: &ConnectionId, data: &str) -> Result<()> {
+        let conn = self
+            .connections
+            .get(conn_id)
+            .ok_or_else(|| LiveTSError::ConnectionNotFound(conn_id.clone()))?;
+        let sender = conn.sender.as_ref().ok_or_else(|| {
+            LiveTSError::WebSocketError("No sender attached to connection".into())
+        })?;
+        match sender.try_send(data.to_string()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(connection_id = %conn_id, "outbound queue full; closing slow client");
+                if let Some(closer) = &conn.closer {
+                    closer.cancel();
+                }
+                Err(LiveTSError::WebSocketError(
+                    "Outbound queue full; slow client closed".into(),
+                ))
             }
-        } else {
-            Err(LiveTSError::ConnectionNotFound(conn_id.clone()))
+            Err(TrySendError::Closed(_)) => Err(LiveTSError::WebSocketError(
+                "Send failed: connection closed".into(),
+            )),
         }
     }
 

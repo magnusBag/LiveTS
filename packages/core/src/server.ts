@@ -34,11 +34,17 @@ export class LiveTSServer {
   private port: number;
   private host: string;
   private app: Hono;
+  private wsPort: number;
+  private wsPublicUrl?: string;
+  private allowedOrigins?: string[];
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
     this.host = options.host ?? 'localhost';
     this.app = options.app;
+    this.wsPort = options.wsPort ?? this.port + 1;
+    this.wsPublicUrl = options.wsPublicUrl;
+    this.allowedOrigins = options.allowedOrigins;
 
     // Initialize Rust engine/broker if available
     if (LiveTSEngine) {
@@ -136,8 +142,10 @@ export class LiveTSServer {
   async close(): Promise<void> {
     if (this.rustBroker) {
       try {
-        this.rustBroker.stop();
-      } catch {}
+        await this.rustBroker.stop();
+      } catch (e) {
+        console.error('Failed to stop Rust broker:', e);
+      }
     }
 
     // Clean up active components
@@ -155,7 +163,7 @@ export class LiveTSServer {
     return {
       activeComponents: this.activeComponents.size,
       registeredRoutes: this.components.size,
-      wsConnections: 0 // TODO: Add connection count method to Rust broker
+      wsConnections: this.rustBroker?.connectionCount ?? 0
     };
   }
 
@@ -199,10 +207,31 @@ export class LiveTSServer {
     if (!this.rustBroker) {
       throw new Error('Rust broker is not available');
     }
-    // Use dedicated WebSocket port for optimal performance
-    const wsPort = this.port + 1;
-    this.rustBroker.listen(this.host, wsPort);
-    console.log(`🦀 Rust WebSocket broker listening on ws://${this.host}:${wsPort}/livets-ws`);
+    // Dedicated WebSocket port; throws (instead of crashing Node) if it is in use
+    const boundPort = this.rustBroker.listen(this.host, this.wsPort, {
+      path: LiveTSServer.WS_PATH,
+      allowedOrigins: this.getBrokerAllowedOrigins()
+    });
+    this.wsPort = boundPort;
+    console.log(`🦀 Rust WebSocket broker listening on ws://${this.host}:${boundPort}${LiveTSServer.WS_PATH}`);
+  }
+
+  private static readonly WS_PATH = '/livets-ws';
+
+  /**
+   * Origins the broker accepts. `undefined` lets the broker fall back to a
+   * same-host check (Origin hostname must equal the Host header's hostname).
+   */
+  private getBrokerAllowedOrigins(): string[] | undefined {
+    if (this.allowedOrigins) return this.allowedOrigins;
+    const wildcardHosts = ['0.0.0.0', '::', '[::]', ''];
+    if (this.wsPublicUrl || wildcardHosts.includes(this.host)) return undefined;
+    const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'];
+    const hosts = loopback.includes(this.host) ? ['localhost', '127.0.0.1', '[::1]'] : [this.host];
+    return hosts.flatMap(h => {
+      const hostPart = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+      return [`http://${hostPart}:${this.port}`, `https://${hostPart}:${this.port}`];
+    });
   }
 
   private async handleBrokerEvent(evtJson: string): Promise<void> {
@@ -683,7 +712,7 @@ export class LiveTSServer {
 
     // If broker is active, inject a global override for the client to use
     const wsOverrideScript = this.rustBroker
-      ? `<script>window.LIVETS_WS_URL = "${this.getBrokerWsUrl()}";</script>`
+      ? `<script>window.LIVETS_WS_URL = ${this.getBrokerWsUrl()};</script>`
       : '';
 
     return `<!DOCTYPE html>
@@ -707,12 +736,18 @@ export class LiveTSServer {
 </html>`;
   }
 
+  /**
+   * Returns a JavaScript expression (for the inline layout script) that
+   * evaluates to the broker URL. Without `wsPublicUrl` the browser derives
+   * protocol and hostname from its own location, so TLS and non-local hosts work.
+   */
   private getBrokerWsUrl(): string {
-    const wsPort = this.port + 1;
-    // We default to ws:// for dev server; users can front with TLS if needed
-    const protocol = 'ws://';
-    const host = this.host;
-    return `${protocol}${host}:${wsPort}`;
+    if (this.wsPublicUrl) {
+      // Escape '<' so the value cannot terminate the inline <script>.
+      return JSON.stringify(this.wsPublicUrl).replace(/</g, '\\u003c');
+    }
+    const path = JSON.stringify(LiveTSServer.WS_PATH);
+    return `(location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.hostname + ':' + ${Number(this.wsPort)} + ${path}`;
   }
 
   private getFallbackConnectorScript(): string {
