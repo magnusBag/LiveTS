@@ -3,6 +3,7 @@
  */
 
 import { LiveView } from './live-view';
+import { escapeHtml } from './utils';
 import type { ComponentProps, RenderOptions } from './types';
 
 export class ComponentRenderer {
@@ -63,19 +64,23 @@ export class ComponentRenderer {
     const styles = options?.styles ?? [];
 
     const metaTags = Object.entries(meta)
-      .map(([key, value]) => `<meta name="${key}" content="${value}">`)
+      .map(([key, value]) => `<meta name="${escapeHtml(key)}" content="${escapeHtml(String(value))}">`)
       .join('\n    ');
 
-    const styleTags = styles.map(href => `<link rel="stylesheet" href="${href}">`).join('\n    ');
+    const styleTags = styles
+      .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
+      .join('\n    ');
 
-    const scriptTags = scripts.map(src => `<script src="${src}"></script>`).join('\n    ');
+    const scriptTags = scripts
+      .map(src => `<script src="${escapeHtml(src)}"></script>`)
+      .join('\n    ');
 
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${escapeHtml(title)}</title>
     ${metaTags}
     ${styleTags}
 </head>
