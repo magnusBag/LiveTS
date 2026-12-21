@@ -34,6 +34,7 @@
     "build:watch": "rollup -c --watch",
     "dev": "rollup -c --watch",
     "clean": "rm -rf dist",
+    "test": "tsx --test src/__tests__/*.test.ts",
     "lint": "eslint src --ext .js,.ts",
     "lint:fix": "eslint src --ext .js,.ts --fix"
   },

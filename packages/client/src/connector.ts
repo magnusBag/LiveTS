@@ -23,6 +23,8 @@
  * ([data-livets-id=componentId]); "" is the root itself. See below.
  */
 
+import { planDispatch, type Binding, type EventLike } from './bindings';
+
 const str = (value: unknown): string => (value == null ? '' : String(value));
 
 // ===== DOM patching (protocol v2) =====
@@ -467,15 +469,6 @@ function eventMeta(event: Event): EventMeta | undefined {
   };
 }
 
-/** Matches ts-on:<type> with optional modifiers, e.g. ts-on:click.prevent.stop */
-const EVENT_ATTR = /^ts-on:([a-z]+)((?:\.[a-z]+)*)$/;
-
-interface Binding {
-  attrName: string;
-  handler: string;
-  modifiers: Set<string>;
-}
-
 // ===== Live navigation =====
 //
 // Links marked `ts-nav` are followed without a page reload: the client fetches
@@ -681,8 +674,9 @@ class LiveTSConnector {
   private nextRef = 0;
   private pending: Map<number, PendingEvent> = new Map();
   private loadingCounts: Map<Element, number> = new Map();
-  private debounceTimers: WeakMap<Element, number> = new WeakMap();
-  private throttleState: WeakMap<Element, { last: number; timer: number | null }> = new WeakMap();
+  private debounceTimers: WeakMap<Element, Map<string, number>> = new WeakMap();
+  private throttleState: WeakMap<Element, Map<string, { last: number; timer: number | null }>> =
+    new WeakMap();
 
   constructor() {
     startHooks(json => this.sendHookFrame(json));
@@ -860,55 +854,44 @@ class LiveTSConnector {
 
   // ----- Outgoing events -----
 
+  /**
+   * Two document listeners per delegated event: one in the capture phase for
+   * `.capture` bindings (they fire before the event reaches the target), one
+   * in the bubble phase for the others. See planDispatch in bindings.ts.
+   */
   private setupEventDelegation(): void {
     for (const domType of Object.keys(DELEGATED_EVENTS)) {
-      document.addEventListener(domType, e => this.handleEvent(e));
+      document.addEventListener(domType, e => this.handleEvent(e, true), true);
+      document.addEventListener(domType, e => this.handleEvent(e, false));
     }
   }
 
-  /**
-   * Finds the closest element (from the event target up) bound to this event
-   * type; with `targetOnly`, only the target itself.
-   */
-  private findBinding(
-    start: Element | null,
-    type: string,
-    targetOnly = false
-  ): [Element, Binding] | null {
-    for (let el = start; el; el = targetOnly ? null : el.parentElement) {
-      for (const attr of Array.from(el.attributes)) {
-        const match = EVENT_ATTR.exec(attr.name);
-        if (match && match[1] === type) {
-          return [
-            el,
-            {
-              attrName: attr.name,
-              handler: attr.value,
-              modifiers: new Set(match[2]!.split('.').filter(Boolean))
-            }
-          ];
-        }
-      }
-    }
-    return null;
-  }
-
-  private handleEvent(event: Event): void {
-    if (event.type === 'change') this.maybeUpload(event.target);
+  private handleEvent(event: Event, capturePhase: boolean): void {
+    if (!capturePhase && event.type === 'change') this.maybeUpload(event.target);
 
     const type = DELEGATED_EVENTS[event.type];
     if (!type) return;
     const target = event.target instanceof Element ? event.target : null;
-    const found = this.findBinding(target, type, TARGET_ONLY_EVENTS.has(type));
-    if (!found) return;
-    const [element, binding] = found;
+    const plan = planDispatch(target, type, event as EventLike, TARGET_ONLY_EVENTS.has(type));
+    for (const { element, binding } of plan) {
+      if (binding.modifiers.has('capture') !== capturePhase) continue;
+      this.fireBinding(event, type, element, binding);
+      if (binding.modifiers.has('stop')) {
+        // Like stopPropagation() in a DOM listener of this phase: a capture
+        // binding keeps the event from reaching the elements inside it
+        // (bubble bindings included); a bubble binding keeps it from window.
+        event.stopPropagation();
+        return;
+      }
+    }
+  }
 
+  private fireBinding(event: Event, type: string, element: Element, binding: Binding): void {
     const componentElement = element.closest<HTMLElement>('[data-livets-id]');
     const componentId = componentElement?.dataset.livetsId;
     if (!binding.handler || !componentId) return;
 
     if (type === 'submit' || binding.modifiers.has('prevent')) event.preventDefault();
-    if (binding.modifiers.has('stop')) event.stopPropagation();
     if (binding.modifiers.has('once')) element.removeAttribute(binding.attrName);
 
     const submitter = type === 'submit' ? ((event as SubmitEvent).submitter ?? null) : null;
@@ -919,25 +902,34 @@ class LiveTSConnector {
     if (type === 'input') {
       const debounce = msAttr(element, 'ts-debounce');
       if (debounce !== null) {
-        window.clearTimeout(this.debounceTimers.get(element));
-        this.debounceTimers.set(element, window.setTimeout(fire, debounce));
+        const timers = this.timersFor(this.debounceTimers, element);
+        window.clearTimeout(timers.get(binding.attrName));
+        timers.set(binding.attrName, window.setTimeout(fire, debounce));
         return;
       }
       const throttle = msAttr(element, 'ts-throttle');
       if (throttle !== null) {
-        this.throttle(element, throttle, fire);
+        this.throttle(element, binding.attrName, throttle, fire);
         return;
       }
     }
     fire();
   }
 
+  /** Per-element, per-binding state (one element may carry several bindings). */
+  private timersFor<T>(map: WeakMap<Element, Map<string, T>>, element: Element): Map<string, T> {
+    let timers = map.get(element);
+    if (!timers) map.set(element, (timers = new Map()));
+    return timers;
+  }
+
   /** Leading + trailing throttle: at most one send per `ms` for this element. */
-  private throttle(element: Element, ms: number, fire: () => void): void {
-    let state = this.throttleState.get(element);
+  private throttle(element: Element, attrName: string, ms: number, fire: () => void): void {
+    const states = this.timersFor(this.throttleState, element);
+    let state = states.get(attrName);
     if (!state) {
       state = { last: -Infinity, timer: null };
-      this.throttleState.set(element, state);
+      states.set(attrName, state);
     }
     const now = Date.now();
     if (now - state.last >= ms && state.timer === null) {
