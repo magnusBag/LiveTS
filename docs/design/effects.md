@@ -42,7 +42,7 @@ An effect is a string `<kind>:<target>`, plus the bare word `timer`.
 | `env:<NAME>`                                   | Read (or set) one environment variable.                                           | `this.fx.env(name)`; ambient `process.env`.                                   |
 | `pubsub:<topic>.<publish\|subscribe>`          | `this.broadcast(topic)` / `this.subscribe(topic)`.                                | LiveView's own pub/sub methods.                                               |
 | `timer`                                        | `this.setTimeout` / `this.setInterval`.                                           | LiveView's own timers.                                                        |
-| `proc:<command>`                               | Start a child process (`child_process.*`).                                        | Ambient `child_process`.                                                      |
+| `proc:<command>`, `proc:worker`                | Start a child process (`child_process.*`) or a worker thread.                     | Ambient `child_process`, `new Worker`.                                        |
 | `<kind>:<anything>` (custom, e.g. `mail:send`) | Whatever the app says it means.                                                   | `this.fx.run('mail:send', fn)`, `this.fx.has(...)`.                           |
 
 Wildcards: `*` matches any run of characters except `/`; `**` matches
@@ -134,6 +134,14 @@ patches, once per process:
   functions
 - `process.env` (replaced by a Proxy over the original object)
 - `child_process.spawn/exec/execFile/fork` and their `*Sync` versions
+- `worker_threads.Worker` (creating one needs `proc:worker`)
+
+An allowed ambient call runs its original synchronously with checks off, so
+Node's own work inside it (`spawn` copying `process.env`, an HTTP agent
+opening its socket) is not reported as the handler's. A handful of variables
+that Node reads for itself, also asynchronously on a handler's behalf
+(`NODE_DEBUG`, `WATCH_REPORT_DEPENDENCIES`, ...), are not checked; they
+configure Node and hold no secrets.
 
 Every handler, mount, render, timer and pub/sub callback of a checked
 component runs inside an `AsyncLocalStorage` scope that carries its allowed
@@ -144,8 +152,9 @@ async context, a global `setTimeout`, `setImmediate`, `process.nextTick` or
 promise continuation started by a handler is still checked against that
 handler's declarations, also after the handler has returned.
 
-What layer (b) does **not** catch (each of these has a test in
-`packages/core/src/__tests__/effects-ambient.test.ts` that shows the bypass):
+What layer (b) does **not** catch (each of these, except native addons, has a
+test in `packages/core/src/__tests__/effects-ambient.test.ts` that shows the
+bypass working):
 
 1. **References captured before the patch.** `const { readFileSync } = require('fs')`
    or `const f = globalThis.fetch` evaluated at import time, before the first
@@ -158,18 +167,24 @@ What layer (b) does **not** catch (each of these has a test in
    or `AsyncLocalStorage.snapshot()` captured outside, or an event emitter
    whose listener was registered outside the scope and is emitted from a
    socket callback, runs with no scope and is not checked.
-3. **Child processes and worker threads.** `proc:<command>` gates the spawn,
-   but whatever the child (or a `new Worker(...)`) does afterwards is not seen:
-   it has its own globals and no scope. Workers are not gated at all.
+3. **Child processes and worker threads, once started.** `proc:<command>`
+   and `proc:worker` gate starting one, but whatever the child or worker
+   does afterwards is not seen: it has its own globals and no scope.
 4. **Native addons and internal bindings** (`process.binding('fs')`,
    any `.node` module) call the OS directly.
-5. **Functions not on the list** (`fs.realpath`, `fs.lstat`, `dgram`,
+5. **Async work started by `render()`.** `render()` is synchronous, so its
+   scope is a plain variable (one `AsyncLocalStorage.run` less per event):
+   calls render makes are checked, but a promise continuation it schedules
+   runs in the enclosing scope. Render should not start async work anyway.
+6. **Functions not on the list** (`fs.realpath`, `fs.lstat`, `dgram`,
    `dns`, `http2`, `fs.watch`, ...). `dgram`/`dns`/`http2` are candidates for
    later; `realpath`/`lstat` are left out on purpose because Node's module
    loader calls them.
-6. **Code inside a trusted capability call** (an adapter, or a callback an
-   adapter invokes) is not checked; that is the trust model above.
-7. **A component that overrides `handleEvent`** bypasses the scoped dispatch
+7. **An adapter's own code** inside a capability call is not checked; that
+   is the trust model above. Function arguments passed to an adapter
+   operation (a transaction body) are bound to the caller's scope and are
+   checked.
+8. **A component that overrides `handleEvent`** bypasses the scoped dispatch
    (the same caveat the allowlist already has).
 
 So layer (b) turns the likeliest agent mistake (calling `fetch` or `fs`
@@ -341,7 +356,9 @@ belongs with the rest of `livets check`.
 
 ## Cost
 
-One `AsyncLocalStorage.run` per handler, render, timer and pub/sub callback of
-a checked component, plus a `getStore()` per patched call. The measured
+One `AsyncLocalStorage.run` per handler, `mount()`, timer and pub/sub callback
+of a checked component, a plain variable swap for `render()`, plus a
+`getStore()` per patched call. Scopes are immutable and cached per component
+instance, so an event allocates nothing for them. The measured
 overhead per event is in `bench/RESULTS.md` ("Declared effects"). Unchecked
 components pay nothing.

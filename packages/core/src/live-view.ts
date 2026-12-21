@@ -17,6 +17,7 @@ import {
   getMethodEffects,
   getStaticEffects,
   runInEffectScope,
+  runInSyncEffectScope,
   validateEffects,
   type EffectCapabilities,
   type EffectPhase,
@@ -142,6 +143,8 @@ export abstract class LiveView<
   private _disposed = false;
   private uploadConfigs: Map<string, ResolvedUploadConfig> = new Map();
   private _fx?: EffectCapabilities;
+  /** Effect scopes by phase/label/extra effects; immutable, so reused per event. */
+  private _scopes?: Map<string, EffectScope>;
 
   constructor(props: Props = {} as Props) {
     // Component IDs are always server-generated; never derived from props/query.
@@ -664,14 +667,22 @@ export abstract class LiveView<
   ): T {
     const runtime = this._effectRuntime();
     if (!runtime.isChecked(this)) return fn();
-    if (runtime.ambient) installAmbientInterception();
-    let declared: readonly string[] = [];
-    if (phase !== 'render') {
-      const own = methodName === undefined ? undefined : getMethodEffects(this, methodName);
-      const base = getStaticEffects(this.constructor) ?? [];
-      declared = own || extra ? [...new Set([...base, ...(own ?? []), ...(extra ?? [])])] : base;
+    const key = extra ? `${phase}\0${label}\0${extra.join('\0')}` : `${phase}\0${label}`;
+    this._scopes ??= new Map();
+    let scope = this._scopes.get(key);
+    if (!scope || scope.runtime !== runtime) {
+      if (runtime.ambient) installAmbientInterception();
+      let declared: readonly string[] = [];
+      if (phase !== 'render') {
+        const own = methodName === undefined ? undefined : getMethodEffects(this, methodName);
+        const base = getStaticEffects(this.constructor) ?? [];
+        declared = own || extra ? [...new Set([...base, ...(own ?? []), ...(extra ?? [])])] : base;
+      }
+      scope = runtime.createScope(this, phase, label, declared);
+      this._scopes.set(key, scope);
     }
-    return runInEffectScope(runtime.createScope(this, phase, label, declared), fn);
+    // render() is synchronous: a plain variable is enough (and cheaper)
+    return phase === 'render' ? runInSyncEffectScope(scope, fn) : runInEffectScope(scope, fn);
   }
 
   /** The scope `this.fx` and LiveView's own APIs check against. */

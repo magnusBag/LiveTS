@@ -255,15 +255,20 @@ function globToRegExp(glob: string): RegExp {
 /** Compiled set of declared effects. */
 export class EffectMatcher {
   private readonly patterns: RegExp[];
+  /** Answers for effect strings seen before (the same few repeat every event). */
+  private readonly memo = new Map<string, boolean>();
   constructor(readonly declared: readonly string[]) {
     this.patterns = declared.map(globToRegExp);
   }
   /** True if any candidate spelling of the requested effect is declared. */
   allows(candidates: readonly string[]): boolean {
-    for (const p of this.patterns) {
-      for (const c of candidates) if (p.test(c)) return true;
+    const key = candidates.length === 1 ? candidates[0]! : candidates.join('\n');
+    let allowed = this.memo.get(key);
+    if (allowed === undefined) {
+      allowed = this.patterns.some(p => candidates.some(c => p.test(c)));
+      if (this.memo.size < 1000) this.memo.set(key, allowed);
     }
-    return false;
+    return allowed;
   }
 }
 
@@ -346,12 +351,17 @@ export interface EffectScope {
 }
 
 const storage = new AsyncLocalStorage<EffectScope>();
+/**
+ * Scope of synchronous code (render()), set without AsyncLocalStorage: one
+ * `run` less per event. It covers what render() calls synchronously.
+ */
+let syncScope: EffectScope | undefined;
 /** Synchronous trust for the original call behind an allowed ambient check. */
 let trustedDepth = 0;
 
 /** The scope of the code running now, if any. */
 export function currentEffectScope(): EffectScope | undefined {
-  return storage.getStore();
+  return syncScope ?? storage.getStore();
 }
 
 /** Runs `fn` in `scope` (its async continuations stay in it). */
@@ -359,10 +369,23 @@ export function runInEffectScope<T>(scope: EffectScope, fn: () => T): T {
   return storage.run(scope, fn);
 }
 
+/** Runs synchronous `fn` in `scope`, for the duration of the call only. */
+export function runInSyncEffectScope<T>(scope: EffectScope, fn: () => T): T {
+  const previous = syncScope;
+  syncScope = scope;
+  try {
+    return fn();
+  } finally {
+    syncScope = previous;
+  }
+}
+
 /** Runs `fn` with ambient checks off, for the rest of its async continuations. */
 function runTrusted<T>(scope: EffectScope | undefined, fn: () => T): T {
   if (!scope || scope.trusted) return fn();
-  return storage.run({ ...scope, trusted: true }, fn);
+  const trusted = { ...scope, trusted: true };
+  if (syncScope) return runInSyncEffectScope(trusted, () => storage.run(trusted, fn));
+  return storage.run(trusted, fn);
 }
 
 /** Runs `fn` synchronously with ambient checks off (internal, effects-ambient.ts). */
@@ -378,7 +401,7 @@ export function runSyncTrusted<T>(fn: () => T): T {
 /** The scope an ambient check applies to: undefined outside scopes and in trusted code. */
 export function ambientScope(): EffectScope | undefined {
   if (trustedDepth > 0) return undefined;
-  const scope = storage.getStore();
+  const scope = syncScope ?? storage.getStore();
   return scope && !scope.trusted ? scope : undefined;
 }
 
