@@ -649,7 +649,9 @@ describe('MCP tools', () => {
     const { id, token, component } = await renderPage(app);
     await server.handleJoin('conn-1', id, token);
     (component as any).setState({ count: 42 });
-    await sleep(10);
+    // Queued behind the server render, so it resolves once that has run
+    await new Promise(r => setImmediate(r));
+    await (server as any).enqueueComponentTask(id, 'test', async () => {});
     await server.handleLeave('conn-1', id);
     const r = await callTool(app, 'get_recent_activity', { componentId: id });
     assert.ok(!r.isError);

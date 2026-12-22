@@ -121,7 +121,13 @@ async function joined(
     const base = renders.get(id)!;
     return () => renders.get(id)! - base;
   })();
-  return { server, sent, id, component, rendersSince };
+  // Resolves once every server render requested so far has run. It queues an
+  // empty task behind them, so it does not depend on how fast the machine is.
+  const settled = async () => {
+    await nextTurn();
+    await (server as any).enqueueComponentTask(id, 'test', async () => {});
+  };
+  return { server, sent, id, component, rendersSince, settled };
 }
 
 const kinds = (sent: Sent) => sent.map(([, f]) => f[0]);
@@ -157,10 +163,10 @@ test('a handler that changes state renders and the patch carries the ref', async
 });
 
 test('setState back to the rendered value counts as no change', async () => {
-  const { server, sent, id, component, rendersSince } = await joined();
+  const { server, sent, id, component, rendersSince, settled } = await joined();
   component.set(5);
   component.set(0); // back to what was rendered last
-  await sleep(5);
+  await settled();
   assert.equal(rendersSince(), 0);
   assert.equal(sent.length, 0);
   await server.handleClientEvent('c1', id, 'nothing', {}, 3);
@@ -168,22 +174,22 @@ test('setState back to the rendered value counts as no change', async () => {
 });
 
 test('a timer/pub-sub style no-op update renders nothing and sends nothing', async () => {
-  const { sent, component, rendersSince } = await joined();
+  const { sent, component, rendersSince, settled } = await joined();
   component.set(0);
-  await sleep(5);
+  await settled();
   assert.equal(rendersSince(), 0);
   assert.equal(sent.length, 0);
 });
 
 test('an array mutated in place and passed to setState still renders', async () => {
-  const { server, sent, id, component } = await joined();
+  const { server, sent, id, component, settled } = await joined();
   await server.handleClientEvent('c1', id, 'pushItem', {}, 4);
   assert.equal(patches(sent).length, 1);
   assert.match(JSON.stringify(sent), /x/);
   // Outside an event too
   sent.length = 0;
   component.push('y');
-  await sleep(5);
+  await settled();
   assert.equal(patches(sent).length, 1);
 });
 
@@ -212,18 +218,18 @@ test('render reading a module variable: skipped unless forceRender() is called',
 });
 
 test('forceRender() outside an event pushes a patch', async () => {
-  const { sent, component, rendersSince } = await joined();
+  const { sent, component, rendersSince, settled } = await joined();
   banner = 'from a timer';
   component.force();
   component.force();
-  await sleep(5);
+  await settled();
   assert.equal(rendersSince(), 1);
   const p = patches(sent);
   assert.equal(p.length, 1);
   assert.match(JSON.stringify(p[0]), /from a timer/);
   // The flag is cleared by the render
   component.set(0);
-  await sleep(5);
+  await settled();
   assert.equal(rendersSince(), 1);
 });
 
@@ -250,40 +256,43 @@ test('N setState calls in one handler: one render, one patch frame', async () =>
 });
 
 test('N setState calls in one tick outside an event: one render, one frame', async () => {
-  const { sent, component, rendersSince } = await joined();
+  const { sent, component, rendersSince, settled } = await joined();
   for (let i = 1; i <= 20; i++) component.set(i);
-  await sleep(5);
+  await settled();
   assert.equal(rendersSince(), 1);
   assert.equal(sent.length, 1);
   assert.match(JSON.stringify(sent[0]), /20/);
 });
 
 test('updates from separate callbacks in the same event-loop turn are coalesced', async () => {
-  const { sent, component, rendersSince } = await joined();
+  const { sent, component, rendersSince, settled } = await joined();
   // e.g. several pub/sub messages delivered by an adapter, one callback each
   await nextTurn();
   for (let i = 1; i <= 5; i++) setImmediate(() => component.set(i));
-  await sleep(10);
+  await nextTurn(); // the callbacks run
+  await settled();
   assert.equal(rendersSince(), 1);
   assert.equal(sent.length, 1);
   assert.match(JSON.stringify(sent[0]), /5/);
 });
 
 test('renderBatchMs coalesces updates spread over the window into one frame', async () => {
-  const { sent, component, rendersSince } = await joined(Skippy, { renderBatchMs: 40 });
+  const { sent, component, rendersSince, settled } = await joined(Skippy, { renderBatchMs: 40 });
   component.set(1);
-  await sleep(5);
+  await nextTurn();
   component.set(2);
-  await sleep(5);
+  await nextTurn();
   component.set(3);
   assert.equal(sent.length, 0, 'still inside the window');
   await sleep(60);
+  await settled();
   assert.equal(rendersSince(), 1);
   assert.equal(sent.length, 1);
   assert.match(JSON.stringify(sent[0]), /3/);
   // A later update opens a new window
   component.set(4);
   await sleep(60);
+  await settled();
   assert.equal(sent.length, 2);
 });
 
@@ -296,22 +305,24 @@ test('renderBatchMs does not delay client events', async () => {
 });
 
 test('a pending server render is skipped when a client event already rendered the change', async () => {
-  const { server, sent, id, component, rendersSince } = await joined(Skippy, {
+  const { server, sent, id, component, rendersSince, settled } = await joined(Skippy, {
     renderBatchMs: 20
   });
   component.set(7); // schedules a server render in 20 ms
   await server.handleClientEvent('c1', id, 'inc', {}, 12); // renders n = 8 now
   await sleep(40);
+  await settled();
   assert.equal(rendersSince(), 1);
   assert.deepEqual(kinds(sent), ['p']);
   assert.match(JSON.stringify(sent[0]), /8/);
 });
 
 test('a hook push after setState is still sent after that render, with batching', async () => {
-  const { sent, component } = await joined(Skippy, { renderBatchMs: 15 });
+  const { sent, component, settled } = await joined(Skippy, { renderBatchMs: 15 });
   component.set(3);
   component.hookPush('after-render');
   await sleep(40);
+  await settled();
   assert.deepEqual(kinds(sent), ['p', 'h']);
 });
 
