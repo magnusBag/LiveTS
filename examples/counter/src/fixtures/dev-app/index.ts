@@ -14,7 +14,7 @@ import { DevCounter } from './counter';
 
 const PORT = Number(process.env.PORT ?? 4350);
 const app = new Hono();
-// `livets dev` sets LIVETS_DEV=1 and a LIVETS_SECRET shared by every restart
+// `livets dev` turns on `devReload` and sets a LIVETS_SECRET shared by every restart
 const server = new LiveTSServer({ app, port: PORT });
 
 server.registerComponent('/', DevCounter, { title: 'Dev reload', styles: ['/style.css'] });

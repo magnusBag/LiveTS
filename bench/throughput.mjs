@@ -14,7 +14,8 @@ import {
   round,
   mb,
   emit,
-  argValue
+  argValue,
+  serverFeatures
 } from './lib/common.mjs';
 import { startServer, openClient } from './lib/client.mjs';
 
@@ -113,6 +114,7 @@ emit({
   version: L.version,
   root: path.basename(root),
   rev: gitRev(root),
+  features: serverFeatures(),
   durationS: DURATION_S,
   levels
 });

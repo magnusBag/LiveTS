@@ -14,6 +14,7 @@ mod cache;
 mod connection;
 mod differ;
 mod parser;
+mod ratelimit;
 mod types;
 
 use broker::{BrokerConfig, BrokerEvent, BrokerServer};
@@ -85,8 +86,29 @@ impl LiveTSEngine {
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
+    /// Same as `renderComponentMessage`, but parses and diffs on a libuv
+    /// worker thread and returns a Promise, so a large diff does not block the
+    /// Node event loop. The strings are copied into Rust on the calling thread;
+    /// everything else runs off it. Diff errors reject the Promise.
+    ///
+    /// The hop to the thread pool and back costs more than diffing a small
+    /// component, so callers should only use this above a size threshold.
+    #[napi(ts_return_type = "Promise<string | null>")]
+    pub fn render_component_message_async(
+        &self,
+        component_id: String,
+        old_html: String,
+        new_html: String,
+    ) -> AsyncTask<DiffTask> {
+        AsyncTask::new(DiffTask {
+            component_id,
+            old_html,
+            new_html,
+        })
+    }
+
     /// Parses a raw client→server frame (wire protocol v2) and returns it
-    /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
+    /// normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?,meta?}`,
     /// `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
     /// `{"kind":"l",componentId}` or `{"kind":"p"}`.
     #[napi]
@@ -148,6 +170,31 @@ fn build_component_message(
     Ok(Some(patch_frame(component_id, &patches)))
 }
 
+/// Background job behind `renderComponentMessageAsync`: diffs on a libuv
+/// worker thread. `HtmlDiffer` is stateless, so each task uses its own.
+pub struct DiffTask {
+    component_id: String,
+    old_html: String,
+    new_html: String,
+}
+
+impl napi::Task for DiffTask {
+    type Output = Option<String>;
+    type JsValue = Option<String>;
+
+    fn compute(&mut self) -> napi::Result<Option<String>> {
+        // Drop the inputs on the worker thread too, not on the JS thread.
+        let old_html = std::mem::take(&mut self.old_html);
+        let new_html = std::mem::take(&mut self.new_html);
+        build_component_message(&HtmlDiffer::new(), &self.component_id, &old_html, &new_html)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Option<String>) -> napi::Result<Option<String>> {
+        Ok(output)
+    }
+}
+
 impl Default for LiveTSEngine {
     fn default() -> Self {
         Self::new()
@@ -175,6 +222,49 @@ pub struct BrokerOptions {
     pub handshake_timeout_ms: Option<u32>,
     /// Per-connection outbound queue length; slow clients that fill it are closed (default 1024).
     pub outbound_buffer: Option<u32>,
+    /// Inbound rate limit per connection, enforced before frames reach JS.
+    /// Unset: unlimited.
+    pub rate_limit: Option<BrokerRateLimitOptions>,
+}
+
+/// Per-connection inbound rate limit (token bucket).
+#[napi(object)]
+#[derive(Debug, Default)]
+pub struct BrokerRateLimitOptions {
+    /// Sustained frames per second (default 100).
+    pub per_second: Option<f64>,
+    /// Frames accepted in a burst (default 200).
+    pub burst: Option<f64>,
+    /// Close with 1008 after this many dropped frames within `floodWindowMs`
+    /// (default 500; 0 = never close).
+    pub close_after: Option<u32>,
+    /// Window for `closeAfter`, in ms (default 10000).
+    pub flood_window_ms: Option<u32>,
+}
+
+impl BrokerRateLimitOptions {
+    fn into_config(self) -> napi::Result<ratelimit::ConnRateLimit> {
+        let mut c = ratelimit::ConnRateLimit::default();
+        if let Some(v) = self.per_second {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(napi::Error::from_reason("rateLimit.perSecond must be > 0"));
+            }
+            c.per_second = v;
+        }
+        if let Some(v) = self.burst {
+            if !(v.is_finite() && v >= 1.0) {
+                return Err(napi::Error::from_reason("rateLimit.burst must be >= 1"));
+            }
+            c.burst = v;
+        }
+        if let Some(v) = self.close_after {
+            c.close_after = v;
+        }
+        if let Some(v) = positive("rateLimit.floodWindowMs", self.flood_window_ms)? {
+            c.flood_window = Duration::from_millis(v.into());
+        }
+        Ok(c)
+    }
 }
 
 fn positive(name: &str, v: Option<u32>) -> napi::Result<Option<u32>> {
@@ -213,6 +303,9 @@ impl BrokerOptions {
         }
         if let Some(v) = positive("outboundBuffer", self.outbound_buffer)? {
             c.outbound_buffer = v as usize;
+        }
+        if let Some(rl) = self.rate_limit {
+            c.rate_limit = Some(rl.into_config()?);
         }
         Ok(c)
     }
@@ -369,6 +462,14 @@ impl LiveTSWebSocketBroker {
         self.connections.connection_count() as u32
     }
 
+    /// Close a connection with a WebSocket close code (e.g. 1008 policy
+    /// violation) and reason. Returns false if the connection is unknown.
+    #[napi]
+    pub fn close_connection(&self, connection_id: String, code: u16, reason: String) -> bool {
+        self.connections
+            .close_connection(&connection_id, code, &reason)
+    }
+
     /// Send a JSON-stringified message to a specific connection (non-blocking).
     /// Throws if the connection is unknown/closed or its outbound queue is full
     /// (in which case the slow connection is closed).
@@ -377,5 +478,68 @@ impl LiveTSWebSocketBroker {
         self.connections
             .send_to_connection(&connection_id, &message)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use napi::Task;
+
+    fn task(old: &str, new: &str) -> DiffTask {
+        DiffTask {
+            component_id: "c1".to_string(),
+            old_html: old.to_string(),
+            new_html: new.to_string(),
+        }
+    }
+
+    #[test]
+    fn diff_task_matches_the_sync_path() {
+        let rows = |changed: Option<usize>| {
+            let mut s = String::from("<ul>");
+            for i in 0..500 {
+                if Some(i) == changed {
+                    s.push_str("<li>CHANGED</li>");
+                } else {
+                    s.push_str(&format!("<li>Row {}</li>", i));
+                }
+            }
+            s + "</ul>"
+        };
+        let (old, new) = (rows(None), rows(Some(250)));
+        let sync = build_component_message(&HtmlDiffer::new(), "c1", &old, &new).unwrap();
+        let async_out = task(&old, &new).compute().unwrap();
+        assert_eq!(async_out, sync);
+        assert!(async_out.unwrap().contains("CHANGED"));
+    }
+
+    #[test]
+    fn diff_task_returns_none_when_nothing_changed() {
+        assert_eq!(task("<p>a</p>", "<p>a</p>").compute().unwrap(), None);
+    }
+
+    #[test]
+    fn diff_task_propagates_diff_errors() {
+        // A render without a root element cannot be diffed.
+        let err = task("<div>a</div>", "just text").compute().unwrap_err();
+        assert!(err.reason.contains("no root element"), "{}", err.reason);
+    }
+
+    #[test]
+    fn diff_tasks_on_many_threads_are_independent() {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let old = format!("<div><span>{}</span></div>", i);
+                    let new = format!("<div><span>{}</span></div>", i + 100);
+                    let out = task(&old, &new).compute().unwrap().unwrap();
+                    assert!(out.contains(&(i + 100).to_string()), "{}", out);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

@@ -1,0 +1,1 @@
+{ "title": "Bar chart with a third-party browser widget", "difficulty": 5, "features": ["client hooks", "JS interop", "ignore regions"] }

@@ -24,6 +24,25 @@ export interface BrokerOptions {
   handshakeTimeoutMs?: number
   /** Per-connection outbound queue length; slow clients that fill it are closed (default 1024). */
   outboundBuffer?: number
+  /**
+   * Inbound rate limit per connection, enforced before frames reach JS.
+   * Unset: unlimited.
+   */
+  rateLimit?: BrokerRateLimitOptions
+}
+/** Per-connection inbound rate limit (token bucket). */
+export interface BrokerRateLimitOptions {
+  /** Sustained frames per second (default 100). */
+  perSecond?: number
+  /** Frames accepted in a burst (default 200). */
+  burst?: number
+  /**
+   * Close with 1008 after this many dropped frames within `floodWindowMs`
+   * (default 500; 0 = never close).
+   */
+  closeAfter?: number
+  /** Window for `closeAfter`, in ms (default 10000). */
+  floodWindowMs?: number
 }
 export type LiveTSEngine = LiveTsEngine
 /** The main LiveTS engine that coordinates all core functionality */
@@ -39,8 +58,18 @@ export declare class LiveTsEngine {
    */
   renderComponentMessage(componentId: string, oldHtml: string, newHtml: string): string | null
   /**
+   * Same as `renderComponentMessage`, but parses and diffs on a libuv
+   * worker thread and returns a Promise, so a large diff does not block the
+   * Node event loop. The strings are copied into Rust on the calling thread;
+   * everything else runs off it. Diff errors reject the Promise.
+   *
+   * The hop to the thread pool and back costs more than diffing a small
+   * component, so callers should only use this above a size threshold.
+   */
+  renderComponentMessageAsync(componentId: string, oldHtml: string, newHtml: string): Promise<string | null>
+  /**
    * Parses a raw client→server frame (wire protocol v2) and returns it
-   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?}`,
+   * normalized as JSON: `{"kind":"e",componentId,eventName,value,checked,tagName,ref?,meta?}`,
    * `{"kind":"j",componentId,token}`, `{"kind":"h",componentId,eventName,payload}`,
    * `{"kind":"l",componentId}` or `{"kind":"p"}`.
    */
@@ -77,6 +106,11 @@ export declare class LiveTsWebSocketBroker {
   stop(restart?: boolean | undefined | null): Promise<void>
   /** Number of open WebSocket connections */
   get connectionCount(): number
+  /**
+   * Close a connection with a WebSocket close code (e.g. 1008 policy
+   * violation) and reason. Returns false if the connection is unknown.
+   */
+  closeConnection(connectionId: string, code: number, reason: string): boolean
   /**
    * Send a JSON-stringified message to a specific connection (non-blocking).
    * Throws if the connection is unknown/closed or its outbound queue is full

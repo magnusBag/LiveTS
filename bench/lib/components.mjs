@@ -8,7 +8,7 @@ export function makeComponents(core) {
 
   /** Same markup as examples/counter's CounterComponent (minus logging/pubsub). */
   class BenchCounter extends LiveView {
-    static events = ['increment', 'decrement'];
+    static events = ['increment', 'decrement', 'noop'];
 
     constructor(props) {
       super(props);
@@ -25,6 +25,11 @@ export function makeComponents(core) {
 
     decrement() {
       this.setState({ count: this.state.count - this.state.step });
+    }
+
+    /** Changes nothing (e.g. a click on an already selected tab). */
+    noop() {
+      this.setState({ count: this.state.count });
     }
 
     render() {
@@ -89,11 +94,24 @@ export function makeComponents(core) {
 
   /** <ul> of `rows` (array of strings). Built by concatenation: the original html`` escaped nested templates. */
   class BenchList extends LiveView {
+    static events = ['touch'];
+
     constructor(props) {
       super(props);
       this.state = { rows: [] };
     }
-    mount() {}
+    // `?rows=N` on the page URL (server benches); differ.mjs sets state directly.
+    mount() {
+      const n = Number(this.props?.rows ?? 0);
+      if (n > 0) this.setState({ rows: Array.from({ length: n }, (_, i) => `Row ${i}`) });
+    }
+    /** Changes the middle row's text (one text patch per event). */
+    touch() {
+      const rows = this.state.rows.slice();
+      this.ticks = (this.ticks ?? 0) + 1;
+      rows[rows.length >> 1] = `Row touched ${this.ticks}`;
+      this.setState({ rows });
+    }
     render() {
       let out = '<div class="list-wrap"><h2 class="title">Rows</h2><ul class="rows">';
       for (const r of this.state.rows) out += `<li class="row">${escapeHtml(r)}</li>`;
@@ -103,11 +121,18 @@ export function makeComponents(core) {
 
   /** A ~50 KB document-like page: sections with headings, paragraphs and tables. */
   class BenchPage extends LiveView {
+    static events = ['touch'];
+
     constructor(props) {
       super(props);
       this.state = { sections: 96, marker: 'initial' };
     }
     mount() {}
+    /** Changes one table cell (one text patch per event). */
+    touch() {
+      this.ticks = (this.ticks ?? 0) + 1;
+      this.setState({ marker: `touched ${this.ticks}` });
+    }
     render() {
       let out = '<main class="page"><header class="hdr"><h1>Report</h1></header>';
       for (let s = 0; s < this.state.sections; s++) {
@@ -124,5 +149,30 @@ export function makeComponents(core) {
     }
   }
 
-  return { BenchCounter, BenchList, BenchPage };
+  /**
+   * A chat room: subscribes to the 'bench:room' topic (needs the pub/sub API,
+   * protocol v2) and shows the last 50 messages. Each message carries its
+   * sequence number and publish time so the load generator can measure
+   * publish → patch latency. Rows have ts-key, as the README recommends.
+   */
+  class BenchChat extends LiveView {
+    constructor(props) {
+      super(props);
+      this.state = { messages: [] };
+    }
+    mount() {
+      this.subscribe('bench:room', m => {
+        this.setState({ messages: [...this.state.messages.slice(-49), m] });
+      });
+    }
+    render() {
+      let out = '<div class="chat"><h2>Room</h2><ul class="msgs">';
+      for (const m of this.state.messages) {
+        out += `<li ts-key="m${m.seq}" class="msg"><b>bot</b>: m${m.seq}@${m.t.toFixed(3)}</li>`;
+      }
+      return out + '</ul></div>';
+    }
+  }
+
+  return { BenchCounter, BenchList, BenchPage, BenchChat };
 }

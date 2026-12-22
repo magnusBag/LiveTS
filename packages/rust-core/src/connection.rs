@@ -2,8 +2,13 @@
 
 use crate::types::*;
 use dashmap::DashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{error::TrySendError, Sender};
 use tokio_util::sync::CancellationToken;
+
+/// Close code and reason the connection task sends when its closer is
+/// cancelled on purpose (see [`ConnectionManager::close_connection`]).
+pub type CloseReason = Arc<Mutex<Option<(u16, String)>>>;
 
 /// Information about a WebSocket connection
 #[derive(Debug, Clone)]
@@ -12,6 +17,7 @@ pub struct Connection {
     pub sender: Option<Sender<String>>,
     /// Cancelled to make the connection's websocket task close the socket
     pub closer: Option<CancellationToken>,
+    pub close_reason: Option<CloseReason>,
 }
 
 impl Connection {
@@ -19,12 +25,19 @@ impl Connection {
         Self {
             sender: None,
             closer: None,
+            close_reason: None,
         }
     }
 
-    pub fn attach_sender(&mut self, sender: Sender<String>, closer: CancellationToken) {
+    pub fn attach_sender(
+        &mut self,
+        sender: Sender<String>,
+        closer: CancellationToken,
+        close_reason: CloseReason,
+    ) {
         self.sender = Some(sender);
         self.closer = Some(closer);
+        self.close_reason = Some(close_reason);
     }
 }
 
@@ -53,9 +66,10 @@ impl ConnectionManager {
         conn_id: &ConnectionId,
         sender: Sender<String>,
         closer: CancellationToken,
+        close_reason: CloseReason,
     ) -> Result<()> {
         if let Some(mut conn) = self.connections.get_mut(conn_id) {
-            conn.attach_sender(sender, closer);
+            conn.attach_sender(sender, closer, close_reason);
             Ok(())
         } else {
             Err(LiveTSError::ConnectionNotFound(conn_id.clone()))
@@ -95,6 +109,31 @@ impl ConnectionManager {
             Err(TrySendError::Closed(_)) => Err(LiveTSError::WebSocketError(
                 "Send failed: connection closed".into(),
             )),
+        }
+    }
+
+    /// Closes a connection with the given close code and reason (frames
+    /// already queued are dropped). Returns false if it is unknown.
+    pub fn close_connection(&self, conn_id: &ConnectionId, code: u16, reason: &str) -> bool {
+        let Some(conn) = self.connections.get(conn_id) else {
+            return false;
+        };
+        if let Some(slot) = &conn.close_reason {
+            if let Ok(mut r) = slot.lock() {
+                // Close reasons are limited to 123 bytes by the protocol.
+                let mut reason: String = reason.to_string();
+                while reason.len() > 123 {
+                    reason.pop();
+                }
+                *r = Some((code, reason));
+            }
+        }
+        match &conn.closer {
+            Some(closer) => {
+                closer.cancel();
+                true
+            }
+            None => false,
         }
     }
 

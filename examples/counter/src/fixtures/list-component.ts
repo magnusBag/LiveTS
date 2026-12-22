@@ -13,7 +13,7 @@ interface ListState {
   nextId: number;
 }
 
-export class ListFixture extends LiveView {
+export class ListFixture extends LiveView<ListState> {
   protected state: ListState = { items: [], nextId: 1 };
 
   mount(): void {
@@ -27,7 +27,7 @@ export class ListFixture extends LiveView {
         (item, index) =>
           html`<li class="list-item">
             <span class="label">${item}</span>
-            <button class="remove" value="${index}" ts-on:click="remove">Remove</button>
+            <button class="remove" value="${index}" ts-on:click=${this.handler('remove')}>Remove</button>
           </li>`
       )
       .join('');
@@ -37,8 +37,8 @@ export class ListFixture extends LiveView {
       <h1>List fixture</h1>
       <p id="list-count">${items.length}</p>
       <ul id="list">${rows}</ul>
-      <button id="add" ts-on:click="add">Add</button>
-      <button id="clear" ts-on:click="clear">Clear</button>
+      <button id="add" ts-on:click=${this.handler('add')}>Add</button>
+      <button id="clear" ts-on:click=${this.handler('clear')}>Clear</button>
     </div>`;
   }
 

@@ -80,3 +80,7 @@ playwright-report/
 test-results/
 blob-report/
 playwright/.cache/
+
+# LiveTS session traces (docs/design/session-replay.md), dev error log
+# (ServerOptions.errorLog) and dev-server lock
+.livets/

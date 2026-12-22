@@ -9,6 +9,37 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import type { StateStore } from './state-store';
+import { isProduction } from './trace';
+import type { DevReloadOptions } from './types';
+
+/**
+ * Set by `livets dev` for the app process it starts, to the runner's own pid.
+ * It only counts in a direct child of that pid (see devRunnerPid), so a value
+ * that leaks into another process, a shell or a deployment turns nothing on.
+ */
+export const DEV_RELOAD_ENV = 'LIVETS_DEV_RELOAD';
+
+/** Pid of the `livets dev` runner that started this process, if one did. */
+export function devRunnerPid(): number | undefined {
+  if (isProduction() || typeof process.send !== 'function') return undefined;
+  const pid = Number(process.env[DEV_RELOAD_ENV]);
+  return pid > 0 && pid === process.ppid ? pid : undefined;
+}
+
+/** `devReload` option -> resolved options, or undefined (off, always in production). */
+export function resolveDevReload(
+  option: boolean | DevReloadOptions | undefined
+): DevReloadOptions | undefined {
+  if (option === false) return undefined;
+  if (isProduction()) {
+    if (option) {
+      console.warn('⚠️  LiveTS: `devReload` is ignored when NODE_ENV=production.');
+    }
+    return undefined;
+  }
+  if (option === undefined) return devRunnerPid() === undefined ? undefined : {};
+  return option === true ? {} : option;
+}
 
 type Kind = 'string' | 'number' | 'boolean' | 'array' | 'object' | 'null' | 'other';
 
@@ -48,6 +79,20 @@ export function stateShapeMismatch(saved: unknown, fresh: unknown): string | nul
   if (removed.length) parts.push(`removed: ${removed.join(', ')}`);
   if (changed.length) parts.push(`changed: ${changed.join(', ')}`);
   return parts.length ? parts.join('; ') : null;
+}
+
+/**
+ * Whether a saved shared-store value still fits the store's (possibly edited)
+ * definition. Unlike component state, extra keys are fine: stores often use
+ * keys as data (`{ [userId]: … }`) and start empty.
+ */
+export function storeValueMismatch(saved: unknown, initial: unknown): string | null {
+  if (kindOf(saved) !== 'object' || kindOf(initial) !== 'object') {
+    return stateShapeMismatch(saved, initial);
+  }
+  const known = Object.keys(initial as object);
+  const relevant = Object.entries(saved as object).filter(([key]) => known.includes(key));
+  return stateShapeMismatch(Object.fromEntries(relevant), initial);
 }
 
 type Entries = Record<string, { value: string; expiresAt: number | null }>;
@@ -141,7 +186,8 @@ export class DevFileStateStore implements StateStore {
     try {
       mkdirSync(dirname(this.file), { recursive: true });
       const tmp = `${this.file}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify(this.entries));
+      // Component state can be private, and the temp dir is shared
+      writeFileSync(tmp, JSON.stringify(this.entries), { mode: 0o600 });
       renameSync(tmp, this.file);
     } catch (e) {
       console.error(`[livets] dev: cannot write state file ${this.file}:`, e);

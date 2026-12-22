@@ -150,7 +150,7 @@ test('rendered root carries escaped id and join token', async () => {
   assert.ok(html.includes('data-livets-token="tok&quot;&lt;en"'));
 });
 
-test('root without a leading tag is wrapped in a div', async () => {
+test('root without a leading tag is wrapped in a display:contents div', async () => {
   class Text extends LiveView {
     mount() {}
     render() {
@@ -159,7 +159,10 @@ test('root without a leading tag is wrapped in a div', async () => {
   }
   const c = new Text();
   await c._mount();
-  assert.equal(c._render(), `<div data-livets-id="${c.getComponentId()}">just text</div>`);
+  assert.equal(
+    c._render(),
+    `<div data-livets-id="${c.getComponentId()}" data-livets-root style="display:contents">just text</div>`
+  );
 });
 
 test('setState before mount does not call updated()', async () => {

@@ -15,8 +15,10 @@ import { spawn, type ChildProcess } from 'child_process';
 import { randomBytes } from 'crypto';
 import { watch, type FSWatcher } from 'fs';
 import { createServer, type Server } from 'http';
-import { isAbsolute, relative, resolve, sep } from 'path';
+import { relative, resolve, sep } from 'path';
 import { formatLocation, locateReloadError } from './dev-errors';
+import { DEV_LOCKED_EXIT_CODE, removeDevLock } from './dev-lock';
+import { DEV_RELOAD_ENV } from './dev-state';
 import {
   DEV_STATUS_PATH,
   type AppToRunner,
@@ -56,20 +58,6 @@ const CHANGE_TIMEOUT_MS = 15_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const STDERR_CAP = 64 * 1024;
 
-export const USAGE = `Usage: livets dev [options] <entry> [-- app args]
-
-Runs <entry> (e.g. src/index.ts) with tsx, watches the project and reloads on
-change, keeping component state. Prints one line per reload:
-  [livets] reload ok <ms>ms <hot|css|restart> <files>
-  [livets] reload failed <file>[:<line>] <message>
-
-Options:
-  --watch <dir>      directory to watch (repeatable; default: the current directory)
-  --port <n>         app port, for the status endpoint while the app is down
-                     (default: $PORT or 3000)
-  --node-arg <arg>   extra argument for node (repeatable)
-  -h, --help         show this help`;
-
 export class DevRunner {
   private readonly cwd: string;
   private readonly entry: string;
@@ -94,6 +82,16 @@ export class DevRunner {
   private requests = new Map<number, (result: DevChangeResult) => void>();
   private stopping = false;
   private reported = false;
+  // Changes of a failed reload: still to be applied, with the next change
+  private unapplied: string[] = [];
+  // The app's dev lock; it carries this process's pid (see dev-lock.ts)
+  private lockPath?: string;
+  private readonly removeLock = () => {
+    if (this.lockPath) removeDevLock(this.lockPath, process.pid);
+  };
+  private resolveStopped!: (code: number) => void;
+  /** Resolves with an exit code when the runner has stopped, for whatever reason. */
+  readonly stopped = new Promise<number>(r => (this.resolveStopped = r));
 
   constructor(options: DevRunnerOptions) {
     this.cwd = resolve(options.cwd ?? process.cwd());
@@ -110,11 +108,15 @@ export class DevRunner {
 
   /** Starts the app and the watcher. Resolves once the first start finished (ok or failed). */
   start(): Promise<void> {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('livets dev does not run with NODE_ENV=production');
+    }
+    process.once('exit', this.removeLock);
     for (const dir of this.watchDirs) {
       let watcher: FSWatcher;
       try {
         watcher = watch(dir, { recursive: true }, (_event, name) => {
-          if (name) this.onFileEvent(resolve(dir, name.toString()));
+          if (name) this.onFileEvent(resolve(dir, name.toString()), dir);
         });
       } catch (e) {
         const code = (e as { code?: string }).code;
@@ -129,8 +131,9 @@ export class DevRunner {
     return this.enqueue(() => this.startChild('start', [], Date.now()));
   }
 
-  /** Stops the app (draining it) and the watcher. */
-  async stop(): Promise<void> {
+  /** Stops the app (draining it) and the watcher; `stopped` resolves with `code`. */
+  async stop(code = 0): Promise<void> {
+    if (this.stopping) return;
     this.stopping = true;
     for (const w of this.watchers) w.close();
     this.watchers = [];
@@ -138,6 +141,9 @@ export class DevRunner {
     await this.queue.catch(() => {});
     await this.stopChild();
     await this.closeFallback();
+    this.removeLock();
+    process.removeListener('exit', this.removeLock);
+    this.resolveStopped(code);
   }
 
   getStatus(): DevStatus {
@@ -146,8 +152,8 @@ export class DevRunner {
 
   // ----- Watching -----
 
-  private onFileEvent(file: string): void {
-    if (this.stopping || !this.isWatched(file)) return;
+  private onFileEvent(file: string, dir: string): void {
+    if (this.stopping || !this.isWatched(file, dir)) return;
     this.pending.add(file);
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = setTimeout(() => {
@@ -158,10 +164,10 @@ export class DevRunner {
     }, DEBOUNCE_MS);
   }
 
-  private isWatched(file: string): boolean {
+  private isWatched(file: string, dir: string): boolean {
     if (!WATCHED.test(file)) return false;
-    const rel = relative(this.cwd, file);
-    const parts = (rel.startsWith('..') || isAbsolute(rel) ? file : rel).split(sep);
+    // Below the watched directory: where that directory itself lives is no reason to skip
+    const parts = relative(dir, file).split(sep);
     const base = parts[parts.length - 1] ?? '';
     if (base.endsWith('~') || base.startsWith('.#')) return false;
     return !parts.slice(0, -1).some(p => IGNORED_DIRS.has(p) || p.startsWith('.'));
@@ -180,8 +186,10 @@ export class DevRunner {
 
   // ----- Applying changes -----
 
-  private async applyChanges(files: string[]): Promise<void> {
-    if (this.stopping || files.length === 0) return;
+  private async applyChanges(changed: string[]): Promise<void> {
+    if (this.stopping || changed.length === 0) return;
+    const files = [...new Set([...changed, ...this.unapplied])];
+    this.unapplied = [];
     const t0 = Date.now();
     const names = files.map(f => this.rel(f));
     if (!this.child || !this.childReady) {
@@ -197,6 +205,7 @@ export class DevRunner {
       return;
     }
     if (result.action === 'failed') {
+      this.unapplied = files;
       this.report({
         status: 'failed',
         mode: 'hot',
@@ -286,8 +295,7 @@ export class DevRunner {
         cwd: this.cwd,
         env: {
           ...process.env,
-          LIVETS_DEV: '1',
-          LIVETS_DEV_RUNNER: '1',
+          [DEV_RELOAD_ENV]: String(process.pid),
           LIVETS_SECRET: this.secret
         },
         stdio: ['inherit', 'inherit', 'pipe', 'ipc']
@@ -303,6 +311,7 @@ export class DevRunner {
       if (message?.type === 'livets:hello') {
         this.port = message.port;
         this.host = message.host;
+        this.lockPath = message.lockPath;
         hello = true;
       } else if (message?.type === 'livets:result') {
         const { type: _type, id, ...result } = message;
@@ -333,6 +342,12 @@ export class DevRunner {
     });
 
     const outcome = await this.waitReady(child, () => hello);
+    if (child.exitCode === DEV_LOCKED_EXIT_CODE && !this.stopping) {
+      // Another dev server runs here; the app has printed where. Not awaited:
+      // stop() waits for the queue this runs on
+      void this.stop(1);
+      return;
+    }
     const ms = Date.now() - t0;
     if (outcome === 'ready') {
       this.childReady = true;
@@ -344,7 +359,11 @@ export class DevRunner {
     }
     const loc =
       outcome === 'timeout'
-        ? { message: `app did not answer ${DEV_STATUS_PATH} within ${READY_TIMEOUT_MS}ms` }
+        ? {
+            message:
+              `app did not answer ${DEV_STATUS_PATH} within ${READY_TIMEOUT_MS}ms ` +
+              '(does it start a LiveTSServer, without `devReload: false`, and listen on its port?)'
+          }
         : locateReloadError(this.stderr || 'app exited during startup', this.cwd);
     this.report({
       status: 'failed',
@@ -396,8 +415,13 @@ export class DevRunner {
       return;
     }
     const exited = new Promise<void>(r => child.once('exit', () => r()));
-    const within = (ms: number) =>
-      Promise.race([exited.then(() => true), new Promise<boolean>(r => setTimeout(r, ms, false))]);
+    const within = async (ms: number) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<boolean>(r => (timer = setTimeout(r, ms, false)));
+      const done = await Promise.race([exited.then(() => true), timeout]);
+      clearTimeout(timer); // a pending timer would keep the runner alive after stop()
+      return done;
+    };
     try {
       const message: RunnerToApp = { type: 'livets:shutdown' };
       child.send(message);
@@ -448,61 +472,4 @@ export class DevRunner {
     server.closeAllConnections?.();
     await new Promise<void>(r => server.close(() => r()));
   }
-}
-
-/** Parses `livets dev` arguments. Returns null for --help. */
-export function parseDevArgs(argv: string[]): DevRunnerOptions | null {
-  const options: DevRunnerOptions = { entry: '', watch: [], nodeArgs: [], appArgs: [] };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    const value = () => {
-      const v = argv[++i];
-      if (v === undefined) throw new Error(`${arg} needs a value`);
-      return v;
-    };
-    if (arg === '-h' || arg === '--help') return null;
-    else if (arg === '--watch') options.watch!.push(value());
-    else if (arg === '--port') options.port = Number(value());
-    else if (arg === '--node-arg') options.nodeArgs!.push(value());
-    else if (arg === '--') {
-      options.appArgs = argv.slice(i + 1);
-      break;
-    } else if (arg.startsWith('-')) throw new Error(`unknown option ${arg}`);
-    else if (!options.entry) options.entry = arg;
-    else throw new Error(`unexpected argument ${arg}`);
-  }
-  if (!options.entry) throw new Error('missing <entry>');
-  return options;
-}
-
-/** CLI entry: `livets dev …`. */
-export async function main(argv: string[]): Promise<void> {
-  const [command, ...rest] = argv;
-  if (command !== 'dev') {
-    console.log(USAGE);
-    process.exitCode = command === undefined || command === '-h' || command === '--help' ? 0 : 1;
-    return;
-  }
-  let options: DevRunnerOptions | null;
-  try {
-    options = parseDevArgs(rest);
-  } catch (e) {
-    console.error(`livets dev: ${e instanceof Error ? e.message : e}\n\n${USAGE}`);
-    process.exitCode = 1;
-    return;
-  }
-  if (!options) {
-    console.log(USAGE);
-    return;
-  }
-  const runner = new DevRunner(options);
-  let stopping = false;
-  const stop = () => {
-    if (stopping) return;
-    stopping = true;
-    void runner.stop().then(() => process.exit(0));
-  };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-  await runner.start();
 }

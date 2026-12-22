@@ -28,6 +28,20 @@ export function argValue(name, fallback) {
   return fallback;
 }
 
+/**
+ * Server features to switch on for a run (v2 only; older checkouts ignore them):
+ *   --limits off|on    on = every rate limit enabled with limits high enough
+ *                      never to trigger, so only the cost of checking is measured
+ *   --metrics off|noop|prom   noop = an empty metrics hook; prom = the
+ *                      built-in Prometheus collector
+ */
+export function serverFeatures() {
+  return {
+    limits: String(argValue('limits', 'off')),
+    metrics: String(argValue('metrics', 'off'))
+  };
+}
+
 export function resolveRoot() {
   return path.resolve(argValue('root', process.env.LIVETS_ROOT || DEFAULT_ROOT));
 }
