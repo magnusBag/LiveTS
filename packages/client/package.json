@@ -1,6 +1,6 @@
 {
   "name": "@magnusbag/livets-client",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "type": "module",
   "description": "Client-side connector for LiveTS framework - real-time server-rendered web applications",
   "main": "dist/connector.js",
@@ -11,7 +11,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/magnusbag/livets.git",
+    "url": "https://github.com/magnusBag/LiveTS.git",
     "directory": "packages/client"
   },
   "keywords": [
@@ -36,8 +36,7 @@
     "clean": "rm -rf dist",
     "test": "tsx --test src/__tests__/*.test.ts",
     "lint": "eslint src --ext .js,.ts",
-    "lint:fix": "eslint src --ext .js,.ts --fix",
-    "test": "tsx --test src/__tests__/*.test.ts"
+    "lint:fix": "eslint src --ext .js,.ts --fix"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^15.11.7",

@@ -373,7 +373,7 @@ test('the livets dev env var counts only in a direct child of the runner, never 
 // ----- CLI -----
 
 test('livets: dev is a subcommand next to the existing ones', async () => {
-  assert.deepEqual(Object.keys(COMMANDS).sort(), ['agents-md', 'check', 'dev']);
+  assert.deepEqual(Object.keys(COMMANDS).sort(), ['agents-md', 'check', 'dev', 'trace']);
   const run = async (...argv: string[]) => {
     let stdout = '';
     let stderr = '';

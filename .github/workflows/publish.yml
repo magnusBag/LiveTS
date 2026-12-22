@@ -1,13 +1,14 @@
 name: Publish
 
+# No dependency caches here: release builds start clean.
+
 on:
   push:
     tags:
       - 'v*'
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -54,25 +55,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20.x
-          cache: 'npm'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           targets: ${{ matrix.settings.target }}
-
-      - name: Cache Rust dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            packages/rust-core/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Install dependencies
         run: npm ci
@@ -92,6 +80,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     environment: Publish-env
+    # npm Trusted Publishing: npm exchanges this job's OIDC token for a
+    # short-lived publish token, so there is no NPM_TOKEN secret. Each package
+    # on npmjs.com trusts this repository, this file name and this environment.
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - uses: actions/checkout@v4
@@ -99,9 +93,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20.x
-          cache: 'npm'
-          registry-url: 'https://registry.npmjs.org'
+          # Trusted Publishing needs Node 22.14+ and npm 11.5.1+
+          node-version: 24.x
 
       - name: Install dependencies
         run: npm ci
@@ -152,27 +145,37 @@ jobs:
       - name: Build all packages
         run: npm run build
 
+      - name: Check that package versions match the tag
+        run: |
+          for pkg in rust-core core client testing create-livets; do
+            version=$(node -p "require('./packages/$pkg/package.json').version")
+            if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "packages/$pkg is $version, but the tag is $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+
       - name: Publish packages
         run: |
-          # Publish packages in dependency order
-          echo "Publishing @magnusbag/livets-rust-core..."
-          cd packages/rust-core
-          npm publish --access public --verbose
-
-          echo "Publishing @magnusbag/livets-core..."
-          cd ../core
-          npm publish --access public --verbose
-
-          echo "Publishing @magnusbag/livets-client..."
-          cd ../client
-          npm publish --access public --verbose
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # Dependencies first. Versions already on npm are skipped, so a run
+          # that failed halfway can be re-run.
+          for pkg in rust-core client core testing create-livets; do
+            name=$(node -p "require('./packages/$pkg/package.json').name")
+            version=$(node -p "require('./packages/$pkg/package.json').version")
+            if npm view "$name@$version" version 2>/dev/null | grep -q .; then
+              echo "$name@$version is already published, skipping"
+              continue
+            fi
+            echo "Publishing $name@$version..."
+            (cd "packages/$pkg" && npm publish --access public --verbose)
+          done
 
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
     needs: publish
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v4

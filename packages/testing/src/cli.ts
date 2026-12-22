@@ -1,6 +1,6 @@
-#!/usr/bin/env node
 /**
- * livets trace <command> — work with LiveTS session traces.
+ * livets trace <command> — work with LiveTS session traces. Run through the
+ * `livets` command of @magnusbag/livets-core (its cli/trace.ts loads this file).
  *
  *   livets trace show <trace.jsonl>
  *   livets trace replay <trace.jsonl> --import <module>[#Export]
@@ -52,7 +52,7 @@ async function loadComponent(
   return { Component, file: path, exportName };
 }
 
-async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[]): Promise<number> {
   const [group, command, tracePath, ...rest] = argv;
   if (group !== 'trace' || !command || !tracePath) {
     console.error(USAGE);
@@ -123,10 +123,12 @@ async function main(argv: string[]): Promise<number> {
   return 2;
 }
 
-main(process.argv.slice(2)).then(
-  code => process.exit(code),
-  error => {
-    console.error(error instanceof Error ? error.message : error);
-    process.exit(1);
-  }
-);
+if (require.main === module) {
+  main(process.argv.slice(2)).then(
+    code => process.exit(code),
+    error => {
+      console.error(error instanceof Error ? error.message : error);
+      process.exit(1);
+    }
+  );
+}
