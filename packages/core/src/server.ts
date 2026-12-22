@@ -22,6 +22,7 @@ import {
   type MountDescriptor
 } from './join-token';
 import type { StateStore } from './state-store';
+import { logStartup } from './startup-log';
 import type {
   ServerOptions,
   ComponentProps,
@@ -358,7 +359,7 @@ export class LiveTSServer {
     // Initialize Rust engine/broker if available
     this.rustEngine = createRustEngine();
     if (!this.rustEngine) {
-      console.log('📝 Using JavaScript fallback for DOM manipulation');
+      logStartup('📝 Using JavaScript fallback for DOM manipulation');
     }
 
     // Initialize Rust broker if available
@@ -380,7 +381,7 @@ export class LiveTSServer {
         this.rustBroker = undefined;
       }
     } else {
-      console.log('📝 Rust broker not available, will use Node.js WebSocket fallback');
+      logStartup('📝 Rust broker not available, will use Node.js WebSocket fallback');
     }
 
     this.setupMiddleware();
@@ -391,7 +392,7 @@ export class LiveTSServer {
         mcp ? `MCP at http://localhost:${this.port}${MCP_PATH}` : '',
         this.devPanel ? 'panel: Alt+Shift+L' : ''
       ].filter(Boolean);
-      console.log(`🔎 LiveTS dev tools on${parts.length ? ': ' + parts.join(', ') : ''}`);
+      logStartup(`🔎 LiveTS dev tools on${parts.length ? ': ' + parts.join(', ') : ''}`);
     }
     if (options.healthPath) {
       this.setupHealthCheck(options.healthPath);
@@ -419,7 +420,7 @@ export class LiveTSServer {
         url: `http://${urlHost}:${this.port}`
       });
       if (result.status === 'other-port') {
-        console.log(
+        logStartup(
           `ℹ️  LiveTS: another dev server runs in this project at ${result.running.url} ` +
             `(pid ${result.running.pid}); this one is not recorded in .livets/dev.json`
         );
@@ -1624,7 +1625,7 @@ export class LiveTSServer {
         : undefined
     });
     this.wsPort = boundPort;
-    console.log(
+    logStartup(
       `🦀 Rust WebSocket broker listening on ws://${this.host}:${boundPort}${LiveTSServer.WS_PATH}`
     );
   }
