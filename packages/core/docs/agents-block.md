@@ -110,5 +110,9 @@ Under `node_modules/@magnusbag/livets-core/docs/`:
 ## Commands
 
 Check generated project scripts in `package.json`; scaffolds have
-`npm run dev`, `npm run build`, `npm run typecheck`, `npm start`. After
+`npm run dev`, `npm run build`, `npm run typecheck`, `npm start`.
+`npx livets dev src/server.ts` (Node 20+, tsx) applies edits to open pages with
+component state kept. After an edit, wait for its next `[livets] reload ok …` or
+`[livets] reload failed <file>:<line> …` line, or poll `/livets/dev/status`
+until `seq` changes. After
 upgrading LiveTS, run `npx livets agents-md` to refresh this block.

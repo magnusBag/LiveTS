@@ -45,6 +45,12 @@ export class DevServerRunningError extends Error {
 export const DEV_LOCK_DIR = '.livets';
 export const DEV_LOCK_FILE = 'dev.json';
 
+/**
+ * Exit code of an app under `livets dev` that found another dev server
+ * running: the runner stops instead of waiting for a change.
+ */
+export const DEV_LOCKED_EXIT_CODE = 75;
+
 /** The nearest directory at or above `start` that has a package.json; else `start`. */
 export function findProjectRoot(start: string = process.cwd()): string {
   let dir = path.resolve(start);
@@ -114,6 +120,11 @@ export interface AcquireDevLockOptions {
    * Default 2000 ms.
    */
   waitMs?: number;
+  /**
+   * Process that owns the lock. Default: this one. Under `livets dev` it is
+   * the runner, which outlives restarts of the app.
+   */
+  pid?: number;
 }
 
 export type AcquireDevLockResult =
@@ -122,7 +133,7 @@ export type AcquireDevLockResult =
   | { status: 'other-port'; running: DevLockInfo };
 
 /**
- * Takes the project's dev lock. A lock whose pid is dead (or is this process)
+ * Takes the project's dev lock. A lock whose pid is dead (or is the new owner's)
  * is stale and replaced. Throws DevServerRunningError when a live server on the
  * same port holds it.
  */
@@ -134,7 +145,7 @@ export function acquireDevLock(options: AcquireDevLockOptions): AcquireDevLockRe
   if (!fs.existsSync(gitignore)) fs.writeFileSync(gitignore, '*\n');
 
   const info: DevLockInfo = {
-    pid: process.pid,
+    pid: options.pid ?? process.pid,
     port: options.port,
     wsPort: options.wsPort,
     url: options.url,
@@ -153,7 +164,7 @@ export function acquireDevLock(options: AcquireDevLockOptions): AcquireDevLockRe
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
     const existing = readDevLock(file);
-    if (!existing || existing.pid === process.pid || !isProcessAlive(existing.pid)) {
+    if (!existing || existing.pid === info.pid || !isProcessAlive(existing.pid)) {
       try {
         fs.unlinkSync(file);
       } catch {
@@ -166,6 +177,16 @@ export function acquireDevLock(options: AcquireDevLockOptions): AcquireDevLockRe
     }
     if (Date.now() >= deadline) throw new DevServerRunningError(existing);
     sleepSync(100);
+  }
+}
+
+/** Removes the lock file at `file` if it belongs to `pid`. */
+export function removeDevLock(file: string, pid: number): void {
+  if (readDevLock(file)?.pid !== pid) return;
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // already gone
   }
 }
 

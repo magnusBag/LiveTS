@@ -7,6 +7,7 @@
 
 import * as agentsMd from './agents-md';
 import { command as check } from './check';
+import * as dev from './dev';
 
 export interface CliIo {
   cwd: string;
@@ -24,7 +25,8 @@ export type CliCommand = Command;
 
 export const COMMANDS: Record<string, Command> = {
   'agents-md': agentsMd,
-  check
+  check,
+  dev
 };
 
 export function usage(): string {

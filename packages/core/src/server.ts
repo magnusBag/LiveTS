@@ -22,6 +22,14 @@ import {
   type MountDescriptor
 } from './join-token';
 import type { StateStore } from './state-store';
+import {
+  DevFileStateStore,
+  defaultDevStateFile,
+  devRunnerPid,
+  resolveDevReload,
+  storeValueMismatch
+} from './dev-state';
+import { DevController, type DevSwapResult } from './dev';
 import { logStartup } from './startup-log';
 import type {
   ServerOptions,
@@ -42,6 +50,8 @@ import {
   encodeNavigateFrame,
   encodeDrainFrame,
   encodeAckFrame,
+  encodeDevFrame,
+  type DevFrame,
   encodeRateLimitFrame,
   withPatchRef,
   isEventRef,
@@ -67,6 +77,7 @@ import { EffectRuntime } from './effects';
 import { RustBroker, createRustEngine, buildPatchFrame } from './native';
 import {
   acquireDevLock,
+  DEV_LOCKED_EXIT_CODE,
   devLockEnabledByDefault,
   DevServerRunningError,
   findProjectRoot,
@@ -125,6 +136,8 @@ const DEFAULT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_DRAIN_RECONNECT_WINDOW_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 const STATE_KEY_PREFIX = 'livets:state:';
+// Dev restarts: clients retry at this fixed interval instead of backing off
+const DEV_RECONNECT_RETRY_MS = 200;
 /**
  * Components whose HTML (the larger of old and new render) is at least this
  * many characters are diffed on a libuv worker thread instead of the JS
@@ -154,6 +167,24 @@ interface EventTiming {
 
 const now = () => performance.now();
 const SESSION_COOKIE = 'livets_sid';
+
+/** What a re-created component takes over from the one it replaces. */
+interface ComponentIdentity {
+  componentId: string;
+  props: ComponentProps;
+  token: string | undefined;
+  keys: StoreScopeKeys;
+}
+
+interface MountedComponent {
+  component: AnyLiveView;
+  html: string;
+  /** Dev reload: what state was dropped, for the log and the browser console. */
+  notes: string[];
+}
+
+/** Dev reload: a component cannot use its saved state (the message says why). */
+class RestoredStateError extends Error {}
 
 type ComponentClass = (new (props?: ComponentProps) => AnyLiveView) & { persist?: boolean };
 
@@ -248,6 +279,10 @@ export class LiveTSServer {
   readonly reporter: ErrorReporter;
   /** Dev: template findings already reported, per component class (once each). */
   private reportedTemplateFindings: WeakMap<object, Set<string>> = new WeakMap();
+  // ----- Dev reload (see docs/design/dev-reload.md) -----
+  private readonly devReload: boolean;
+  private readonly devController?: DevController;
+  private readonly childStateNotes: string[] = [];
 
   constructor(options: ServerOptions) {
     this.port = options.port ?? 3000;
@@ -262,7 +297,13 @@ export class LiveTSServer {
       jsonlPath: this.dev && errorLog !== false ? errorLog : undefined
     });
     this.secret = this.resolveSecret(options.secret);
-    this.stateStore = options.stateStore;
+    const devReload = resolveDevReload(options.devReload);
+    this.devReload = devReload !== undefined;
+    this.stateStore =
+      options.stateStore ??
+      (devReload
+        ? new DevFileStateStore(devReload.stateFile ?? defaultDevStateFile(this.port))
+        : undefined);
     this.stateTtlMs = options.stateTtlMs ?? DEFAULT_STATE_TTL_MS;
     this.recoveryMaxAgeMs = options.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS;
     this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
@@ -292,7 +333,8 @@ export class LiveTSServer {
       pubsub: this.pubsub,
       stateStore: this.stateStore,
       stateTtlMs: this.stateTtlMs,
-      idleMs: options.storeIdleMs ?? DEFAULT_STORE_IDLE_MS
+      idleMs: options.storeIdleMs ?? DEFAULT_STORE_IDLE_MS,
+      savedValueMismatch: this.devReload ? storeValueMismatch : undefined
     });
     const devtools = LiveTSServer.resolveDevtools(options.devtools);
     if (devtools) {
@@ -324,6 +366,9 @@ export class LiveTSServer {
       reporter: this.reporter,
       inspectRender: this.dev
         ? (component, html) => this.inspectRender(component, html)
+        : undefined,
+      savedStateMismatch: this.devReload
+        ? (child, saved) => this.childStateMismatch(child, saved)
         : undefined,
       reportError: this.introspector
         ? (componentId, what, error) => this.introspector?.recordError(componentId, what, error)
@@ -397,6 +442,18 @@ export class LiveTSServer {
     if (options.healthPath) {
       this.setupHealthCheck(options.healthPath);
     }
+    if (this.devReload) {
+      this.devController = new DevController(
+        {
+          classesInUse: () => this.componentClassesInUse(),
+          swapClasses: pairs => this.swapComponentClasses(pairs),
+          broadcastDev: frame => this.broadcastDev(frame),
+          shutdown: () => this.close({ drain: { reconnectWindowMs: 50, timeoutMs: 2000 } })
+        },
+        this.app,
+        { port: this.port, host: this.host, lockPath: this.devLock?.path }
+      );
+    }
   }
 
   /** Path of the dev lock file this server holds, if any. */
@@ -413,8 +470,10 @@ export class LiveTSServer {
     let urlHost = wildcard ? 'localhost' : this.host;
     if (urlHost.includes(':') && !urlHost.startsWith('[')) urlHost = `[${urlHost}]`;
     try {
+      const runner = this.devReload ? devRunnerPid() : undefined;
       const result = acquireDevLock({
         root,
+        pid: runner,
         port: this.port,
         wsPort: this.wsPort,
         url: `http://${urlHost}:${this.port}`
@@ -427,12 +486,14 @@ export class LiveTSServer {
         return;
       }
       this.devLock = result.handle;
+      // `livets dev` owns the lock across restarts and removes it when it stops
+      if (runner !== undefined) return;
       this.releaseDevLockOnExit = () => this.devLock?.release();
       process.once('exit', this.releaseDevLockOnExit);
     } catch (e) {
       if (e instanceof DevServerRunningError) {
         console.error(e.message);
-        process.exit(1);
+        process.exit(this.devReload && devRunnerPid() ? DEV_LOCKED_EXIT_CODE : 1);
       }
       // A read-only checkout must not stop the app from starting
       console.warn(`⚠️  LiveTS: could not write the dev lock: ${(e as Error).message}`);
@@ -440,8 +501,9 @@ export class LiveTSServer {
   }
 
   private releaseDevLock(): void {
+    if (!this.releaseDevLockOnExit) return; // released, or held for `livets dev`
     this.devLock?.release();
-    if (this.releaseDevLockOnExit) process.removeListener('exit', this.releaseDevLockOnExit);
+    process.removeListener('exit', this.releaseDevLockOnExit);
     this.releaseDevLockOnExit = undefined;
   }
 
@@ -472,10 +534,12 @@ export class LiveTSServer {
 
     this.app.get(path, async c => {
       let componentId = '';
+      // Looked up per request: a hot swap re-points the route to a new class
+      const Current = this.components.get(path) ?? ComponentClass;
       try {
         const props = this.extractPropsFromContext(c);
         const { keys, newSessionId } = await this.resolveStoreScope(c);
-        const component = new ComponentClass(props);
+        const component = new Current(props);
         componentId = component.getComponentId();
         // The token carries a signed mount descriptor so any node can recover it
         component._setJoinToken(
@@ -520,7 +584,7 @@ export class LiveTSServer {
         this.activeComponents.set(componentId, component);
         this.introspector?.componentMounted(
           componentId,
-          ComponentClass.name,
+          Current.name,
           path,
           props,
           performance.now() - t0,
@@ -542,7 +606,7 @@ export class LiveTSServer {
 
         return c.html(fullHtml);
       } catch (error) {
-        const name = ComponentClass.name || 'component';
+        const name = Current.name || 'component';
         // mount() failures were already reported (LTS0005) by the component
         if (!isReported(error)) {
           this.reporter.report({
@@ -554,9 +618,9 @@ export class LiveTSServer {
           });
         }
         this.introspector?.recordError(componentId, `GET ${path} (mount/render)`, error);
-        this.emitError('mount_error', ComponentClass.name, undefined, error);
+        this.emitError('mount_error', Current.name, undefined, error);
         if (this.dev) {
-          return c.html(renderDevErrorPage(ComponentClass.name, path, error), 500 as any);
+          return c.html(renderDevErrorPage(Current.name, path, error), 500 as any);
         }
         return c.text('Internal Server Error', 500 as any);
       }
@@ -572,6 +636,8 @@ export class LiveTSServer {
     this.releaseDevLock();
     if (options.drain) {
       await this.drain(options.drain === true ? {} : options.drain);
+    } else if (this.devReload) {
+      await this.saveDevState();
     }
     // After a drain peers hold this node's presence for the handoff; without
     // one they drop it now. Either way, unmounting below announces nothing.
@@ -606,6 +672,9 @@ export class LiveTSServer {
     this.componentsInEvent.clear();
     this.everJoined.clear();
     this.uploadDirs.clear();
+    if (this.stateStore instanceof DevFileStateStore) {
+      this.stateStore.close();
+    }
     this.connectionIps.clear();
     this.connectionOpenedAt.clear();
     this.queueDepths.clear();
@@ -644,7 +713,7 @@ export class LiveTSServer {
   ): Promise<JoinOutcome> {
     if (this.draining) {
       // Shutting down: send the client elsewhere (it reconnects, no reload)
-      this.send(connectionId, encodeDrainFrame(this.drainReconnectWindowMs));
+      this.send(connectionId, this.drainFrame());
       return 'draining';
     }
     if (this.joinLimit) {
@@ -1136,8 +1205,12 @@ export class LiveTSServer {
         ]);
         clearTimeout(timer);
       }
+      if (this.devReload) {
+        // Dev restart: save every component (not just persist = true ones)
+        await this.saveDevState();
+      }
 
-      const frame = encodeDrainFrame(this.drainReconnectWindowMs);
+      const frame = this.drainFrame();
       for (const connectionId of this.connectionComponents.keys()) {
         this.send(connectionId, frame);
       }
@@ -1151,6 +1224,14 @@ export class LiveTSServer {
       }
     })();
     return this.drainPromise;
+  }
+
+  /** Drain frame; with dev reload on, clients also retry at a fixed short interval. */
+  private drainFrame(): string {
+    return encodeDrainFrame(
+      this.drainReconnectWindowMs,
+      this.devReload ? DEV_RECONNECT_RETRY_MS : undefined
+    );
   }
 
   /** Secret from options, else LIVETS_SECRET, else random (with a production warning). */
@@ -1243,10 +1324,7 @@ export class LiveTSServer {
     }
     if (!ok) {
       // Draining started meanwhile: send the client elsewhere instead of reloading
-      this.send(
-        connectionId,
-        this.draining ? encodeDrainFrame(this.drainReconnectWindowMs) : RELOAD_FRAME
-      );
+      this.send(connectionId, this.draining ? this.drainFrame() : RELOAD_FRAME);
       return this.draining ? 'draining' : 'reload';
     }
     return 'recovered';
@@ -1316,45 +1394,28 @@ export class LiveTSServer {
     const ComponentClass = this.components.get(route)!;
     const componentId = descriptor.componentId;
     const props = { ...(descriptor.props ?? {}) };
-
     const keys: StoreScopeKeys = {};
     if (descriptor.session !== undefined) keys.session = descriptor.session;
     if (descriptor.user !== undefined) keys.user = descriptor.user;
-
-    const component = new ComponentClass(props);
-    component._adoptComponentId(componentId);
     // Fresh issue time, so a long-lived tab keeps a recoverable token
-    component._setJoinToken(
-      createJoinToken(this.secret, componentId, { route, props, ...keys, reporter: this.reporter })
-    );
-    component._setStoreScope(keys);
-    this.attachHookPushSink(component);
-    component._attachHost(this.liveViewHost);
-    const trace = this.startTrace(component, route);
-    const mountRecord: Omit<MountRecord, 'seq' | 'ts'> = { t: 'mount', props };
-    const seq = trace?.begin(mountRecord);
+    const token = createJoinToken(this.secret, componentId, {
+      route,
+      props,
+      ...keys,
+      reporter: this.reporter
+    });
 
-    let html: string;
+    const identity: ComponentIdentity = { componentId, props, token, keys };
+    let mounted: MountedComponent;
     try {
-      await component._mount();
-      try {
-        const restored = await this.restoreState(component, ComponentClass);
-        // Replay applies the same persisted state before the first render
-        if (restored !== undefined) mountRecord.restore = restored;
-        const t = this.metrics ? now() : 0;
-        html = component._render();
-        if (this.metrics) this.emitRender(ComponentClass.name, 'recover', now() - t, 0, 0);
-      } catch (e) {
-        await component._unmount().catch(() => {});
-        throw e;
-      }
+      mounted = await this.mountRecovered(ComponentClass, route, identity, true);
     } catch (e) {
-      this.traceFailed(trace, seq, e);
-      if (trace) void this.recorder!.finish(componentId);
-      throw e;
+      if (!(e instanceof RestoredStateError)) throw e;
+      // Dev reload: the saved state broke the new code; start from a fresh mount
+      mounted = await this.mountRecovered(ComponentClass, route, identity, false);
+      mounted.notes.push(stateDroppedNote(ComponentClass, e.message));
     }
-    trace?.end();
-    trace?.check(seq!, html);
+    const { component, html } = mounted;
 
     // Defensive: a drain started (or the id appeared) while we were mounting
     if (this.activeComponents.has(componentId) || this.draining) {
@@ -1385,16 +1446,89 @@ export class LiveTSServer {
 
     // Full replace of the root: the client's DOM may hold any older render
     this.send(connectionId, encodePatchFrame(componentId, [['e', '', html]]));
+    this.sendDevNotes(connectionId, mounted.notes);
     await this.persistState(component);
     return true;
   }
 
-  /** Applies persisted state, if any; returns the JSON it applied. */
+  /** Creates a component with a given identity, wired to this server but not mounted. */
+  private createInstance(ComponentClass: ComponentClass, identity: ComponentIdentity): AnyLiveView {
+    const component = new ComponentClass(identity.props);
+    component._adoptComponentId(identity.componentId);
+    if (identity.token !== undefined) component._setJoinToken(identity.token);
+    component._setStoreScope(identity.keys);
+    this.attachHookPushSink(component);
+    component._attachHost(this.liveViewHost);
+    return component;
+  }
+
+  /**
+   * Mounts and renders a recovered component. With `restore`, persisted state
+   * is applied before the first render; with dev reload on, a render that
+   * then fails throws a RestoredStateError.
+   */
+  private async mountRecovered(
+    ComponentClass: ComponentClass,
+    route: string,
+    identity: ComponentIdentity,
+    restore: boolean
+  ): Promise<MountedComponent> {
+    const { componentId, props } = identity;
+    const component = this.createInstance(ComponentClass, identity);
+    const trace = this.startTrace(component, route);
+    const mountRecord: Omit<MountRecord, 'seq' | 'ts'> = { t: 'mount', props };
+    const seq = trace?.begin(mountRecord);
+
+    let html: string;
+    const notes: string[] = [];
+    try {
+      await component._mount();
+      let restored: string | undefined;
+      try {
+        if (restore) {
+          const result = await this.restoreState(component, ComponentClass);
+          restored = result.restored;
+          if (result.note) notes.push(result.note);
+        }
+        // Replay applies the same persisted state before the first render
+        if (restored !== undefined) mountRecord.restore = restored;
+        const t = this.metrics ? now() : 0;
+        html = component._render();
+        if (this.metrics) this.emitRender(ComponentClass.name, 'recover', now() - t, 0, 0);
+        notes.push(...this.takeChildStateNotes());
+      } catch (e) {
+        await component._unmount().catch(() => {});
+        this.takeChildStateNotes();
+        if (this.devReload && restored !== undefined) {
+          throw new RestoredStateError(`render failed: ${errorMessage(e)}`);
+        }
+        throw e;
+      }
+    } catch (e) {
+      this.traceFailed(trace, seq, e);
+      if (trace) void this.recorder!.finish(componentId);
+      throw e;
+    }
+    trace?.end();
+    trace?.check(seq!, html);
+    return { component, html, notes };
+  }
+
+  /** Classes whose state is saved: opt-in ones, and with dev reload on all of them. */
+  private shouldPersist(ComponentClass: ComponentClass): boolean {
+    return ComponentClass.persist === true || this.devReload;
+  }
+
+  /**
+   * Applies persisted state, if any; returns the JSON it applied. With dev
+   * reload on, state whose shape no longer matches the component's fresh
+   * state is discarded, and `note` says why.
+   */
   private async restoreState(
     component: AnyLiveView,
     ComponentClass: ComponentClass
-  ): Promise<string | undefined> {
-    if (!this.stateStore || ComponentClass.persist !== true) return;
+  ): Promise<{ restored?: string; note?: string }> {
+    if (!this.stateStore || !this.shouldPersist(ComponentClass)) return {};
     const key = STATE_KEY_PREFIX + component.getComponentId();
     let saved: string | undefined;
     try {
@@ -1406,12 +1540,17 @@ export class LiveTSServer {
         error: e
       });
       this.introspector?.recordError(component.getComponentId(), 'StateStore.get', e);
-      return;
+      return {};
     }
-    if (saved === undefined) return;
+    if (saved === undefined) return {};
     try {
+      const mismatch = this.devReload ? component._savedStateMismatch(JSON.parse(saved)) : null;
+      if (mismatch) {
+        await this.stateStore.delete(key).catch(() => {});
+        return { note: stateDroppedNote(ComponentClass, mismatch) };
+      }
       component._restoreState(saved);
-      return saved;
+      return { restored: saved };
     } catch (e) {
       component._report({
         code: 'LTS0402',
@@ -1419,7 +1558,7 @@ export class LiveTSServer {
         error: e
       });
       await this.stateStore.delete(key).catch(() => {});
-      return undefined;
+      return {};
     }
   }
 
@@ -1427,7 +1566,7 @@ export class LiveTSServer {
   private persistState(component: AnyLiveView): Promise<void> {
     const store = this.stateStore;
     const ComponentClass = component.constructor as ComponentClass;
-    if (!store || ComponentClass.persist !== true) return Promise.resolve();
+    if (!store || !this.shouldPersist(ComponentClass)) return Promise.resolve();
 
     const componentId = component.getComponentId();
     let json: string;
@@ -1462,6 +1601,244 @@ export class LiveTSServer {
       }
     });
     return tail;
+  }
+
+  // ===== Dev reload: state across restarts, hot swap, CSS reload =====
+
+  /** True when dev reload is on (`devReload`, or the process runs under `livets dev`). */
+  isDevReload(): boolean {
+    return this.devReload;
+  }
+
+  /** Saves every live component's state and flushes the dev state store. */
+  private async saveDevState(): Promise<void> {
+    await Promise.allSettled([...this.activeComponents.values()].map(c => this.persistState(c)));
+    await Promise.allSettled([...this.persistQueues.values()]);
+    if (this.stateStore instanceof DevFileStateStore) {
+      await this.stateStore.flush();
+    }
+  }
+
+  /** Classes registered on a route or used by a live component. */
+  private *componentClassesInUse(): Iterable<ComponentClass> {
+    yield* this.components.values();
+    for (const component of this.activeComponents.values()) {
+      yield component.constructor as ComponentClass;
+    }
+  }
+
+  private broadcastDev(frame: DevFrame): void {
+    const message = encodeDevFrame(frame);
+    for (const connectionId of this.connectionComponents.keys()) {
+      this.send(connectionId, message);
+    }
+  }
+
+  private sendDevNotes(connectionId: string | undefined, notes: string[]): void {
+    for (const note of notes) {
+      const message = `[livets] dev: ${note}`;
+      console.warn(message);
+      if (connectionId !== undefined) {
+        this.send(connectionId, encodeDevFrame({ type: 'note', message }));
+      }
+    }
+  }
+
+  /**
+   * A child about to get saved state back during its root's first render: null
+   * if it fits, else why not (the child then keeps its fresh state).
+   */
+  private childStateMismatch(child: AnyLiveView, saved: unknown): string | null {
+    const mismatch = child._savedStateMismatch(saved);
+    if (mismatch) this.childStateNotes.push(stateDroppedNote(child.constructor, mismatch));
+    return mismatch;
+  }
+
+  /** Notes collected by the render that just ran (renders are synchronous). */
+  private takeChildStateNotes(): string[] {
+    return this.childStateNotes.splice(0);
+  }
+
+  /**
+   * Hot swap: re-points routes from each old class to its new class, then
+   * replaces every live instance of an old class with a new instance (same
+   * id, props, token and store scope; state carried over if it still fits)
+   * and sends the client a diff. Runs on each component's queue.
+   */
+  private async swapComponentClasses(pairs: Map<unknown, ComponentClass>): Promise<DevSwapResult> {
+    for (const [route, cls] of this.components) {
+      const next = pairs.get(cls);
+      if (!next) continue;
+      this.components.set(route, next);
+      this.introspector?.routeRegistered(
+        route,
+        next.name,
+        this.introspector.listRoutes().find(r => r.path === route)?.title
+      );
+    }
+    const result: DevSwapResult = { components: 0, fresh: [], errors: [] };
+    const targets = [...this.activeComponents].filter(([, c]) => pairs.has(c.constructor));
+    await Promise.all(
+      targets.map(([componentId, component]) =>
+        this.enqueueComponentTask(componentId, 'hot swap', async () => {
+          try {
+            const notes = await this.hotSwapComponent(
+              componentId,
+              component,
+              pairs.get(component.constructor)!
+            );
+            if (!notes) return;
+            result.components++;
+            result.fresh.push(...notes);
+          } catch (e) {
+            result.errors.push(e);
+          }
+        })
+      )
+    );
+    return result;
+  }
+
+  /**
+   * Replaces one live component with an instance of `NextClass`. Returns notes
+   * about dropped state (none if all of it was kept), or null if the component
+   * was gone. Throws, leaving the old instance in place, if the new class
+   * cannot mount or render even with fresh state.
+   */
+  private async hotSwapComponent(
+    componentId: string,
+    old: AnyLiveView,
+    NextClass: ComponentClass
+  ): Promise<string[] | null> {
+    if (this.activeComponents.get(componentId) !== old || !old.isMounted()) return null;
+    const token = old._getJoinToken();
+    const identity: ComponentIdentity = {
+      componentId,
+      props: { ...old.getProps() },
+      token,
+      keys: old._getStoreScope()
+    };
+    const route = token === undefined ? undefined : this.recoveringRoute(token);
+    const oldTrace = this.recorder?.get(componentId);
+
+    let mounted: MountedComponent;
+    try {
+      mounted = await this.mountSwapped(NextClass, route, identity, old);
+    } catch (e) {
+      try {
+        if (!(e instanceof RestoredStateError)) throw e;
+        mounted = await this.mountSwapped(NextClass, route, identity, undefined);
+        mounted.notes.push(stateDroppedNote(NextClass, e.message));
+      } catch (failure) {
+        this.recorder?.resume(componentId, oldTrace); // the old instance stays
+        throw failure;
+      }
+    }
+    const { component: next, html, notes } = mounted;
+
+    // Destroyed while the new instance was mounting
+    if (this.activeComponents.get(componentId) !== old) {
+      await next._unmount().catch(() => {});
+      await this.recorder?.finish(componentId);
+      return null;
+    }
+    oldTrace?.mark('replaced by a hot swap');
+    void oldTrace?.flush();
+
+    const connectionId = this.componentConnection.get(componentId);
+    const oldHtml = this.getCachedHtml(componentId);
+    this.activeComponents.set(componentId, next);
+    this.setCachedHtml(componentId, html);
+    this.introspector?.componentMounted(
+      componentId,
+      NextClass.name,
+      route,
+      identity.props,
+      0,
+      'hot swap'
+    );
+    // Before the old instance lets go, so a presence key never goes offline
+    if (old._isJoined()) next._markJoined();
+    // No browser joined right now: its page shows the old code's HTML, so its
+    // next join must replace the root instead of diffing against the new HTML
+    if (connectionId === undefined) this.everJoined.add(componentId);
+
+    const message =
+      oldHtml === undefined
+        ? encodePatchFrame(componentId, [['e', '', html]])
+        : await this.buildPatchMessage(componentId, oldHtml, html);
+    this.introspector?.record(
+      { componentId, kind: 'render', source: 'hot swap' },
+      { frame: message }
+    );
+    if (message && connectionId !== undefined) this.send(connectionId, message);
+    this.sendDevNotes(connectionId, notes);
+    void this.persistState(next);
+
+    try {
+      await old._unmount();
+    } catch (e) {
+      // Already reported (LTS0007) by the component
+      this.introspector?.recordError(componentId, 'unmount() of the replaced instance', e);
+    } finally {
+      old._disposeResources();
+    }
+    return notes;
+  }
+
+  /**
+   * Mounts and renders the new instance of a hot swap, always with a real
+   * render. State comes from `old`; if it does not fit, throws a
+   * RestoredStateError. Without `old`, the instance keeps its fresh state.
+   */
+  private async mountSwapped(
+    NextClass: ComponentClass,
+    route: string | undefined,
+    identity: ComponentIdentity,
+    old: AnyLiveView | undefined
+  ): Promise<MountedComponent> {
+    const snapshot = (): string | undefined => {
+      try {
+        return old?._snapshotState();
+      } catch {
+        return undefined; // not serializable: fresh state
+      }
+    };
+    const saved = snapshot();
+    const next = this.createInstance(NextClass, identity);
+    const trace = this.startTrace(next, route);
+    const seq = trace?.begin({
+      t: 'mount',
+      props: identity.props,
+      ...(saved === undefined ? {} : { restore: saved })
+    });
+    try {
+      await next._mount();
+      // Again: timers and messages may have changed the old state meanwhile
+      const state = snapshot();
+      if (state !== undefined) {
+        const mismatch = next._savedStateMismatch(JSON.parse(state));
+        if (mismatch) throw new RestoredStateError(mismatch);
+      }
+      let html: string;
+      try {
+        if (state !== undefined) next._restoreState(state);
+        html = next._render();
+      } catch (e) {
+        if (state === undefined) throw e;
+        throw new RestoredStateError(`render failed: ${errorMessage(e)}`);
+      }
+      trace?.end();
+      trace?.check(seq!, html);
+      return { component: next, html, notes: this.takeChildStateNotes() };
+    } catch (e) {
+      this.takeChildStateNotes();
+      await next._unmount().catch(() => {});
+      trace?.end();
+      trace?.error(seq!, e);
+      if (trace) await this.recorder!.finish(identity.componentId);
+      throw e;
+    }
   }
 
   // ===== Dev tools =====
@@ -2581,10 +2958,14 @@ export class LiveTSServer {
   // ===== Session recording =====
 
   /** Starts recording a component that is about to mount (unless sampled out). */
-  private startTrace(component: AnyLiveView, route: string): ComponentTrace | undefined {
+  private startTrace(
+    component: AnyLiveView,
+    route: string | undefined
+  ): ComponentTrace | undefined {
     const trace = this.recorder?.start(component, {
       component: component.constructor.name || 'LiveView',
-      route
+      route,
+      separateFile: this.devReload
     });
     component._setInputTap(trace);
     return trace;
@@ -3009,6 +3390,11 @@ const COMPONENT_ERROR_CODES: Record<DevErrorKind, ErrorCode> = {
   upload: 'LTS0006',
   'event-not-allowed': 'LTS0001'
 };
+
+function stateDroppedNote(cls: unknown, why: string): string {
+  const name = (typeof cls === 'function' && cls.name) || 'component';
+  return `${name} state no longer fits (${why}), mounted fresh`;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

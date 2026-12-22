@@ -33,6 +33,7 @@ import {
   type ErrorReporter
 } from './errors';
 import { singleRootTagEnd } from './root-shape';
+import { stateShapeMismatch } from './dev-state';
 import type { PubSubAdapter, PubSubHandler, Unsubscribe } from './pubsub';
 import type { Presence, PresenceDiff, PresenceEntry } from './presence';
 import {
@@ -154,6 +155,11 @@ export interface LiveViewHost {
   inspectRender?(component: LiveView, html: string): void;
   /** Dev tools only: errors caught in timers, pub/sub handlers and `updated()`. */
   reportError?(componentId: string, what: string, error: unknown): void;
+  /**
+   * Dev reload only: why a child's saved state does not fit its fresh state
+   * any more (it is then not restored), or null if it does.
+   */
+  savedStateMismatch?(child: LiveView, saved: unknown): string | null;
   readonly stores: StoreHub;
   readonly presence: Presence;
 }
@@ -1214,6 +1220,11 @@ export abstract class LiveView<
     }
   }
 
+  /** True once a browser joined this component (internal use). */
+  _isJoined(): boolean {
+    return this._joined;
+  }
+
   /** Number of live managed timers and subscriptions (diagnostics; internal). */
   _resourceCounts(): { timers: number; subscriptions: number; presences: number } {
     let timers = this._timers.size;
@@ -1388,6 +1399,11 @@ export abstract class LiveView<
   /** Sets the session/user scope keys stores are looked up by (internal use). */
   _setStoreScope(keys: StoreScopeKeys): void {
     this._storeScope = { ...keys };
+  }
+
+  /** The session/user scope keys (internal use: a hot swap hands them on). */
+  _getStoreScope(): StoreScopeKeys {
+    return { ...this._storeScope };
   }
 
   /** True if the component used a session store (internal: sets the cookie). */
@@ -1636,6 +1652,11 @@ export abstract class LiveView<
     this.joinToken = token;
   }
 
+  /** The join token rendered on the component root (internal use). */
+  _getJoinToken(): string | undefined {
+    return this.joinToken;
+  }
+
   // ===== Recovery & persistence (scaling / deploy) =====
   //
   // Set `static persist = true` on a component class to have its state saved
@@ -1670,6 +1691,12 @@ export abstract class LiveView<
     this.restoreTree(JSON.parse(json));
   }
 
+  /** Applies a parsed child snapshot, unless the host says it no longer fits (internal use). */
+  _restoreChildState(snapshot: unknown): void {
+    if (this._host?.savedStateMismatch?.(this, snapshot)) return;
+    this._restoreState(JSON.stringify(snapshot));
+  }
+
   /**
    * serializeState(), plus the children's snapshots (by id) when there are
    * children. Without children the format is exactly serializeState().
@@ -1684,20 +1711,24 @@ export abstract class LiveView<
     return { [TREE_MARKER]: 1, state, children };
   }
 
-  private restoreTree(saved: unknown): void {
-    const tree = saved as { [TREE_MARKER]?: unknown; state?: unknown; children?: unknown } | null;
-    if (
-      tree &&
-      typeof tree === 'object' &&
-      tree[TREE_MARKER] === 1 &&
-      tree.children &&
-      typeof tree.children === 'object'
-    ) {
+  /**
+   * Dev reload: why a parsed snapshot does not fit this freshly mounted
+   * component, or null if it does. Compares the component's own state;
+   * children are compared one by one when they are re-created.
+   */
+  _savedStateMismatch(saved: unknown): string | null {
+    const own = isSnapshotTree(saved) ? saved.state : saved;
+    const fresh = JSON.stringify(this.serializeState());
+    return stateShapeMismatch(own, fresh === undefined ? undefined : JSON.parse(fresh));
+  }
+
+  private restoreTree(tree: unknown): void {
+    if (isSnapshotTree(tree)) {
       this.restoreState(tree.state);
-      this._pendingChildSnapshots = { ...(tree.children as Record<string, unknown>) };
+      this._pendingChildSnapshots = { ...tree.children };
       return;
     }
-    this.restoreState(saved);
+    this.restoreState(tree);
   }
 
   /**
@@ -1873,6 +1904,9 @@ export abstract class LiveView<
       },
       get reporter() {
         return parent._host?.reporter;
+      },
+      get savedStateMismatch() {
+        return parent._host?.savedStateMismatch;
       }
     });
     this._setHookPushSink((name, payload) => parent.pushEvent(name, payload));
@@ -1973,7 +2007,7 @@ export abstract class LiveComponent<
           `${this.constructor.name}.mount() must be synchronous: load data in the parent and pass it as props`
         );
       }
-      if (snapshot !== undefined) this._restoreState(JSON.stringify(snapshot));
+      if (snapshot !== undefined) this._restoreChildState(snapshot);
     } catch (error) {
       this._disposeResources();
       throw error;
@@ -2045,6 +2079,20 @@ function addRootAttributes(markup: string, attrs: (existing: string) => string):
     rest.endsWith('/')
       ? `${ws}<${tag}${rest.slice(0, -1)}${attrs(rest)} />`
       : `${ws}<${tag}${rest}${attrs(rest)}>`
+  );
+}
+
+/** True for the snapshot of a component that had children (see snapshotTree). */
+function isSnapshotTree(
+  saved: unknown
+): saved is { state: unknown; children: Record<string, unknown> } {
+  const tree = saved as { [TREE_MARKER]?: unknown; children?: unknown } | null;
+  return (
+    !!tree &&
+    typeof tree === 'object' &&
+    tree[TREE_MARKER] === 1 &&
+    !!tree.children &&
+    typeof tree.children === 'object'
   );
 }
 

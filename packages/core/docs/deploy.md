@@ -50,6 +50,7 @@ process.on('SIGTERM', async () => {
 | `stateStore`       | none               | where `static persist = true` components save state           |
 | `stateTtlMs`       | 24 h               | TTL of persisted state                                        |
 | `recoveryMaxAgeMs` | 24 h               | max token age for re-mounting after a restart (`0` = no limit) |
+| `devReload`        | off (`livets dev` turns it on) | save all state to disk and hot swap; ignored in production |
 | `healthPath`       | none               | 200 `{"status":"ok"}`, 503 while draining                     |
 
 `LiveTSServer` does not listen for HTTP itself: start the Hono app with

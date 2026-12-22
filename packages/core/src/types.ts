@@ -210,6 +210,18 @@ export interface ServerOptions {
    */
   errorLog?: string | false;
 
+  /**
+   * Dev reload (what `livets dev` uses): every component's state is saved (to
+   * `stateStore`, or a file in the OS temp dir) and restored after a restart,
+   * changed component modules are swapped in the running process, and
+   * `GET /livets/dev/status` reports the last reload. Independent of `dev`.
+   *
+   * Default: off, except in the process `livets dev` runs. `true` (or
+   * options) turns it on for another watcher, `false` keeps it off. Always
+   * off when `NODE_ENV=production`.
+   */
+  devReload?: boolean | DevReloadOptions;
+
   // ----- Session recording (docs/design/session-replay.md) -----
 
   /**
@@ -247,6 +259,11 @@ export interface ServerOptions {
    * metrics work is done at all.
    */
   metrics?: MetricsSink | MetricsSink[];
+}
+
+export interface DevReloadOptions {
+  /** File for the dev state store. Default: one per working directory and port in the OS temp dir. */
+  stateFile?: string;
 }
 
 export interface DevtoolsOptions {

@@ -13,7 +13,8 @@
  *                    ["h", componentId, eventName, payload]  (push to hooks)
  *                    ["n", {to, kind: "live" | "full", replace?}]  (navigate)
  *                    ["r"]  (reload the page; at most 3 times in 30 s)
- *                    ["d", reconnectWindowMs]  (server draining: reconnect, no reload)
+ *                    ["d", reconnectWindowMs, retryMs?]  (server draining: reconnect, no reload)
+ *                    ["dv", {type: "css"} | {type: "note", message}]  (dev mode only)
  *                    ["t", {scope, retryAfterMs, componentId?, event?, ref?, join?}]
  *                      (rate limited: the event was dropped and acked; a dropped
  *                      join is retried after retryAfterMs)
@@ -607,6 +608,8 @@ const BASE_RECONNECT_DELAY = 500;
 const RESTART_CLOSE_CODES = new Set([1001, 1012]);
 const MIN_RESTART_DELAY = 100;
 const DEFAULT_DRAIN_WINDOW = 1000;
+/** After a drain frame with a retry interval (dev restarts), retry at it for this long. */
+const FAST_RETRY_FOR_MS = 30000;
 
 /** At most MAX_RELOADS server-requested reloads per RELOAD_WINDOW_MS (per tab). */
 const RELOAD_STORAGE_KEY = 'livets:reloads';
@@ -699,6 +702,43 @@ function showConnectionLost(): void {
     window.location.reload();
   });
   document.body.appendChild(banner);
+}
+
+// ===== Dev mode =====
+
+/**
+ * Re-fetches every same-origin stylesheet: a copy with a cache-busting query
+ * is inserted next to each `<link>`, and the old one is removed once the copy
+ * has loaded, so the page never flashes unstyled.
+ */
+export function reloadStylesheets(): void {
+  const stamp = String(Date.now());
+  document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]').forEach(link => {
+    let url: URL;
+    try {
+      url = new URL(link.href, location.href);
+    } catch {
+      return;
+    }
+    if (url.origin !== location.origin) return;
+    url.searchParams.set('livets-css', stamp);
+    const copy = link.cloneNode() as HTMLLinkElement;
+    copy.href = url.href;
+    const swap = () => link.remove();
+    copy.addEventListener('load', swap, { once: true });
+    copy.addEventListener('error', swap, { once: true });
+    link.after(copy);
+  });
+}
+
+function onDevFrame(body: unknown): void {
+  if (!body || typeof body !== 'object') return;
+  const frame = body as { type?: unknown; message?: unknown };
+  if (frame.type === 'css') {
+    reloadStylesheets();
+  } else if (frame.type === 'note') {
+    console.info(str(frame.message));
+  }
 }
 
 // ===== Development error overlay (["x", DevError], only sent by dev servers) =====
@@ -820,6 +860,8 @@ class LiveTSConnector {
   private currentUrl = new URL(location.href);
   /** Set by a ["d"] frame: reconnect within this window instead of backing off. */
   private drainWindow: number | null = null;
+  /** Set by a ["d", ms, retryMs] frame: retry at a fixed interval until `until`. */
+  private fastRetry: { interval: number; until: number } | null = null;
   /** A reload is in progress, or the tab gave up (connection-lost banner shown). */
   private halted = false;
   private nextRef = 0;
@@ -871,6 +913,7 @@ class LiveTSConnector {
   private onOpen(): void {
     console.log('🔗 LiveTS connected');
     this.reconnectAttempts = 0;
+    this.fastRetry = null;
     this.joinAll();
     this.flushHookOutbox();
     this.startPing();
@@ -929,6 +972,9 @@ class LiveTSConnector {
       // protection); repeated failures fall back to normal backoff.
       delay = Math.max(MIN_RESTART_DELAY, Math.random() * this.drainWindow);
       this.drainWindow = null;
+    } else if (this.fastRetry && Date.now() < this.fastRetry.until) {
+      // Dev restart: the server is back within a second or two
+      delay = this.fastRetry.interval;
     }
     setTimeout(() => this.connect(), delay);
   }
@@ -994,7 +1040,10 @@ class LiveTSConnector {
         this.onReloadRequested();
         break;
       case 'd':
-        this.onDrain(frame[1]);
+        this.onDrain(frame[1], frame[2]);
+        break;
+      case 'dv':
+        onDevFrame(frame[1]);
         break;
       case 'n':
         this.onNavigateFrame(frame[1]);
@@ -1065,9 +1114,16 @@ class LiveTSConnector {
   }
 
   /** Server is draining: close now and reconnect within its window. */
-  private onDrain(windowMs: unknown): void {
+  private onDrain(windowMs: unknown, retryMs?: unknown): void {
     const ms = typeof windowMs === 'number' && windowMs >= 0 ? windowMs : DEFAULT_DRAIN_WINDOW;
     this.drainWindow = Math.min(ms, MAX_RECONNECT_DELAY);
+    this.fastRetry =
+      typeof retryMs === 'number' && retryMs > 0
+        ? {
+            interval: Math.max(MIN_RESTART_DELAY, Math.min(retryMs, MAX_RECONNECT_DELAY)),
+            until: Date.now() + FAST_RETRY_FOR_MS
+          }
+        : null;
     this.reconnectAttempts = 0;
     this.ws?.close();
   }

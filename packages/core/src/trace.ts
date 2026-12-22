@@ -7,7 +7,7 @@
 import * as crypto from 'crypto';
 import { createHash } from 'crypto';
 import { appendFile, mkdir, readFile, unlink, writeFile } from 'fs/promises';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { realNow, realRandom, type InputTap } from './event-context';
 
@@ -429,9 +429,10 @@ export class ComponentTrace implements InputTap {
   constructor(
     private readonly recorder: TraceRecorder,
     private readonly component: TracedComponent,
-    header: Omit<TraceHeader, 't' | 'v' | 'livets' | 'startedAt' | 'snapshots'>
+    header: Omit<TraceHeader, 't' | 'v' | 'livets' | 'startedAt' | 'snapshots'>,
+    path = join(recorder.options.dir, `${safeFileName(header.componentId)}.jsonl`)
   ) {
-    this.path = join(recorder.options.dir, `${safeFileName(header.componentId)}.jsonl`);
+    this.path = path;
     this.created = recorder.prepareDir();
     this.write({
       t: 'header',
@@ -601,18 +602,44 @@ export class TraceRecorder {
 
   constructor(readonly options: ResolvedRecordOptions) {}
 
-  /** Starts a trace for a component, unless sampling skips it. */
+  /**
+   * Starts a trace for a component, unless sampling skips it. Dev reload
+   * re-creates components under the same id, possibly with other code:
+   * `separateFile` gives each instance its own file (`<id>.2.jsonl`, …)
+   * instead of appending a second session to the first one's.
+   */
   start(
     component: TracedComponent,
-    header: { component: string; route?: string }
+    header: { component: string; route?: string; separateFile?: boolean }
   ): ComponentTrace | undefined {
     if (this.options.sample < 1 && realRandom() >= this.options.sample) return undefined;
     const componentId = component.getComponentId();
-    const trace = new ComponentTrace(this, component, { ...header, componentId });
+    const { separateFile, ...rest } = header;
+    const trace = new ComponentTrace(
+      this,
+      component,
+      { ...rest, componentId },
+      separateFile ? this.unusedPath(componentId) : undefined
+    );
     this.traces.set(componentId, trace);
     this.files.push(trace.path);
     this.rotate();
     return trace;
+  }
+
+  /** First of `<id>.jsonl`, `<id>.2.jsonl`, … that no trace was written to. */
+  private unusedPath(componentId: string): string {
+    for (let n = 1; ; n++) {
+      const name = safeFileName(componentId) + (n === 1 ? '.jsonl' : `.${n}.jsonl`);
+      const path = join(this.options.dir, name);
+      if (!this.files.includes(path) && !existsSync(path)) return path;
+    }
+  }
+
+  /** Makes `trace` the component's current one again (a hot swap that failed). */
+  resume(componentId: string, trace: ComponentTrace | undefined): void {
+    if (trace) this.traces.set(componentId, trace);
+    else this.traces.delete(componentId);
   }
 
   get(componentId: string): ComponentTrace | undefined {

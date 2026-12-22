@@ -29,6 +29,7 @@ _Last reviewed: December 2026 (after PR #5)_
 | Deploys and scaling      | Stateless recovery after restart or on another node, optional `StateStore` persistence, graceful drain, multi-node via pub/sub               | `server.ts`, `state-store.ts`                            |
 | Type safety              | `strict` TypeScript in core                                                                                                                  | `packages/core/tsconfig.json`                            |
 | Tests and CI             | Rust tests (`cargo test`, ava), core unit tests (`tsx --test`, ~10 files), Playwright e2e on the counter example, blocking lint/format in CI | `.github/workflows/ci.yml`                               |
+| Dev reload               | `livets dev`: CSS reload, in-place component swap, restart with state kept, `[livets] reload …` lines and `/livets/dev/status` | `core/src/dev*.ts`, `docs/design/dev-reload.md`          |
 | Benchmarks               | Reproducible suite: round trip, throughput, diff, render, server pushes                                                                      | `bench/`, `bench/RESULTS.md`                             |
 
 Current numbers (Ryzen 7 5800H, loopback, see `bench/RESULTS.md`): event round
@@ -133,9 +134,8 @@ note in an issue.
 
 **Developer experience**
 
-- Dev server that restarts on change and reconnects clients (the drain and
-  recovery path already makes this cheap). Full HMR with state kept is a
-  bigger step and depends on state persistence.
+- Dev reload follow-ups (see `docs/design/dev-reload.md`): clear the
+  error overlay on a good reload, re-swap subclasses defined in other files.
 - VS Code support for `ts-on:` and other `ts-*` attributes (completion,
   go to handler).
 - DevTools: done as dev introspection (MCP endpoint `/_livets/mcp` plus an

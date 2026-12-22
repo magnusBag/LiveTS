@@ -163,7 +163,7 @@ export class DevIntrospector {
     route: string | undefined,
     props: Record<string, unknown>,
     renderMs: number,
-    source: 'http' | 'recovery'
+    source: 'http' | 'recovery' | 'hot swap'
   ): void {
     const existing = this.tracked.get(componentId);
     const now = Date.now();

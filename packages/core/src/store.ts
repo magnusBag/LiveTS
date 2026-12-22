@@ -80,6 +80,7 @@ export function defineStore<S, A extends StoreActions<S>>(
     if (typeof fn !== 'function')
       throw new Error(`Store '${name}': action '${key}' is not a function`);
   }
+  definedStores++;
   return Object.freeze({
     name,
     scope: options.scope,
@@ -160,6 +161,18 @@ export interface StoreHubOptions {
   stateTtlMs: number;
   /** Drop a session/user value nobody on this node uses after this long. */
   idleMs: number;
+  /**
+   * Dev reload only: why a saved value does not fit the store's current
+   * `initial` value (it is then dropped), or null if it does.
+   */
+  savedValueMismatch?: (saved: unknown, initial: unknown) => string | null;
+}
+
+let definedStores = 0;
+
+/** How many times defineStore() ran (dev reload: did loading a module define stores?). */
+export function definedStoreCount(): number {
+  return definedStores;
 }
 
 export const STORE_KEY_PREFIX = 'livets:store:';
@@ -293,7 +306,15 @@ export class StoreHub {
       try {
         const raw = await store.get(STORE_KEY_PREFIX + entry.key);
         const record = raw === undefined ? undefined : parseRecord(JSON.parse(raw));
-        if (record) this.adopt(entry, record);
+        const mismatch = record && this.options.savedValueMismatch?.(record.s, entry.def.initial);
+        if (mismatch) {
+          console.warn(
+            `[livets] dev: store '${entry.def.name}' value no longer fits (${mismatch}), starting fresh`
+          );
+          await store.delete(STORE_KEY_PREFIX + entry.key);
+        } else if (record) {
+          this.adopt(entry, record);
+        }
       } catch (error) {
         console.error(
           `Store '${entry.key}': StateStore read failed, using the current value:`,
