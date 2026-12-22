@@ -3,7 +3,7 @@
  * without a page reload, and component state survives.
  *
  * Each test copies src/fixtures/dev-app to a temp dir, starts the real runner
- * there (packages/core/dist/cli.js) on E2E_DEV_PORT (default 4350, WS broker
+ * there (packages/core/dist/cli/index.js) on E2E_DEV_PORT (default 4350, WS broker
  * on +1; +2 per extra parallel worker), edits the copy and waits for the
  * runner's one-line status (`[livets] reload ok …` / `[livets] reload failed …`),
  * which is exactly what an agent would wait on.
@@ -28,7 +28,7 @@ import { instrumentWebSocket, socketCount, waitForConnected } from './helpers';
 
 const BASE_PORT = Number(process.env.E2E_DEV_PORT ?? 4350);
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const CLI = join(REPO_ROOT, 'packages/core/dist/cli.js');
+const CLI = join(REPO_ROOT, 'packages/core/dist/cli/index.js');
 const FIXTURE = fileURLToPath(new URL('../src/fixtures/dev-app', import.meta.url));
 
 class DevSession {
@@ -277,6 +277,22 @@ test.describe('dev reload (livets dev)', () => {
     await expect(page.locator('link[rel="stylesheet"]')).toHaveCount(1);
     await expect(page.locator('#dev-count')).toHaveText('1');
     await expectNotReloaded(page, navigations);
+  });
+
+  test('the other files of a failed reload are applied once the broken one is fixed', async ({
+    page
+  }) => {
+    await open(page, dev);
+    const original = readFileSync(join(dev.dir, 'src/counter.ts'), 'utf8');
+    const css = join(dev.dir, 'src/style.css');
+    // One batch: a good CSS change and a broken component
+    writeFileSync(css, readFileSync(css, 'utf8').replace('rgb(0, 0, 255)', 'rgb(255, 0, 0)'));
+    const failed = await dev.edit('counter.ts', s => s.replace('count + 1', 'count +'));
+    expect(failed).toMatch(/^\[livets\] reload failed src\/counter\.ts:\d+/);
+
+    const fixed = await dev.edit('counter.ts', () => `${original}\n// fixed\n`);
+    expect(fixed).toMatch(/^\[livets\] reload ok \d+ms hot src\/counter\.ts src\/style\.css$/);
+    await expect(page.locator('#dev-title')).toHaveCSS('color', 'rgb(255, 0, 0)');
   });
 
   test('an app that fails to start reports it, keeps the status endpoint up, and recovers', async ({

@@ -1,6 +1,6 @@
 # Dev reload: a fast edit loop that keeps state
 
-Status: stages 1 and 2 implemented (this PR). Owner: core.
+Status: stages 1 and 2 implemented. Owner: core.
 
 ## Problem
 
@@ -31,9 +31,20 @@ livets dev src/index.ts                      (runner, long-lived parent)
   │  IPC: change / result / shutdown / status
   ▼
 node --import tsx src/index.ts               (app, restarted when needed)
-  LiveTSServer({ dev })  ── hot swap, CSS reload, dev state store,
+  LiveTSServer (devReload on) ── hot swap, CSS reload, dev state store,
                             GET /livets/dev/status
 ```
+
+### When it is on
+
+The server option is `devReload`, not `dev`: `dev` (default on outside
+production) is the error overlay, and an ordinary dev server must not write
+component state to disk. `devReload` is off unless passed, or unless the process
+was started by `livets dev`. The runner says so with `LIVETS_DEV_RELOAD=<its own
+pid>`; the server accepts it only if that pid is its direct parent and there is
+an IPC channel, so a value inherited by another process or left in a deployment
+does nothing. With `NODE_ENV=production` both the variable and an explicit
+`devReload: true` are ignored, and `livets dev` refuses to start.
 
 For every batch of changed files the runner asks the running app first:
 
@@ -47,7 +58,7 @@ For every batch of changed files the runner asks the running app first:
 
 1. The runner sends `shutdown` over IPC (falls back to `SIGTERM`, then
    `SIGKILL`). The app runs `server.close({ drain })`.
-2. In dev mode, `drain()` first snapshots **every** active component into the
+2. With `devReload` on, `drain()` first snapshots **every** active component into the
    state store (not just `static persist = true` classes) and flushes the store.
    Then it sends `["d", 50, 200]` and closes sockets with 1012 as usual.
 3. The dev state store is a file-backed `DevFileStateStore` (one JSON file in
@@ -67,7 +78,8 @@ For every batch of changed files the runner asks the running app first:
 After `mount()` the server compares the saved snapshot with the fresh
 instance's `serializeState()`: the same keys, and for each key the same kind
 of value (`string`, `number`, `boolean`, array, object; `null` matches
-anything). If the keys or kinds differ, or rendering with the restored state
+anything). Children rendered with `this.child()` are compared one by one, so a
+misfitting child starts fresh without resetting its parent. If the keys or kinds differ, or rendering with the restored state
 throws, the component keeps its fresh mount and the server logs, and sends to
 the browser console:
 
@@ -80,11 +92,25 @@ the component, which is what you want while you are reshaping state. Classes
 with a custom `restoreState` go through the same check, on the output of their
 own `serializeState`.
 
+Shared store values are also in the state store. A saved value is dropped, with a
+server log, if a key of the store's `initial` is missing or has another kind;
+extra keys are fine, because stores often use keys as data.
+
+### The dev lock
+
+`.livets/dev.json` (one dev server per project and port) carries the **runner's**
+pid when the app runs under `livets dev`. The lock therefore stays in place while
+the app restarts or is down, a second `npm run dev` never slips in between, and
+the `kill <pid>` it prints stops the runner and the app. The runner removes the
+lock when it stops. An app that finds the lock taken exits with code 75, on which
+the runner stops too (exit code 1) instead of waiting for an edit. If the runner
+is killed with `SIGKILL`, the app notices the closed IPC channel, drains and exits.
+
 ### Without the runner
 
 Stage 1 works with any watcher (`node --watch`, `tsx watch`, nodemon) as long
 as the app calls `server.close({ drain: true })` on `SIGTERM` (as the README
-already recommends), passes `dev: true` and sets a fixed `secret`. The status
+already recommends), passes `devReload: true` and sets a fixed `secret`. The status
 lines and hot swap need the runner.
 
 ## Stage 2: hot module replacement
@@ -100,7 +126,11 @@ When `src/counter.ts` changes, the app (not the runner) handles it:
    of them is in use (registered on a route, or the class of a live
    component). A module that also exports a `Map`, a constant or a helper
    function is restarted instead: other modules hold references to the old
-   values, and swapping only some of them would split state silently.
+   values, and swapping only some of them would split state silently. The same
+   goes for a module that exports a `LiveComponent` (parents import the class)
+   or that defines a store (a second definition cannot share the value). An ES
+   module is only imported if its source declares a class in use, so editing a
+   script or test the app never loaded does not run it.
 3. Import the new version with a cache-busting query
    (`import(fileUrl + '?livets-hot=7')`). Its own imports, including
    `@magnusbag/livets-core`, come from the cache, so `LiveView` identity holds.
@@ -111,7 +141,7 @@ When `src/counter.ts` changes, the app (not the runner) handles it:
 5. Re-point routes to the new classes, so the next page load uses them.
 6. For each live instance of an old class, on that component's event queue (so
    it never interleaves with an event): build a new instance with the same
-   id, props and join token, `mount()` it, restore the old instance's state if
+   id, props, join token and store scope, `mount()` it, restore the old instance's state if
    it fits (same rule as above), render, `unmount()` the old instance, and
    send a diff against the last HTML the client has. The client sees an
    ordinary patch frame.
@@ -122,7 +152,20 @@ The cost is that `mount()` side effects (a database read) run again on every
 save, which is acceptable in dev.
 
 If the new class fails to mount or render even with fresh state, the old
-instance stays in place and the reload is reported as failed.
+instance stays in place and the reload is reported as failed. The files of a
+failed reload are applied again together with the next change.
+
+What a swap does to the other features:
+
+- **Render skipping:** the new instance always renders, even with equal state.
+- **Presence:** the new instance is tracked before the old one lets go, so the
+  key never goes offline.
+- **A page that has not joined yet** (or is reconnecting) shows the old HTML, so
+  its next join replaces the root instead of diffing.
+- **Traces:** each instance gets its own file (`<id>.jsonl`, `<id>.2.jsonl`, …);
+  a trace spanning two versions of the code could not be replayed.
+- **DevTools:** the component keeps its history and gets a `hot swap` mount and
+  render entry; routes show the new class.
 
 ### Limits
 
@@ -162,7 +205,7 @@ the next line starting with `[livets] reload`. A hot swap that dropped a
 component's state also prints `[livets] note <Class> state no longer fits …`
 just before its `reload ok` line.
 
-**`GET /livets/dev/status`** (dev mode only) returns the last status:
+**`GET /livets/dev/status`** (`devReload` only) returns the last status:
 
 ```json
 {
@@ -202,6 +245,6 @@ and the first stack frame inside the project.
 
 ## Follow-ups
 
-- A dev error overlay in the browser (also item 3 of IMPROVEMENT_PLAN.md).
+- Clear the error overlay when a reload succeeds.
 - Re-swap subclasses in other files by tracking `extends` at swap time.
 - `?wait=<seq>` long-poll on the status endpoint, if polling proves noisy.
